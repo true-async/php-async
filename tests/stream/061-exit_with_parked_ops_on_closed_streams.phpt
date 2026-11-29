@@ -1,5 +1,5 @@
 --TEST--
-A fatal error while operations are parked on streams already closed shuts down cleanly
+exit() right after closing streams that other coroutines are parked on shuts down cleanly
 --FILE--
 <?php
 
@@ -17,9 +17,8 @@ delay(30);
 fclose($client);
 fclose($server);
 
-ini_set('memory_limit', '8M');
-$tooBig = str_repeat('x', 64 << 20);
-echo "not reached\n";
+echo "closed\n";
+exit(3);
 ?>
---EXPECTF--
-Fatal error: Allowed memory size of %d bytes exhausted%s
+--EXPECT--
+closed
