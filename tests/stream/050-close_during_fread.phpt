@@ -7,13 +7,12 @@ require_once __DIR__ . '/close_helper.inc';
 
 use function Async\spawn;
 use function Async\await;
-use function Async\delay;
 
 [$server, $client, $peer] = tcp_pair();
 
 $reader = spawn(fn () => fread($client, 10));
 $queued = spawn(fn () => fgets($client));
-delay(30);
+wait_until_parked($reader, $queued);
 
 $start = microtime(true);
 var_dump(fclose($client));

@@ -7,7 +7,6 @@ require_once __DIR__ . '/close_helper.inc';
 
 use function Async\spawn;
 use function Async\await;
-use function Async\delay;
 
 [$server, $client, $peer] = tcp_pair();
 
@@ -15,7 +14,7 @@ use function Async\delay;
 $payload = str_repeat('z', 8 << 20);
 $writer = spawn(fn () => fwrite($client, $payload));
 $queued = spawn(fn () => fwrite($client, 'tail'));
-delay(30);
+wait_until_parked($writer, $queued);
 
 $start = microtime(true);
 var_dump(fclose($client));

@@ -7,7 +7,6 @@ require_once __DIR__ . '/close_helper.inc';
 
 use function Async\spawn;
 use function Async\await;
-use function Async\delay;
 
 $server = stream_socket_server('tcp://127.0.0.1:0');
 [$host, $port] = explode(':', stream_socket_get_name($server, false));
@@ -15,7 +14,7 @@ $server = stream_socket_server('tcp://127.0.0.1:0');
 $first = pfsockopen($host, (int) $port);
 $firstPeer = stream_socket_accept($server);
 $reader = spawn(fn () => fread($first, 10));
-delay(30);
+wait_until_parked($reader);
 
 var_dump(fclose($first));
 

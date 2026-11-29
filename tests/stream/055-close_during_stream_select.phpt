@@ -7,7 +7,6 @@ require_once __DIR__ . '/close_helper.inc';
 
 use function Async\spawn;
 use function Async\await;
-use function Async\delay;
 
 [$server, $client, $peer] = tcp_pair();
 [$server2, $idle, $peer2] = tcp_pair();
@@ -29,7 +28,7 @@ $multi = spawn(function () use ($peer, $idle) {
 
     return $ready . ' ready, keys: ' . implode(',', array_keys($read));
 });
-delay(30);
+wait_until_parked($single, $multi);
 
 $start = microtime(true);
 var_dump(fclose($client), fclose($peer));

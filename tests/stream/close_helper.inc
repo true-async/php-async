@@ -50,6 +50,18 @@ function show_result(string $label, $coroutine): void
     echo $label, ': ', $shown, "\n";
 }
 
+/** Returns once each given coroutine has started and is suspended, so the
+ * operations under test are parked. A fixed delay is not enough under
+ * valgrind, where a coroutine may not even start within it. */
+function wait_until_parked(Async\Coroutine ...$coroutines): void
+{
+    do {
+        Async\delay(5);
+        $running = array_filter($coroutines,
+            fn ($coroutine) => !$coroutine->isStarted() || !$coroutine->isSuspended());
+    } while ($running !== []);
+}
+
 /* A parked operation is woken by the close itself, not by a timeout: the
  * tests park with timeouts of 5 s and more. */
 const WOKEN_WITHIN = 1.0;

@@ -7,7 +7,6 @@ require_once __DIR__ . '/close_helper.inc';
 
 use function Async\spawn;
 use function Async\await;
-use function Async\delay;
 
 /* What userland sees of a closed stream handle, as one comparable line. */
 function describe($handle): string
@@ -35,7 +34,7 @@ $reader = spawn(function () use ($client, $expected) {
 
     return var_export($result, true) . ', as a plain closed handle: ' . var_export(describe($client) === $expected, true);
 });
-delay(30);
+wait_until_parked($reader);
 
 var_dump(fclose($client));
 show_result('reader', $reader);

@@ -9,7 +9,6 @@ require_once __DIR__ . '/close_helper.inc';
 
 use function Async\spawn;
 use function Async\await;
-use function Async\delay;
 
 /* The server accepts and never answers, so the client parks in the handshake. */
 $server = stream_socket_server('tcp://127.0.0.1:0');
@@ -23,7 +22,7 @@ $acceptLoop = spawn(function () use ($server, &$held) {
 
 $raw = stream_socket_client('tcp://' . $address, $errno, $errstr, 5);
 $handshake = spawn(fn () => @stream_socket_enable_crypto($raw, true, STREAM_CRYPTO_METHOD_TLS_CLIENT));
-delay(50);
+wait_until_parked($acceptLoop, $handshake);
 
 $start = microtime(true);
 var_dump(fclose($raw));

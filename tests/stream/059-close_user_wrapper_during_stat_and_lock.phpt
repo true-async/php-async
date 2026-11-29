@@ -23,14 +23,14 @@ final class SlowWrapper
 
     public function stream_stat()
     {
-        delay(60);
+        delay(300);
 
         return ['size' => 3];
     }
 
     public function stream_lock($operation): bool
     {
-        delay(60);
+        delay(300);
 
         return true;
     }
@@ -56,7 +56,7 @@ foreach ($calls as $name => $call) {
 
         return is_array($result) || is_bool($result);
     });
-    delay(20);
+    wait_until_parked($parked);
 
     var_dump(fclose($handle));
     show_result("$name ended", $parked);

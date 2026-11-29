@@ -7,13 +7,12 @@ require_once __DIR__ . '/close_helper.inc';
 
 use function Async\spawn;
 use function Async\await;
-use function Async\delay;
 
 $server = stream_socket_server('tcp://127.0.0.1:0');
 $address = stream_socket_get_name($server, false);
 
 $acceptor = spawn(fn () => @stream_socket_accept($server, 30));
-delay(30);
+wait_until_parked($acceptor);
 
 var_dump(fclose($server));
 

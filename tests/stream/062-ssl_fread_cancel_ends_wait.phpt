@@ -8,12 +8,11 @@ Cancelling a coroutine parked in a TLS fread() ends the wait at once instead of 
 require_once __DIR__ . '/close_helper.inc';
 
 use function Async\spawn;
-use function Async\delay;
 
 [$server, $client, $peer] = tls_pair();
 
 $reader = spawn(fn () => fread($client, 10));
-delay(50);
+wait_until_parked($reader);
 
 $start = microtime(true);
 $reader->cancel();

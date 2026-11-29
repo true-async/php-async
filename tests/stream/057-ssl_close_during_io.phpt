@@ -9,7 +9,6 @@ require_once __DIR__ . '/close_helper.inc';
 
 use function Async\spawn;
 use function Async\await;
-use function Async\delay;
 
 [$server, $client, $peer] = tls_pair();
 [$server2, $client2, $peer2] = tls_pair();
@@ -19,7 +18,7 @@ $lineReader = spawn(fn () => fgets($peer2));
 $payload = str_repeat('x', 8 << 20);
 $writer = spawn(fn () => fwrite($peer, $payload));
 $acceptor = spawn(fn () => @stream_socket_accept($server, 30));
-delay(50);
+wait_until_parked($reader, $lineReader, $writer, $acceptor);
 
 $start = microtime(true);
 var_dump(fclose($client2), fclose($peer2), fclose($peer), fclose($server));
