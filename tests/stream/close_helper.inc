@@ -42,10 +42,12 @@ function tls_pair(): array
 function show_result(string $label, $coroutine): void
 {
     try {
-        echo $label, ': ', var_export(await($coroutine), true), "\n";
+        $shown = var_export(await($coroutine), true);
     } catch (\Throwable $e) {
-        echo $label, ': ', get_class($e), ': ', $e->getMessage(), "\n";
+        $shown = get_class($e) . ': ' . $e->getMessage();
     }
+
+    echo $label, ': ', $shown, "\n";
 }
 
 /* A parked operation is woken by the close itself, not by a timeout: the
