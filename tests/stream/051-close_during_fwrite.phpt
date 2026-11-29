@@ -1,5 +1,11 @@
 --TEST--
 fclose() from another coroutine wakes a parked fwrite() and the writer queued behind it
+--SKIPIF--
+<?php
+/* Winsock (IOCP) takes a multi-MiB write into kernel buffers at once, so the
+ * write never parks (see 046-write_wakes_on_peer_reset_win.phpt). */
+if (PHP_OS_FAMILY === 'Windows') die('skip a write does not park on Windows');
+?>
 --FILE--
 <?php
 

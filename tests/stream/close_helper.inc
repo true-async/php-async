@@ -52,11 +52,20 @@ function show_result(string $label, $coroutine): void
 
 /** Returns once each given coroutine has started and is suspended, so the
  * operations under test are parked. A fixed delay is not enough under
- * valgrind, where a coroutine may not even start within it. */
+ * valgrind, where a coroutine may not even start within it. A coroutine that
+ * completes instead never parked: that ends the test with a message, not a hang. */
 function wait_until_parked(Async\Coroutine ...$coroutines): void
 {
     do {
         Async\delay(5);
+
+        foreach ($coroutines as $coroutine) {
+            if ($coroutine->isCompleted()) {
+                echo "a coroutine completed without parking\n";
+                exit(1);
+            }
+        }
+
         $running = array_filter($coroutines,
             fn ($coroutine) => !$coroutine->isStarted() || !$coroutine->isSuspended());
     } while ($running !== []);
