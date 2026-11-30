@@ -30,8 +30,9 @@ $writer = spawn(function () use ($client) {
     for ($written = 0; $written < (64 << 20); $written += $result) {
         $result = fwrite($client, $chunk);
 
-        if (!$result) {
-            return $result;
+        /* A write the close woke may still report the bytes it sent first. */
+        if (!$result || !is_resource($client)) {
+            return 'stopped';
         }
     }
 
@@ -42,13 +43,13 @@ wait_until_parked($writer);
 $start = microtime(true);
 var_dump(fclose($client));
 show_result('fread', $reader);
-echo 'fwrite stopped: ', var_export(!await($writer), true), "\n";
+echo 'fwrite: ', await($writer), "\n";
 var_dump(microtime(true) - $start < WOKEN_WITHIN);
 echo "done\n";
 ?>
 --EXPECT--
 bool(true)
 fread: false
-fwrite stopped: true
+fwrite: stopped
 bool(true)
 done
