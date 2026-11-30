@@ -52,14 +52,54 @@ function show_result(string $label, $coroutine): void
 
 /** Returns once each given coroutine has started and is suspended, so the
  * operations under test are parked. A fixed delay is not enough under
- * valgrind, where a coroutine may not even start within it. */
+ * valgrind, where a coroutine may not even start within it.
+ *
+ * Throws a LogicException when a coroutine completes instead of parking, or
+ * when some coroutine has not parked within PARK_DEADLINE seconds: the test
+ * setup did not block the operation, and waiting on would only end in the
+ * run-tests timeout with no output. */
 function wait_until_parked(Async\Coroutine ...$coroutines): void
 {
+    $deadline = microtime(true) + PARK_DEADLINE;
+
     do {
         Async\delay(5);
+
+        foreach ($coroutines as $index => $coroutine) {
+            if ($coroutine->isCompleted()) {
+                throw new LogicException("coroutine #$index completed instead of parking");
+            }
+        }
+
         $running = array_filter($coroutines,
             fn ($coroutine) => !$coroutine->isStarted() || !$coroutine->isSuspended());
+
+        if ($running !== [] && microtime(true) > $deadline) {
+            throw new LogicException('coroutines #' . implode(', #', array_keys($running))
+                . ' did not park within ' . PARK_DEADLINE . ' s');
+        }
     } while ($running !== []);
+}
+
+/* Seconds. Well above a coroutine start under valgrind, well below the
+ * 60 s run-tests timeout. */
+const PARK_DEADLINE = 20;
+
+/** Writes to the stream without blocking until the send buffer refuses
+ * more, so the next blocking write on it parks.
+ *
+ * A single large write is not enough: on Windows one fwrite() of up to
+ * 64 MiB to a loopback peer that never reads completes without parking,
+ * whatever SO_SNDBUF is; a series of writes does stop. */
+function fill_send_buffer($stream): void
+{
+    $chunk = str_repeat('f', 64 << 10);
+    stream_set_blocking($stream, false);
+
+    while (fwrite($stream, $chunk) > 0) {
+    }
+
+    stream_set_blocking($stream, true);
 }
 
 /* A parked operation is woken by the close itself, not by a timeout: the
