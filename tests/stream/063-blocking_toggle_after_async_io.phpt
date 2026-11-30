@@ -26,8 +26,9 @@ $writer = spawn(function () use ($client) {
     for ($written = 0; $written < (64 << 20); $written += $result) {
         $result = fwrite($client, $chunk);
 
-        if (!$result) {
-            return $result;
+        /* A write the close woke may still report the bytes it sent first. */
+        if (!$result || !is_resource($client)) {
+            return 'stopped';
         }
     }
 
@@ -38,11 +39,11 @@ wait_until_parked($writer);
 echo "main coroutine runs while the writer is parked\n";
 
 fclose($client);
-echo 'writer stopped: ', var_export(!await($writer), true), "\n";
+echo 'writer: ', await($writer), "\n";
 echo "done\n";
 ?>
 --EXPECT--
 int(1)
 main coroutine runs while the writer is parked
-writer stopped: true
+writer: stopped
 done
