@@ -10,7 +10,8 @@ use function Async\await;
 
 [$server, $client, $peer] = tcp_pair();
 
-/* The peer never reads, so the kernel buffer fills and the write parks. */
+/* The peer never reads, so once the send buffer is full the write parks. */
+fill_send_buffer($client);
 $payload = str_repeat('z', 8 << 20);
 $writer = spawn(fn () => fwrite($client, $payload));
 $queued = spawn(fn () => fwrite($client, 'tail'));
