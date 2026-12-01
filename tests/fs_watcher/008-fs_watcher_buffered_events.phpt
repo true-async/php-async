@@ -6,6 +6,7 @@ FileSystemWatcher - events buffered while no one iterates
 use Async\FileSystemWatcher;
 use Async\FileSystemEvent;
 use function Async\spawn;
+use function Async\await;
 use function Async\delay;
 
 $dir = sys_get_temp_dir() . '/async_fsw_buf_' . getmypid();
@@ -13,7 +14,7 @@ $dir = sys_get_temp_dir() . '/async_fsw_buf_' . getmypid();
 
 $watcher = new FileSystemWatcher($dir, coalesce: false);
 
-spawn(function() use ($dir, $watcher) {
+$reader = spawn(function() use ($dir, $watcher) {
     file_put_contents($dir . '/early1.txt', 'data');
     delay(30);
     file_put_contents($dir . '/early2.txt', 'data');
@@ -35,8 +36,9 @@ spawn(function() use ($dir, $watcher) {
     var_dump($count >= 2);
 });
 
-// Cleanup
-delay(500);
+// Cleanup. FSEvents on macOS may deliver later than any fixed delay, so
+// wait for the reader itself.
+await($reader);
 @unlink($dir . '/early1.txt');
 @unlink($dir . '/early2.txt');
 @rmdir($dir);
