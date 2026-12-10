@@ -6175,10 +6175,12 @@ libuv_io_create(const zend_file_descriptor_t fd, const zend_async_io_type type, 
 
 #ifndef PHP_WIN32
 	/* Unix only: libuv asserts fd > STDERR_FILENO in uv__close().
-	 * Dup stdio fds so libuv can safely close the copy. */
+	 * Dup stdio fds so libuv can safely close the copy. The copy is close-on-exec: a child that
+	 * inherited it would hold the parent's stdout open, and a reader of that stdout would not get
+	 * EOF when PHP exits. */
 	zend_file_descriptor_t io_fd = fd;
 	if (ZEND_ASYNC_IO_IS_STREAM(type) && fd >= 0 && fd <= STDERR_FILENO) {
-		io_fd = dup(fd);
+		io_fd = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
 		if (io_fd < 0) {
 			pefree(io, 0);
 			return NULL;
