@@ -907,20 +907,28 @@ void async_coroutine_finalize(async_coroutine_t *coroutine)
 bool async_coroutine_suspend(const bool from_main, const bool is_bailout)
 {
 	if (UNEXPECTED(from_main)) {
-		bool result = true;
-
-		// If the Scheduler was never used, it means no coroutines were created,
-		// so execution can be finished without doing anything.
-		if (circular_buffer_is_not_empty(&ASYNC_G(microtasks)) || zend_hash_num_elements(&ASYNC_G(coroutines)) > 0) {
-			result = async_scheduler_main_coroutine_suspend(is_bailout);
-		}
-
 		/* The pass that php_request_shutdown() makes after the destructors is the last point where a
 		 * kept handle's exception can still be reported; the pass after the script is too early, as
-		 * a shutdown function or a destructor may still await it. */
-		if ((EG(flags) & EG_FLAGS_IN_SHUTDOWN) && coroutine_can_report_exception()) {
+		 * a shutdown function or a destructor may still await it. A user handler may start async
+		 * work, so the scheduler runs again until a report leaves nothing to run. */
+		const bool report = (EG(flags) & EG_FLAGS_IN_SHUTDOWN) && coroutine_can_report_exception();
+		bool result = true;
+
+		do {
+			// If the Scheduler was never used, it means no coroutines were created,
+			// so execution can be finished without doing anything.
+			if (circular_buffer_is_not_empty(&ASYNC_G(microtasks)) || zend_hash_num_elements(&ASYNC_G(coroutines)) > 0) {
+				result = async_scheduler_main_coroutine_suspend(is_bailout);
+			}
+
+			if (false == report || zend_hash_num_elements(&ASYNC_G(unobserved_exceptions)) == 0) {
+				break;
+			}
+
 			async_coroutine_report_unobserved_exceptions();
-		}
+		} while (EG(exception) == NULL
+				 && (circular_buffer_is_not_empty(&ASYNC_G(microtasks)) || zend_hash_num_elements(&ASYNC_G(coroutines)) > 0
+					 || zend_hash_num_elements(&ASYNC_G(unobserved_exceptions)) > 0));
 
 		return result;
 	}
