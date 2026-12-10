@@ -6174,12 +6174,14 @@ libuv_io_create(const zend_file_descriptor_t fd, const zend_async_io_type type, 
 	io->orig_fd = -1;
 
 #ifndef PHP_WIN32
-	/* Unix only: libuv asserts fd > STDERR_FILENO in uv__close().
-	 * Dup stdio fds so libuv can safely close the copy. The copy is close-on-exec: a child that
-	 * inherited it would hold the parent's stdout open, and a reader of that stdout would not get
-	 * EOF when PHP exits. */
+	/* Unix only: a stream handle closes its descriptor in uv_close(), and libuv asserts
+	 * fd > STDERR_FILENO there. The handle gets a copy of its own; the caller's descriptor is
+	 * closed with it unless ZEND_ASYNC_IO_PRESERVE_FD keeps it for the caller, as a stream
+	 * released to a caller by a cast needs (proc_open() of php://stdout). The copy is
+	 * close-on-exec: a child that inherited it would hold the parent's stdout open, and a reader
+	 * of that stdout would not get EOF when PHP exits. */
 	zend_file_descriptor_t io_fd = fd;
-	if (ZEND_ASYNC_IO_IS_STREAM(type) && fd >= 0 && fd <= STDERR_FILENO) {
+	if (ZEND_ASYNC_IO_IS_STREAM(type) && fd >= 0) {
 		io_fd = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
 		if (io_fd < 0) {
 			pefree(io, 0);
@@ -6989,8 +6991,8 @@ static bool libuv_io_close(zend_async_io_t *io_base)
 	}
 
 close_orig_fd:
-	/* Close the original stdio fd that was dup'd in libuv_io_create,
-	 * unless PRESERVE_FD is set (e.g. stdout/stderr kept open for shutdown output). */
+	/* Close the caller's descriptor that libuv_io_create() copied, unless PRESERVE_FD keeps it
+	 * (stdout/stderr kept open for shutdown output, a stream released by a cast, a detach). */
 	if (io->orig_fd >= 0 && !(io->base.state & ZEND_ASYNC_IO_PRESERVE_FD)) {
 #ifdef PHP_WIN32
 		_close(io->orig_fd);
