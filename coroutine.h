@@ -68,6 +68,10 @@ struct _async_coroutine_s
 	/* Resumed with the exit token by async_coroutine_terminate(): its unwind is not an exit(). */
 	bool terminated;
 
+	/* Listed in ASYNC_G(unobserved_exceptions): finished with an exception that waits for await()
+	 * while the handle is kept. */
+	bool exception_unobserved;
+
 	/* PHP object handle. */
 	zend_object std;
 };
@@ -100,6 +104,8 @@ void async_coroutine_finalize(async_coroutine_t *coroutine);
 void async_coroutine_set_background(async_coroutine_t *coroutine);
 void async_coroutine_finalize_from_scheduler(async_coroutine_t *coroutine);
 bool async_coroutine_suspend(const bool from_main, const bool is_bailout);
+void async_coroutine_report_unobserved_exceptions(void);
+void async_coroutine_unobserved_exceptions_dtor(void);
 bool async_coroutine_resume(zend_coroutine_t *coroutine, zend_object *error, const bool transfer_error);
 bool async_coroutine_cancel(zend_coroutine_t *zend_coroutine,
 							zend_object *error,

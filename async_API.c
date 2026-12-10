@@ -218,6 +218,7 @@ static bool engine_shutdown(void)
 	circular_buffer_dtor(&ASYNC_G(coroutine_queue));
 	circular_buffer_dtor(&ASYNC_G(resumed_coroutines));
 	zend_hash_destroy(&ASYNC_G(coroutines));
+	async_coroutine_unobserved_exceptions_dtor();
 	zend_hash_destroy(&ASYNC_G(deadlock_channels));
 	zend_hash_destroy(&ASYNC_G(thread_channels));
 

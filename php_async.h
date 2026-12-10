@@ -89,6 +89,9 @@ circular_buffer_t coroutine_queue;
 circular_buffer_t resumed_coroutines;
 /* List of coroutines  */
 HashTable coroutines;
+/* Finished coroutines whose exception waits for await() while the handle is kept; no reference.
+ * Reported at shutdown, when PHP code still runs, if nobody observed them. */
+HashTable unobserved_exceptions;
 /* Coroutines of `coroutines` that are background work (async_coroutine_t.background):
  * the scheduler does not wait for them, and cancels them once only they are left. */
 uint32_t background_coroutines;

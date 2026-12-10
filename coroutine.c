@@ -180,12 +180,79 @@ static void coroutine_report_unobserved_exception(zend_object *exception)
 	}
 }
 
+/* PHP code can still run: the executor is active and its values are not being destroyed. Past
+ * that point a user handler or __toString() cannot be called. */
+static zend_always_inline bool coroutine_can_report_exception(void)
+{
+	return EG(active) && false == (EG(flags) & EG_FLAGS_IN_RESOURCE_SHUTDOWN);
+}
+
+static void coroutine_track_unobserved_exception(async_coroutine_t *coroutine)
+{
+	if (false == coroutine->exception_unobserved) {
+		coroutine->exception_unobserved = true;
+		zend_hash_index_add_ptr(&ASYNC_G(unobserved_exceptions), async_ptr_to_index(coroutine), coroutine);
+	}
+}
+
+static void coroutine_untrack_unobserved_exception(async_coroutine_t *coroutine)
+{
+	if (coroutine->exception_unobserved) {
+		coroutine->exception_unobserved = false;
+		zend_hash_index_del(&ASYNC_G(unobserved_exceptions), async_ptr_to_index(coroutine));
+	}
+}
+
+/* Reports the exceptions of finished coroutines that nobody awaited while their handles are still
+ * kept: in an array, a property, a static variable or a cycle. Such a handle is destroyed only once
+ * PHP code can no longer run, so its destructor cannot report. Called at shutdown, after the
+ * destructors and the last scheduler pass. */
+void async_coroutine_report_unobserved_exceptions(void)
+{
+	HashTable *table = &ASYNC_G(unobserved_exceptions);
+
+	/* A user handler may finish more coroutines with exceptions: the table is read until empty. */
+	while (zend_hash_num_elements(table) > 0) {
+		HashPosition position;
+		zend_hash_internal_pointer_reset_ex(table, &position);
+		async_coroutine_t *coroutine = zend_hash_get_current_data_ptr_ex(table, &position);
+		coroutine_untrack_unobserved_exception(coroutine);
+
+		zend_object *exception = coroutine->coroutine.exception;
+
+		if (exception == NULL || ZEND_ASYNC_EVENT_WILL_EXC_CAUGHT(&coroutine->coroutine.event)
+			|| instanceof_function(exception->ce, ZEND_ASYNC_GET_CE(ZEND_ASYNC_EXCEPTION_CANCELLATION))) {
+			continue;
+		}
+
+		coroutine->coroutine.exception = NULL;
+		ZEND_ASYNC_EVENT_SET_EXC_CAUGHT(&coroutine->coroutine.event);
+		coroutine_report_unobserved_exception(exception);
+	}
+}
+
+/* Forgets the coroutines still listed, which stay alive past the request's async state. */
+void async_coroutine_unobserved_exceptions_dtor(void)
+{
+	async_coroutine_t *coroutine;
+
+	ZEND_HASH_FOREACH_PTR(&ASYNC_G(unobserved_exceptions), coroutine)
+	{
+		coroutine->exception_unobserved = false;
+	}
+	ZEND_HASH_FOREACH_END();
+
+	zend_hash_destroy(&ASYNC_G(unobserved_exceptions));
+}
+
 static void coroutine_object_destroy(zend_object *object)
 {
 	async_coroutine_t *coroutine = (async_coroutine_t *) ZEND_ASYNC_OBJECT_TO_EVENT(object);
 
 	ZEND_ASSERT(ZEND_ASYNC_WAKER_NOT_IN_QUEUE(&coroutine->waker) &&
 				"Coroutine waker must be dequeued before destruction");
+
+	coroutine_untrack_unobserved_exception(coroutine);
 
 	/* Unlink fiber if still attached to prevent use-after-free. */
 	if (ZEND_COROUTINE_IS_FIBER(&coroutine->coroutine) && coroutine->coroutine.extended_data != NULL) {
@@ -244,8 +311,11 @@ static void coroutine_object_destroy(zend_object *object)
 			OBJ_RELEASE(exception);
 		} else if (EG(current_execute_data) != NULL) {
 			async_rethrow_exception(exception);
-		} else {
+		} else if (coroutine_can_report_exception()) {
 			coroutine_report_unobserved_exception(exception);
+		} else {
+			/* Too late for PHP code; async_coroutine_report_unobserved_exceptions() ran before. */
+			OBJ_RELEASE(exception);
 		}
 	}
 
@@ -265,6 +335,7 @@ static void coroutine_free(zend_object *object)
 {
 	async_coroutine_t *coroutine = (async_coroutine_t *) ZEND_ASYNC_OBJECT_TO_EVENT(object);
 
+	coroutine_untrack_unobserved_exception(coroutine);
 	zend_async_callbacks_free(&coroutine->coroutine.event);
 	zend_object_std_dtor(object);
 }
@@ -772,6 +843,7 @@ void async_coroutine_finalize(async_coroutine_t *coroutine)
 			ZEND_ASYNC_EVENT_SET_EXC_CAUGHT(&coroutine->coroutine.event);
 			async_rethrow_exception(exception);
 		} else if (exception != NULL) {
+			coroutine_track_unobserved_exception(coroutine);
 			OBJ_RELEASE(exception);
 			exception = NULL;
 		}
@@ -835,13 +907,22 @@ void async_coroutine_finalize(async_coroutine_t *coroutine)
 bool async_coroutine_suspend(const bool from_main, const bool is_bailout)
 {
 	if (UNEXPECTED(from_main)) {
+		bool result = true;
+
 		// If the Scheduler was never used, it means no coroutines were created,
 		// so execution can be finished without doing anything.
-		if (circular_buffer_is_empty(&ASYNC_G(microtasks)) && zend_hash_num_elements(&ASYNC_G(coroutines)) == 0) {
-			return true;
+		if (circular_buffer_is_not_empty(&ASYNC_G(microtasks)) || zend_hash_num_elements(&ASYNC_G(coroutines)) > 0) {
+			result = async_scheduler_main_coroutine_suspend(is_bailout);
 		}
 
-		return async_scheduler_main_coroutine_suspend(is_bailout);
+		/* The pass that php_request_shutdown() makes after the destructors is the last point where a
+		 * kept handle's exception can still be reported; the pass after the script is too early, as
+		 * a shutdown function or a destructor may still await it. */
+		if ((EG(flags) & EG_FLAGS_IN_SHUTDOWN) && coroutine_can_report_exception()) {
+			async_coroutine_report_unobserved_exceptions();
+		}
+
+		return result;
 	}
 
 	return async_scheduler_coroutine_suspend();
@@ -1561,6 +1642,8 @@ METHOD(getException)
 		RETURN_NULL();
 	}
 
+	/* Reading the exception observes it: it is not reported as uncaught at shutdown. */
+	ZEND_ASYNC_EVENT_SET_EXC_CAUGHT(&coroutine->coroutine.event);
 	RETURN_OBJ_COPY(coroutine->coroutine.exception);
 }
 
