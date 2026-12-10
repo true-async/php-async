@@ -161,6 +161,25 @@ static zend_object *coroutine_object_create(zend_class_entry *class_entry)
 	return &coroutine->std;
 }
 
+/* Reports an exception nobody observed when no PHP frame is left to throw it into, the way an
+ * uncaught exception is reported: through set_exception_handler(), else as a fatal error. Set into
+ * EG(exception) instead, it would outlive the destructor at shutdown and be lost. Takes ownership.
+ * A pending exception wins: only one is in flight, and this one is dropped. */
+static void coroutine_report_unobserved_exception(zend_object *exception)
+{
+	if (UNEXPECTED(EG(exception) != NULL)) {
+		OBJ_RELEASE(exception);
+		return;
+	}
+
+	EG(exception) = exception;
+	zend_try_exception_handler();
+
+	if (EG(exception) != NULL) {
+		zend_exception_error(EG(exception), E_ERROR);
+	}
+}
+
 static void coroutine_object_destroy(zend_object *object)
 {
 	async_coroutine_t *coroutine = (async_coroutine_t *) ZEND_ASYNC_OBJECT_TO_EVENT(object);
@@ -220,12 +239,13 @@ static void coroutine_object_destroy(zend_object *object)
 		zend_object *exception = coroutine->coroutine.exception;
 		coroutine->coroutine.exception = NULL;
 
-		if (EG(current_execute_data) != NULL &&
-			!ZEND_ASYNC_EVENT_WILL_EXC_CAUGHT(&coroutine->coroutine.event) &&
-			!instanceof_function(exception->ce, ZEND_ASYNC_GET_CE(ZEND_ASYNC_EXCEPTION_CANCELLATION))) {
+		if (ZEND_ASYNC_EVENT_WILL_EXC_CAUGHT(&coroutine->coroutine.event) ||
+			instanceof_function(exception->ce, ZEND_ASYNC_GET_CE(ZEND_ASYNC_EXCEPTION_CANCELLATION))) {
+			OBJ_RELEASE(exception);
+		} else if (EG(current_execute_data) != NULL) {
 			async_rethrow_exception(exception);
 		} else {
-			OBJ_RELEASE(exception);
+			coroutine_report_unobserved_exception(exception);
 		}
 	}
 
