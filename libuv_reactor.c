@@ -1722,7 +1722,13 @@ static void libuv_handle_signal_events(const int signum)
 static void libuv_add_process_event(zend_async_event_t *event)
 {
 	// Ensure SIGCHLD handler exists
-	libuv_get_or_create_signal_handler(SIGCHLD);
+	uv_signal_t *handler = libuv_get_or_create_signal_handler(SIGCHLD);
+
+	/* A process waiter keeps the loop alive: a handler kept only for a pcntl subscriber is unref'd
+	 * (libuv_release_process_watch), and the counted event would wait on a loop that never runs. */
+	if (handler != NULL) {
+		uv_ref((uv_handle_t *) handler);
+	}
 }
 
 /* }}} */
