@@ -756,6 +756,17 @@ static zend_always_inline uint32_t live_coroutines(void)
 	return zend_hash_num_elements(&ASYNC_G(coroutines)) - ASYNC_G(background_coroutines);
 }
 
+/* Only background coroutines are left and nothing can wake one: no microtask, and the reactor is not
+ * alive, i.e. no event is counted or libuv holds no handle or request at all. The event count alone
+ * is not enough: with libuv holding nothing, a counted event can never fire, and waiting on it spins
+ * the loop. Nor is libuv alone: a hidden timer keeps firing while a handle the reactor does
+ * not count keeps libuv alive. */
+static zend_always_inline bool only_background_coroutines_left(void)
+{
+	return ASYNC_G(background_coroutines) > 0 && live_coroutines() == 0
+		   && circular_buffer_is_empty(&ASYNC_G(microtasks)) && false == ZEND_ASYNC_REACTOR_LOOP_ALIVE();
+}
+
 /* Ends every background coroutine: they are work no other coroutine waits for, so once only they
  * are left the script is over. A coroutine not cancelled yet gets the graceful exit, which no catch
  * block takes; protection is cleared, since a protected coroutine only defers a cancellation. One
@@ -1777,8 +1788,7 @@ static zend_always_inline bool scheduler_next_tick(void)
 
 	/* A background coroutine alone can live in this fast path, the hidden timer resuming it each
 	 * tick, without ever reaching the scheduler loop's check: end it here as there. */
-	if (UNEXPECTED(ASYNC_G(background_coroutines) > 0 && live_coroutines() == 0
-				   && ZEND_ASYNC_ACTIVE_EVENT_COUNT == 0 && circular_buffer_is_empty(&ASYNC_G(microtasks)))) {
+	if (UNEXPECTED(only_background_coroutines_left())) {
 		if (UNEXPECTED(end_background_coroutines(false))) {
 			if (UNEXPECTED(switch_to_scheduler(transfer))) {
 				return true;
@@ -2193,11 +2203,9 @@ ZEND_STACK_ALIGNED void fiber_entry(zend_fiber_transfer *transfer)
 
 			TRY_HANDLE_EXCEPTION();
 
-			/* Only background coroutines are left and no counted event can wake one: the script is
-			 * over. Decided on the event count alone: a hidden timer keeps firing while a handle the
-			 * reactor does not count keeps libuv alive, so the queue may never be empty here. */
-			if (UNEXPECTED(ASYNC_G(background_coroutines) > 0 && live_coroutines() == 0
-						   && ZEND_ASYNC_ACTIVE_EVENT_COUNT == 0 && circular_buffer_is_empty(&ASYNC_G(microtasks)))) {
+			/* Only background coroutines are left and nothing can wake one: the script is over. Not
+			 * gated on an empty queue: a hidden timer resuming one may keep it from ever emptying. */
+			if (UNEXPECTED(only_background_coroutines_left())) {
 				if (UNEXPECTED(end_background_coroutines(
 							false == was_executed && circular_buffer_is_empty(coroutine_queue)))) {
 					break;
