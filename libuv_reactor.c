@@ -2225,6 +2225,15 @@ static bool libuv_process_event_stop(zend_async_event_t *event)
 
 #else
 // Unix process handle
+/* Closes a process event whose child start() found already exited. The event was never counted,
+ * so stop() would return at once and leave it open: a detached event would then stay in the table,
+ * watched for a child that is gone, until the request ends. */
+static void libuv_settle_process_event(zend_async_event_t *event)
+{
+	ZEND_ASYNC_EVENT_SET_CLOSED(event);
+	libuv_remove_process_event(event);
+}
+
 static bool libuv_process_event_start(zend_async_event_t *event)
 {
 	EVENT_START_PROLOGUE(event);
@@ -2249,7 +2258,7 @@ static bool libuv_process_event_start(zend_async_event_t *event)
 			process->event.exit_code = -1;
 		}
 
-		event->stop(event);
+		libuv_settle_process_event(event);
 		ZEND_ASYNC_CALLBACKS_NOTIFY(&process->event.base, NULL, NULL);
 		return true;
 	} else if (result == 0) {
@@ -2261,7 +2270,7 @@ static bool libuv_process_event_start(zend_async_event_t *event)
 		if (errno == ECHILD) {
 			/* Child was already reaped externally. Treat as exited with unknown status. */
 			process->event.exit_code = -1;
-			event->stop(event);
+			libuv_settle_process_event(event);
 			ZEND_ASYNC_CALLBACKS_NOTIFY(&process->event.base, NULL, NULL);
 			return true;
 		}
