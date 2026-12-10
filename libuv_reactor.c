@@ -683,6 +683,14 @@ static bool libuv_poll_start(zend_async_event_t *event)
 
 	async_poll_event_t *poll = (async_poll_event_t *) (event);
 
+	/* An empty mask arms nothing in libuv; counting it would keep the scheduler waiting on an event
+	 * that cannot fire. The base event of a stream starts this way; its proxies arm the handle
+	 * with their masks and are counted themselves. The event is counted only when started with a
+	 * non-empty mask, so stop() of a base started empty does nothing: dispose closes its handle. */
+	if (poll->event.events == 0) {
+		return true;
+	}
+
 	const int error = uv_poll_start(&poll->uv_handle, poll->event.events, on_poll_event);
 
 	if (error < 0) {
@@ -1714,7 +1722,13 @@ static void libuv_handle_signal_events(const int signum)
 static void libuv_add_process_event(zend_async_event_t *event)
 {
 	// Ensure SIGCHLD handler exists
-	libuv_get_or_create_signal_handler(SIGCHLD);
+	uv_signal_t *handler = libuv_get_or_create_signal_handler(SIGCHLD);
+
+	/* A process waiter keeps the loop alive: a handler kept only for a pcntl subscriber is unref'd
+	 * (libuv_release_process_watch), and the counted event would wait on a loop that never runs. */
+	if (handler != NULL) {
+		uv_ref((uv_handle_t *) handler);
+	}
 }
 
 /* }}} */
