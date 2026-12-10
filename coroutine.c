@@ -161,12 +161,155 @@ static zend_object *coroutine_object_create(zend_class_entry *class_entry)
 	return &coroutine->std;
 }
 
+/* Reports an exception nobody observed when no PHP frame is left to throw it into, the way an
+ * uncaught exception is reported: through set_exception_handler(), else as a fatal error. Set into
+ * EG(exception) instead, it would outlive the destructor at shutdown and be lost. Takes ownership.
+ * A pending exception wins: only one is in flight, and this one is dropped. Without `use_handler`
+ * the exception is fatal at once, as Zend reports an exception thrown while a handler runs. */
+static void coroutine_report_unobserved_exception(zend_object *exception, const bool use_handler)
+{
+	if (UNEXPECTED(EG(exception) != NULL)) {
+		OBJ_RELEASE(exception);
+		return;
+	}
+
+	EG(exception) = exception;
+
+	if (use_handler) {
+		zend_try_exception_handler();
+	}
+
+	if (EG(exception) != NULL) {
+		zend_exception_error(EG(exception), E_ERROR);
+	}
+}
+
+/* PHP code can still run: the executor is active and its values are not being destroyed. Past
+ * that point a user handler or __toString() cannot be called. */
+static zend_always_inline bool coroutine_can_report_exception(void)
+{
+	return EG(active) && false == (EG(flags) & EG_FLAGS_IN_RESOURCE_SHUTDOWN);
+}
+
+static void coroutine_track_unobserved_exception(async_coroutine_t *coroutine)
+{
+	if (false == coroutine->exception_unobserved) {
+		coroutine->exception_unobserved = true;
+		zend_hash_index_add_ptr(&ASYNC_G(unobserved_exceptions), async_ptr_to_index(coroutine), coroutine);
+	}
+}
+
+static void coroutine_untrack_unobserved_exception(async_coroutine_t *coroutine)
+{
+	if (coroutine->exception_unobserved) {
+		coroutine->exception_unobserved = false;
+		zend_hash_index_del(&ASYNC_G(unobserved_exceptions), async_ptr_to_index(coroutine));
+	}
+}
+
+/* Reports the exceptions of finished coroutines that nobody awaited while their handles are still
+ * kept: in an array, a property, a static variable or a cycle. Such a handle is destroyed only once
+ * PHP code can no longer run, so its destructor cannot report. Called at shutdown, after the
+ * destructors and a scheduler pass; reports the coroutines listed at the call, one generation.
+ * Coroutines that a report finishes are listed for the next one. */
+void async_coroutine_report_unobserved_exceptions(const bool use_handler)
+{
+	HashTable *table = &ASYNC_G(unobserved_exceptions);
+	const uint32_t count = zend_hash_num_elements(table);
+
+	if (count == 0) {
+		return;
+	}
+
+	/* A snapshot that holds each coroutine: a report may list more coroutines or drop the last
+	 * outside reference to one of this generation. */
+	async_coroutine_t **generation = safe_emalloc(count, sizeof(async_coroutine_t *), 0);
+	uint32_t index = 0;
+	async_coroutine_t *coroutine;
+
+	ZEND_HASH_FOREACH_PTR(table, coroutine)
+	{
+		GC_ADDREF(&coroutine->std);
+		generation[index++] = coroutine;
+	}
+	ZEND_HASH_FOREACH_END();
+
+	for (index = 0; index < count; index++) {
+		coroutine_untrack_unobserved_exception(generation[index]);
+	}
+
+	bool do_bailout = false;
+
+	for (index = 0; index < count; index++) {
+		coroutine = generation[index];
+		zend_object *exception = coroutine->coroutine.exception;
+
+		if (false == do_bailout && exception != NULL
+			&& false == ZEND_ASYNC_EVENT_WILL_EXC_CAUGHT(&coroutine->coroutine.event)
+			&& false == instanceof_function(exception->ce, ZEND_ASYNC_GET_CE(ZEND_ASYNC_EXCEPTION_CANCELLATION))) {
+			coroutine->coroutine.exception = NULL;
+			ZEND_ASYNC_EVENT_SET_EXC_CAUGHT(&coroutine->coroutine.event);
+
+			/* A handler that fails fatally bails out: the generation's references are dropped first. */
+			zend_try
+			{
+				coroutine_report_unobserved_exception(exception, use_handler);
+			}
+			zend_catch
+			{
+				do_bailout = true;
+			}
+			zend_end_try();
+		}
+
+		OBJ_RELEASE(&coroutine->std);
+	}
+
+	efree(generation);
+
+	if (UNEXPECTED(do_bailout)) {
+		zend_bailout();
+	}
+}
+
+/* Marks the listed exceptions observed without reporting them: a report that keeps failing is cut
+ * here, as Zend stops after the fatal error of an exception thrown while its handler runs. */
+static void coroutine_drop_unobserved_exceptions(void)
+{
+	async_coroutine_t *coroutine;
+
+	ZEND_HASH_FOREACH_PTR(&ASYNC_G(unobserved_exceptions), coroutine)
+	{
+		coroutine->exception_unobserved = false;
+		ZEND_ASYNC_EVENT_SET_EXC_CAUGHT(&coroutine->coroutine.event);
+	}
+	ZEND_HASH_FOREACH_END();
+
+	zend_hash_clean(&ASYNC_G(unobserved_exceptions));
+}
+
+/* Forgets the coroutines still listed, which stay alive past the request's async state. */
+void async_coroutine_unobserved_exceptions_dtor(void)
+{
+	async_coroutine_t *coroutine;
+
+	ZEND_HASH_FOREACH_PTR(&ASYNC_G(unobserved_exceptions), coroutine)
+	{
+		coroutine->exception_unobserved = false;
+	}
+	ZEND_HASH_FOREACH_END();
+
+	zend_hash_destroy(&ASYNC_G(unobserved_exceptions));
+}
+
 static void coroutine_object_destroy(zend_object *object)
 {
 	async_coroutine_t *coroutine = (async_coroutine_t *) ZEND_ASYNC_OBJECT_TO_EVENT(object);
 
 	ZEND_ASSERT(ZEND_ASYNC_WAKER_NOT_IN_QUEUE(&coroutine->waker) &&
 				"Coroutine waker must be dequeued before destruction");
+
+	coroutine_untrack_unobserved_exception(coroutine);
 
 	/* Unlink fiber if still attached to prevent use-after-free. */
 	if (ZEND_COROUTINE_IS_FIBER(&coroutine->coroutine) && coroutine->coroutine.extended_data != NULL) {
@@ -220,11 +363,15 @@ static void coroutine_object_destroy(zend_object *object)
 		zend_object *exception = coroutine->coroutine.exception;
 		coroutine->coroutine.exception = NULL;
 
-		if (EG(current_execute_data) != NULL &&
-			!ZEND_ASYNC_EVENT_WILL_EXC_CAUGHT(&coroutine->coroutine.event) &&
-			!instanceof_function(exception->ce, ZEND_ASYNC_GET_CE(ZEND_ASYNC_EXCEPTION_CANCELLATION))) {
+		if (ZEND_ASYNC_EVENT_WILL_EXC_CAUGHT(&coroutine->coroutine.event) ||
+			instanceof_function(exception->ce, ZEND_ASYNC_GET_CE(ZEND_ASYNC_EXCEPTION_CANCELLATION))) {
+			OBJ_RELEASE(exception);
+		} else if (EG(current_execute_data) != NULL) {
 			async_rethrow_exception(exception);
+		} else if (coroutine_can_report_exception()) {
+			coroutine_report_unobserved_exception(exception, true);
 		} else {
+			/* Too late for PHP code; async_coroutine_report_unobserved_exceptions() ran before. */
 			OBJ_RELEASE(exception);
 		}
 	}
@@ -245,6 +392,7 @@ static void coroutine_free(zend_object *object)
 {
 	async_coroutine_t *coroutine = (async_coroutine_t *) ZEND_ASYNC_OBJECT_TO_EVENT(object);
 
+	coroutine_untrack_unobserved_exception(coroutine);
 	zend_async_callbacks_free(&coroutine->coroutine.event);
 	zend_object_std_dtor(object);
 }
@@ -752,6 +900,7 @@ void async_coroutine_finalize(async_coroutine_t *coroutine)
 			ZEND_ASYNC_EVENT_SET_EXC_CAUGHT(&coroutine->coroutine.event);
 			async_rethrow_exception(exception);
 		} else if (exception != NULL) {
+			coroutine_track_unobserved_exception(coroutine);
 			OBJ_RELEASE(exception);
 			exception = NULL;
 		}
@@ -812,16 +961,70 @@ void async_coroutine_finalize(async_coroutine_t *coroutine)
  * @param from_main For main coroutine
  * @param is_bailout Whether this is called during bailout
  */
+#define COROUTINE_REPORTED_GENERATIONS 2
+
+static zend_always_inline bool coroutine_scheduler_has_work(void)
+{
+	return circular_buffer_is_not_empty(&ASYNC_G(microtasks)) || zend_hash_num_elements(&ASYNC_G(coroutines)) > 0;
+}
+
 bool async_coroutine_suspend(const bool from_main, const bool is_bailout)
 {
 	if (UNEXPECTED(from_main)) {
-		// If the Scheduler was never used, it means no coroutines were created,
-		// so execution can be finished without doing anything.
-		if (circular_buffer_is_empty(&ASYNC_G(microtasks)) && zend_hash_num_elements(&ASYNC_G(coroutines)) == 0) {
-			return true;
-		}
+		/* The pass that php_request_shutdown() makes after the destructors is the last point where a
+		 * kept handle's exception can still be reported; the pass after the script is too early, as
+		 * a shutdown function or a destructor may still await it. A user handler may start async
+		 * work, so the scheduler runs again until a report leaves nothing to run. */
+		const bool report = (EG(flags) & EG_FLAGS_IN_SHUTDOWN) && coroutine_can_report_exception();
+		/* The first generation goes to set_exception_handler(), the second, failures of reporting the
+		 * first, is fatal; later ones are dropped, or a report that fails again never ends. */
+		uint32_t generation = 0;
+		bool result = true;
 
-		return async_scheduler_main_coroutine_suspend(is_bailout);
+		do {
+			// If the Scheduler was never used, it means no coroutines were created,
+			// so execution can be finished without doing anything.
+			if (coroutine_scheduler_has_work()) {
+				result = async_scheduler_main_coroutine_suspend(is_bailout);
+			}
+
+			if (false == report || zend_hash_num_elements(&ASYNC_G(unobserved_exceptions)) == 0) {
+				break;
+			}
+
+			if (generation >= COROUTINE_REPORTED_GENERATIONS) {
+				coroutine_drop_unobserved_exceptions();
+				continue;
+			}
+
+			/* A handler that fails fatally bails out, possibly with the scheduler it started still
+			 * running: it gets its bailout pass, as main/main.c gives the script, or its timers fire
+			 * after the object store is gone. */
+			bool do_bailout = false;
+
+			zend_try
+			{
+				async_coroutine_report_unobserved_exceptions(generation == 0);
+			}
+			zend_catch
+			{
+				do_bailout = true;
+			}
+			zend_end_try();
+
+			if (UNEXPECTED(do_bailout)) {
+				if (coroutine_scheduler_has_work()) {
+					async_scheduler_main_coroutine_suspend(true);
+				}
+
+				zend_bailout();
+			}
+
+			generation++;
+		} while (EG(exception) == NULL
+				 && (coroutine_scheduler_has_work() || zend_hash_num_elements(&ASYNC_G(unobserved_exceptions)) > 0));
+
+		return result;
 	}
 
 	return async_scheduler_coroutine_suspend();
@@ -1541,6 +1744,8 @@ METHOD(getException)
 		RETURN_NULL();
 	}
 
+	/* Reading the exception observes it: it is not reported as uncaught at shutdown. */
+	ZEND_ASYNC_EVENT_SET_EXC_CAUGHT(&coroutine->coroutine.event);
 	RETURN_OBJ_COPY(coroutine->coroutine.exception);
 }
 
