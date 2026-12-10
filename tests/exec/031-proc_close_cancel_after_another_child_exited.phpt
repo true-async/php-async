@@ -15,7 +15,8 @@ use function Async\delay;
 $short = proc_open(['sleep', '0.05'], [], $pipes);
 
 $waiter = spawn(function () {
-    $long = proc_open(['sleep', '2'], [], $pipes);
+    $null = ['file', '/dev/null', 'w'];
+    $long = proc_open(['sleep', '2'], [0 => ['file', '/dev/null', 'r'], 1 => $null, 2 => $null], $pipes);
     try {
         proc_close($long);
     } catch (Async\AsyncCancellation $e) {
