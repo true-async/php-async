@@ -1608,7 +1608,13 @@ static zend_always_inline void coroutine_call_finally_handlers(async_coroutine_t
 	// During bailout, don't call finally handlers — just destroy them
 	if (UNEXPECTED(ZEND_COROUTINE_IS_BAILOUT(&coroutine->coroutine)
 		|| (coroutine->coroutine.scope != NULL && ZEND_ASYNC_SCOPE_IS_BAILOUT(coroutine->coroutine.scope)))) {
+		/* The captured values may hold the last reference to a socket, whose close waits for the
+		 * peer on Windows. The coroutine being torn down cannot suspend for it: in the scheduler
+		 * context every such wait takes its synchronous path. */
+		const bool in_scheduler_context = ZEND_ASYNC_SCHEDULER_CONTEXT;
+		ZEND_ASYNC_SCHEDULER_CONTEXT = true;
 		zend_array_destroy(finally_handlers);
+		ZEND_ASYNC_SCHEDULER_CONTEXT = in_scheduler_context;
 		return;
 	}
 
