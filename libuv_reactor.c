@@ -46,6 +46,13 @@
 #include <limits.h>
 #endif
 
+/* libuv_io_create() gives a pipe or terminal handle a copy of the caller's descriptor, and the
+ * stream detach in php-src keeps the stream's own descriptor from ABI 0.28 on. Against an older
+ * php-src, shutdown output is lost and descriptors are closed twice. */
+#if ZEND_ASYNC_API_VERSION_NUMBER < ((0 << 16) | (28 << 8))
+#error "this php-async needs php-src with the async ABI 0.28 or later"
+#endif
+
 #ifdef ZEND_SIGNALS
 #include "Zend/zend_signal.h"
 
@@ -6172,6 +6179,19 @@ libuv_fs_open(const char *path, const int flags, const int mode)
 }
 /* }}} */
 
+#ifndef PHP_WIN32
+/* Closes the copy libuv_io_create() made when no handle adopted it. */
+static void io_create_drop_copy(async_io_t *io)
+{
+	if (io->orig_fd >= 0) {
+		close(io->crt_fd);
+		io->orig_fd = -1;
+	}
+}
+#else
+#define io_create_drop_copy(io) ((void) 0)
+#endif
+
 /* {{{ libuv_io_create */
 static zend_async_io_t *
 libuv_io_create(const zend_file_descriptor_t fd, const zend_async_io_type type, const uint32_t state)
@@ -6183,16 +6203,18 @@ libuv_io_create(const zend_file_descriptor_t fd, const zend_async_io_type type, 
 	io->orig_fd = -1;
 
 #ifndef PHP_WIN32
-	/* Unix only: a stream handle closes its descriptor in uv_close(), and libuv asserts
-	 * fd > STDERR_FILENO there. The handle gets a copy of its own; the caller's descriptor is
-	 * closed with it unless ZEND_ASYNC_IO_PRESERVE_FD keeps it for the caller, as a stream
-	 * released to a caller by a cast needs (proc_open() of php://stdout). The copy is
-	 * close-on-exec: a child that inherited it would hold the parent's stdout open, and a reader
-	 * of that stdout would not get EOF when PHP exits. */
+	/* Unix only: a pipe or terminal handle closes its descriptor in uv_close(), and libuv
+	 * asserts fd > STDERR_FILENO there. The handle gets a copy of its own; the caller's
+	 * descriptor is closed with it unless ZEND_ASYNC_IO_PRESERVE_FD keeps it for the caller, as a
+	 * stream released to a caller by a cast needs (proc_open() of php://stdout). The copy costs
+	 * one descriptor per stream. A TCP socket is copied only for 0-2: the server hands its
+	 * connections over and would hold two descriptors for each. The copy is close-on-exec: a
+	 * child that inherited it would hold the parent's stdout open. */
 	zend_file_descriptor_t io_fd = fd;
-	if (ZEND_ASYNC_IO_IS_STREAM(type) && fd >= 0) {
+	if (ZEND_ASYNC_IO_IS_STREAM(type) && fd >= 0 && (type != ZEND_ASYNC_IO_TYPE_TCP || fd <= STDERR_FILENO)) {
 		io_fd = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
 		if (io_fd < 0) {
+			async_throw_error("Failed to copy descriptor %d for the IO handle: %s", (int) fd, strerror(errno));
 			pefree(io, 0);
 			return NULL;
 		}
@@ -6228,6 +6250,7 @@ libuv_io_create(const zend_file_descriptor_t fd, const zend_async_io_type type, 
 
 		if (UNEXPECTED(error < 0)) {
 			async_throw_error("Failed to initialize pipe handle: %s", uv_strerror(error));
+			io_create_drop_copy(io);
 			pefree(io, 0);
 			return NULL;
 		}
@@ -6236,6 +6259,7 @@ libuv_io_create(const zend_file_descriptor_t fd, const zend_async_io_type type, 
 
 		if (UNEXPECTED(error < 0)) {
 			async_throw_error("Failed to open pipe handle: %s", uv_strerror(error));
+			io_create_drop_copy(io);
 			io->handle.pipe.data = io;
 			uv_close((uv_handle_t *) &io->handle.pipe, io_close_cb);
 			return NULL;
@@ -6248,9 +6272,22 @@ libuv_io_create(const zend_file_descriptor_t fd, const zend_async_io_type type, 
 
 		if (UNEXPECTED(error < 0)) {
 			async_throw_error("Failed to initialize TTY handle: %s", uv_strerror(error));
+			io_create_drop_copy(io);
 			pefree(io, 0);
 			return NULL;
 		}
+
+		/* uv_tty_init() reopens a terminal, puts the new file over the descriptor it was given
+		 * and works on the reopened one, which uv_close() closes. Our copy then names a file
+		 * nothing else closes: it is closed here, and the handle's descriptor is the io's. */
+#ifndef PHP_WIN32
+		uv_os_fd_t tty_fd;
+		if (io->orig_fd >= 0 && uv_fileno((uv_handle_t *) &io->handle.tty, &tty_fd) == 0 && tty_fd != io->crt_fd) {
+			close(io->crt_fd);
+			io->crt_fd = tty_fd;
+			io->base.descriptor.fd = tty_fd;
+		}
+#endif
 
 		io->handle.tty.data = io;
 	} else if (type == ZEND_ASYNC_IO_TYPE_TCP) {
