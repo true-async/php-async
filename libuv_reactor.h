@@ -175,7 +175,7 @@ struct _async_io_t
 {
 	zend_async_io_t base;
 	int crt_fd;
-	int orig_fd;   /* original stdio fd (0/1/2) when dup'd, or -1 */
+	int orig_fd;   /* the caller's descriptor when the handle works on a copy (Unix pipe, tty; TCP 0-2), or -1 */
 	async_io_req_t *active_req;
 
 	/* File-write serialization: at most one uv_fs_write may be in flight
