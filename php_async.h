@@ -50,8 +50,8 @@ PHP_ASYNC_API extern zend_class_entry *async_ce_fs_watcher;
 PHP_ASYNC_API extern zend_class_entry *async_ce_circuit_breaker_strategy;
 
 #define PHP_ASYNC_NAME "true_async"
-#define PHP_ASYNC_VERSION "1.0.2"
-#define PHP_ASYNC_NAME_VERSION "true async v1.0.2"
+#define PHP_ASYNC_VERSION "1.0.3"
+#define PHP_ASYNC_NAME_VERSION "true async v1.0.3"
 
 #define REACTOR_CHECK_INTERVAL (100 * 1000000) // ms in nanoseconds
 
@@ -89,6 +89,9 @@ circular_buffer_t coroutine_queue;
 circular_buffer_t resumed_coroutines;
 /* List of coroutines  */
 HashTable coroutines;
+/* Finished coroutines whose exception waits for await() while the handle is kept; no reference.
+ * Reported at shutdown, when PHP code still runs, if nobody observed them. */
+HashTable unobserved_exceptions;
 /* Coroutines of `coroutines` that are background work (async_coroutine_t.background):
  * the scheduler does not wait for them, and cancels them once only they are left. */
 uint32_t background_coroutines;
