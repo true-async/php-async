@@ -280,6 +280,9 @@ struct _async_udp_req_t
 
 void async_libuv_reactor_register(void);
 
+/* Puts back O_NONBLOCK of descriptors 0-2 as the reactor first found them; process exit only. */
+void libuv_restore_stdio_flags(void);
+
 /* Reinitializes the reactor loop in a freshly-forked child (uv_loop_fork). */
 void libuv_after_fork_child(void);
 

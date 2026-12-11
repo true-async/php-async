@@ -1851,6 +1851,7 @@ ZEND_MINIT_FUNCTION(async)
 
 ZEND_MSHUTDOWN_FUNCTION(async)
 {
+	libuv_restore_stdio_flags();
 	UNREGISTER_INI_ENTRIES();
 	async_cpu_info_module_shutdown();
 
