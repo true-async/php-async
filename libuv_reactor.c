@@ -6180,6 +6180,52 @@ libuv_fs_open(const char *path, const int flags, const int mode)
 /* }}} */
 
 #ifndef PHP_WIN32
+/* O_NONBLOCK of descriptors 0-2 as the reactor first found them, -1 if untouched, and the process
+ * that recorded it. A pipe handle sets the flag on the open file it shares with the shell and the
+ * other programs of a pipeline; at exit it is put back, or the next writer on that pipe fails with
+ * EAGAIN. Process-wide: the open files are, and a forked child must not restore the parent's. */
+static int stdio_startup_nonblock[STDERR_FILENO + 1] = {-1, -1, -1};
+static pid_t stdio_startup_pid = 0;
+
+static void io_record_stdio_flags(const int fd)
+{
+	if (fd < 0 || fd > STDERR_FILENO || stdio_startup_nonblock[fd] != -1) {
+		return;
+	}
+
+	const int flags = fcntl(fd, F_GETFL, 0);
+
+	if (flags != -1) {
+		stdio_startup_pid = getpid();
+		stdio_startup_nonblock[fd] = (flags & O_NONBLOCK) ? 1 : 0;
+	}
+}
+#endif
+
+void libuv_restore_stdio_flags(void)
+{
+#ifndef PHP_WIN32
+	if (stdio_startup_pid != getpid()) {
+		return;
+	}
+
+	for (int fd = 0; fd <= STDERR_FILENO; fd++) {
+		if (stdio_startup_nonblock[fd] == -1) {
+			continue;
+		}
+
+		const int flags = fcntl(fd, F_GETFL, 0);
+
+		if (flags != -1) {
+			fcntl(fd, F_SETFL, stdio_startup_nonblock[fd] ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK));
+		}
+
+		stdio_startup_nonblock[fd] = -1;
+	}
+#endif
+}
+
+#ifndef PHP_WIN32
 /* Closes the copy libuv_io_create() made when no handle adopted it. */
 static void io_create_drop_copy(async_io_t *io)
 {
@@ -6212,6 +6258,7 @@ libuv_io_create(const zend_file_descriptor_t fd, const zend_async_io_type type, 
 	 * child that inherited it would hold the parent's stdout open. */
 	zend_file_descriptor_t io_fd = fd;
 	if (ZEND_ASYNC_IO_IS_STREAM(type) && fd >= 0 && (type != ZEND_ASYNC_IO_TYPE_TCP || fd <= STDERR_FILENO)) {
+		io_record_stdio_flags(fd);
 		io_fd = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
 		if (io_fd < 0) {
 			async_throw_error("Failed to copy descriptor %d for the IO handle: %s", (int) fd, strerror(errno));
