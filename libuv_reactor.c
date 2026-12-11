@@ -4381,10 +4381,17 @@ static zend_async_exec_event_t *libuv_new_exec_event(zend_async_exec_mode exec_m
 
 	if (result) {
 		php_error_docref(NULL, E_WARNING, "Failed to spawn process: %s", uv_strerror(result));
-		uv_close((uv_handle_t *) exec->stdout_pipe, libuv_close_handle_cb);
-		uv_close((uv_handle_t *) exec->process, libuv_close_handle_cb);
-		exec->process = NULL;
-		exec->stdout_pipe = NULL;
+		/* Each handle names itself for libuv_close_handle_cb, which frees handle->data: they all
+		 * named exec, which was then freed once per handle. */
+		uv_handle_t *handles[] = { (uv_handle_t *) exec->process, (uv_handle_t *) exec->stdout_pipe,
+								   (uv_handle_t *) exec->stderr_pipe };
+		for (size_t i = 0; i < sizeof(handles) / sizeof(handles[0]); i++) {
+			if (handles[i] != NULL) {
+				handles[i]->data = handles[i];
+				uv_close(handles[i], libuv_close_handle_cb);
+			}
+		}
+		pefree(exec, 0);
 		return NULL;
 	}
 
