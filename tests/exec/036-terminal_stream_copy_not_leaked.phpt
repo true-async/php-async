@@ -32,7 +32,10 @@ $process = proc_open(
     null,
     ['REPORT' => $report] + getenv(),
 );
-stream_get_contents($pipes[1]);
+// The inner script writes nothing to the terminal; reading the master would end in EIO.
+while (proc_get_status($process)['running']) {
+    usleep(10_000);
+}
 proc_close($process);
 echo file_get_contents($report), "\n";
 unlink($report);
