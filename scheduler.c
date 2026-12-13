@@ -1938,8 +1938,10 @@ bool async_scheduler_coroutine_suspend(void)
 	}
 
 	if (UNEXPECTED(scheduler_next_tick())) {
-		/* Bailout received. Restore our coroutine context before propagating. */
+		/* Bailout received. Restore our coroutine context before propagating:
+		 * the unwinding runs in the coroutine's own request state. */
 		ZEND_ASYNC_CURRENT_COROUTINE = coroutine;
+		ZEND_ASYNC_REQUEST_SCOPE_ENTER(coroutine);
 		zend_bailout();
 	}
 
