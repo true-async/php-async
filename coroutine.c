@@ -655,6 +655,7 @@ ZEND_STACK_ALIGNED void async_coroutine_execute(async_coroutine_t *coroutine)
 	zend_async_waker_clean(&coroutine->coroutine);
 
 	ZEND_COROUTINE_SET_STARTED(&coroutine->coroutine);
+	ZEND_ASYNC_REQUEST_SCOPE_ENTER(&coroutine->coroutine);
 
 	zend_try
 	{

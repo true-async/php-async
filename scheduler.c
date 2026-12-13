@@ -1944,6 +1944,7 @@ bool async_scheduler_coroutine_suspend(void)
 	}
 
 	ZEND_ASYNC_CURRENT_COROUTINE = coroutine;
+	ZEND_ASYNC_REQUEST_SCOPE_ENTER(coroutine);
 
 	if (EXPECTED(coroutine->waker->status == ZEND_ASYNC_WAKER_QUEUED)) {
 		coroutine->waker->status = ZEND_ASYNC_WAKER_RESULT;
