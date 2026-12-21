@@ -5,8 +5,19 @@ A coroutine whose neighbour failed is not cancelled when the main script ends: n
 
 use function Async\delay;
 use function Async\spawn;
+use function Async\suspend;
 
-spawn(function () {
+$neighbour = spawn(function () {
+    delay(50);
+    echo "neighbour finished\n";
+});
+
+spawn(function () use ($neighbour) {
+    // A coroutine that has not started yet would be cancelled by the failure.
+    while (!$neighbour->isStarted()) {
+        suspend();
+    }
+
     // The handle is kept, so the exception waits for an await() instead of ending the script.
     $failed = spawn(function () {
         throw new \RuntimeException('boom');
@@ -19,11 +30,6 @@ spawn(function () {
     } catch (\RuntimeException $e) {
         echo "work done after ", $e->getMessage(), "\n";
     }
-});
-
-spawn(function () {
-    delay(50);
-    echo "neighbour finished\n";
 });
 
 echo "main ends\n";

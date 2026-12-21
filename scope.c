@@ -296,6 +296,7 @@ METHOD(cancel)
 
 	zend_async_scope_t *scope = &scope_object->scope->scope;
 
+	async_scope_mark_closed(scope);
 	ZEND_ASYNC_SCOPE_CANCEL(scope, cancellation, false, ZEND_ASYNC_SCOPE_IS_DISPOSE_SAFELY(scope));
 }
 
@@ -787,6 +788,8 @@ static void scope_timeout_coroutine_entry(void)
 	zend_object *exception =
 			async_new_exception(async_ce_cancellation_exception, "Scope has been disposed due to timeout");
 
+	async_scope_mark_closed(&scope->scope);
+
 	/* transfer_error = true: this exception is freshly created and owned here;
 	 * hand ownership to the cancel path so it is not leaked. */
 	ZEND_ASYNC_SCOPE_CANCEL(&scope->scope, exception, true, ZEND_ASYNC_SCOPE_IS_DISPOSE_SAFELY(&scope->scope));
@@ -1020,6 +1023,19 @@ void async_scope_notify_coroutine_finished(async_coroutine_t *coroutine)
 	scope->scope.try_to_dispose(&scope->scope);
 }
 
+void async_scope_mark_closed(zend_async_scope_t *zend_scope)
+{
+	const async_scope_t *scope = (async_scope_t *) zend_scope;
+
+	for (uint32_t i = 0; i < scope->scope.scopes.length; i++) {
+		async_scope_mark_closed(scope->scope.scopes.data[i]);
+	}
+
+	for (uint32_t i = 0; i < scope->coroutines.length; i++) {
+		scope->coroutines.data[i]->scope_closed = true;
+	}
+}
+
 void async_scope_mark_coroutine_zombie(async_coroutine_t *coroutine)
 {
 	async_scope_t *scope = (async_scope_t *) coroutine->coroutine.scope;
@@ -1065,6 +1081,12 @@ static bool scope_catch_or_cancel(zend_async_scope_t *scope,
 {
 	async_scope_t *async_scope = (async_scope_t *) scope;
 	transfer_error = exception != NULL ? transfer_error : false;
+
+	// Only ZEND_ASYNC_SCOPE_CLOSE() and a cancel without an exception come here with neither: a request
+	// to close, also from extensions such as curl. A failure that spreads names the scope it comes from.
+	if (is_cancellation && exception == NULL && from_scope == NULL) {
+		async_scope_mark_closed(scope);
+	}
 
 	// If this is a user action rather than an error propagated from a coroutine,
 	// and the Scope is already closed, exit immediately.
@@ -1154,12 +1176,6 @@ static bool scope_catch_or_cancel(zend_async_scope_t *scope,
 	// Then cancel all coroutines
 	for (uint32_t i = 0; i < async_scope->coroutines.length; ++i) {
 		async_coroutine_t *scope_coroutine = async_scope->coroutines.data[i];
-
-		// A failed coroutine is passed down the tree; a request to cancel has none.
-		if (coroutine == NULL) {
-			scope_coroutine->scope_closed = true;
-		}
-
 		ZEND_ASYNC_CANCEL_EX(&scope_coroutine->coroutine, is_cancellation ? exception : NULL, false, is_safely);
 		if (UNEXPECTED(EG(exception))) {
 			critical_exception = zend_exception_merge(critical_exception, true, true);
@@ -1542,6 +1558,7 @@ static void scope_destroy(zend_object *object)
 		zend_object *exception = async_new_exception(async_ce_cancellation_exception,
 													 "Scope is being disposed due to object destruction");
 
+		async_scope_mark_closed(&scope->scope);
 		ZEND_ASYNC_SCOPE_CANCEL(&scope->scope, exception, true, ZEND_ASYNC_SCOPE_IS_DISPOSE_SAFELY(&scope->scope));
 	}
 }
@@ -1610,6 +1627,7 @@ static void scope_object_free(zend_object *object)
 		zend_object *exception = async_new_exception(async_ce_cancellation_exception,
 													 "Scope is being disposed due to object destruction");
 
+		async_scope_mark_closed(&scope->scope);
 		ZEND_ASYNC_SCOPE_CANCEL(&scope->scope, exception, true, ZEND_ASYNC_SCOPE_IS_DISPOSE_SAFELY(&scope->scope));
 	}
 }
