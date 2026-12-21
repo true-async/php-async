@@ -1184,6 +1184,8 @@ METHOD(column)
 	table->columns = safe_perealloc(table->columns, table->column_count + 1, sizeof(table_column_t), 0, 1);
 	table_column_t *column = &table->columns[table->column_count++];
 	column->name = zend_string_init(ZSTR_VAL(name), ZSTR_LEN(name), true);
+	/* Only the last holder of the table releases it, whichever thread that is */
+	GC_MAKE_PERSISTENT_LOCAL(column->name);
 	/* Threads must not write the cached hash one after another */
 	zend_string_hash_val(column->name);
 	column->type = (uint32_t) type;
