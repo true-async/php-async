@@ -1088,16 +1088,20 @@ final class SharedTable implements \Iterator, \Countable
      * Declare a column. Only before create().
      *
      * @param int $size Bytes a string column holds; ignored for the other types
+     * @return bool Always true: a failure throws
      */
-    public function column(string $name, int $type, int $size = 0): void {}
+    public function column(string $name, int $type, int $size = 0): bool {}
 
     /**
      * Allocate the table. The system gives it real memory page by page, as rows are first written.
+     *
+     * @return bool Always true: a failure throws
      */
-    public function create(): void {}
+    public function create(): bool {}
 
     /**
      * Write a row. Columns left out keep their value, or are 0, 0.0 and '' in a new row.
+     * Each value is converted to the type of its column as by a cast.
      *
      * @param string $key 1 to 63 bytes
      * @param float $ttl Seconds the row lives; 0 for no limit, which also lifts an earlier one
@@ -1166,8 +1170,7 @@ final class SharedTable implements \Iterator, \Countable
      * Delete the rows whose time is over. An expired row is invisible without it and its place
      * is reused, but it takes a place and count() includes it until then.
      *
-     * An insert into a full table looks for expired rows by itself. In a table of more than
-     * 65536 rows it may give up before it has looked at all of them.
+     * An insert into a full table does it by itself where it has to.
      *
      * @return int Rows deleted
      */

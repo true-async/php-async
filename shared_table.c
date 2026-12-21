@@ -35,6 +35,7 @@
  *
  *     rows[0 .. buckets)              the first row of each bucket
  *     rows[buckets .. row_count)      the pool of rows for keys whose bucket is taken
+ *     slices[]                        when the rows of each 256 buckets expire
  *
  * The pool has as many rows as there are buckets, so the table holds the number of rows it was
  * made for whatever their keys hash to. Memory nobody wrote to is not taken from the system.
@@ -65,10 +66,10 @@
 #define TABLE_READ_TRIES 64
 #define TABLE_SPIN_ROUNDS 8
 #define TABLE_COPY_ON_STACK 1024
-/* Buckets an insert into a full table looks through at a time for expired rows, and in all */
-#define TABLE_SWEEP_SLICE 256
-#define TABLE_SWEEP_LIMIT (1u << 16)
+#define TABLE_SLICE_BUCKETS 256
 #define TABLE_NEVER INT64_MAX
+/* Seconds; as nanoseconds on top of the clock they still fit int64_t */
+#define TABLE_TTL_MAX 9e9
 
 typedef struct {
 	/* Of the bucket; used in its first row only */
@@ -92,6 +93,18 @@ typedef struct {
 	uint32_t capacity; /* TYPE_STRING: bytes after the length */
 } table_column_t;
 
+/* An insert into a full table looks for a slice where a row may have expired, and only there goes
+ * through the rows. One time for the whole table would not do: when rows expire one after another
+ * it is nearly always past, and does not say where. */
+typedef struct {
+	/* No row of the slice expires before it */
+	zend_atomic_int64 earliest;
+	/* The same for the rows written since the last sweep began, which gives the next `earliest` */
+	zend_atomic_int64 written;
+	/* Held by a sweep; taken before the version of a bucket */
+	zend_atomic_int version;
+} table_slice_t;
+
 typedef struct {
 	uint32_t max_rows;
 	uint32_t bucket_count;
@@ -101,6 +114,8 @@ typedef struct {
 	size_t memory_size;
 	char *memory; /* NULL until create() */
 	char *rows;
+	table_slice_t *slices;
+	uint32_t slice_count;
 
 	uint32_t column_count;
 	table_column_t *columns;
@@ -114,14 +129,7 @@ typedef struct {
 	zend_atomic_int pool_version;
 	uint32_t pool_free;   /* rows given back, linked by next; 0 for none */
 	uint32_t pool_unused; /* rows from here on were never taken */
-
-	/* No row expires before `earliest`, so a full table without expired rows refuses an insert at
-	 * once. The sweep goes round the buckets and collects the next value in `next_earliest`; a row
-	 * written meanwhile lowers both. Changed under pool_version. */
-	zend_atomic_int64 earliest;
-	zend_atomic_int64 next_earliest;
-	zend_atomic_int sweep_version; /* one sweep at a time; taken before the version of a bucket */
-	uint32_t sweep_bucket;
+	zend_atomic_int sweep_start; /* slice to look at first */
 } shared_table_t;
 
 /* The place of one foreach */
@@ -446,36 +454,50 @@ static uint32_t table_purge(shared_table_t *table, bool expired_only)
 	return removed;
 }
 
-/* Under the lock of the bucket, after the row was written. */
-static void table_note_expiry(shared_table_t *table, uint64_t expires)
+static void table_lower(zend_atomic_int64 *bound, int64_t to)
 {
-	if (expires == 0 || (int64_t) expires >= zend_atomic_int64_load_ex(&table->next_earliest)) {
-		return;
-	}
+	int64_t seen = zend_atomic_int64_load_ex(bound);
 
-	table_lock(&table->pool_version);
-	if ((int64_t) expires < zend_atomic_int64_load_ex(&table->next_earliest)) {
-		zend_atomic_int64_store_ex(&table->next_earliest, (int64_t) expires);
+	while (to < seen && !zend_atomic_int64_compare_exchange_ex(bound, &seen, to)) {
 	}
-	if ((int64_t) expires < zend_atomic_int64_load_ex(&table->earliest)) {
-		zend_atomic_int64_store_ex(&table->earliest, (int64_t) expires);
-	}
-	table_unlock(&table->pool_version);
 }
 
-/* Deletes the expired rows of the next few buckets. */
-static uint32_t table_sweep(shared_table_t *table)
+/* Under the lock of the bucket. */
+static void table_set_expiry(shared_table_t *table, const table_row_t *bucket, table_row_t *row, uint64_t expires)
 {
-	uint32_t removed = 0;
+	row->expires = expires;
+
+	if (expires != 0) {
+		table_slice_t *slice = &table->slices[table_row_index(table, bucket) / TABLE_SLICE_BUCKETS];
+
+		/* In this order: see the end of table_sweep() */
+		table_lower(&slice->written, (int64_t) expires);
+		table_lower(&slice->earliest, (int64_t) expires);
+	}
+}
+
+/* Deletes the expired rows of a slice, unless another thread has just done it. */
+static uint32_t table_sweep(shared_table_t *table, uint32_t index)
+{
+	table_slice_t *slice = &table->slices[index];
+	const uint32_t begin = index * TABLE_SLICE_BUCKETS;
+	const uint32_t end = MIN(begin + TABLE_SLICE_BUCKETS, table->bucket_count);
 	int64_t earliest = TABLE_NEVER;
+	uint32_t removed = 0;
 
-	table_lock(&table->sweep_version);
-	const uint32_t end = MIN(table->sweep_bucket + TABLE_SWEEP_SLICE, table->bucket_count);
+	table_lock(&slice->version);
 
-	for (uint32_t i = table->sweep_bucket; i < end; i++) {
+	if (zend_atomic_int64_load_ex(&slice->earliest) > (int64_t) zend_hrtime()) {
+		table_unlock(&slice->version);
+		return 0;
+	}
+
+	zend_atomic_int64_store_ex(&slice->written, TABLE_NEVER);
+
+	for (uint32_t i = begin; i < end; i++) {
 		table_row_t *bucket = table_row(table, i);
 
-		/* Even an empty one: whoever writes to it later sees the bounds this sweep started with */
+		/* Even an empty one: whoever writes to it after this finds `written` reset */
 		table_lock(&bucket->version);
 
 		for (table_row_t *row = bucket; row != NULL;) {
@@ -494,19 +516,12 @@ static uint32_t table_sweep(shared_table_t *table)
 		table_unlock(&bucket->version);
 	}
 
-	table_lock(&table->pool_version);
-	earliest = MIN(earliest, zend_atomic_int64_load_ex(&table->next_earliest));
-	if (end == table->bucket_count) {
-		zend_atomic_int64_store_ex(&table->earliest, earliest);
-		zend_atomic_int64_store_ex(&table->next_earliest, TABLE_NEVER);
-		table->sweep_bucket = 0;
-	} else {
-		zend_atomic_int64_store_ex(&table->next_earliest, earliest);
-		table->sweep_bucket = end;
-	}
-	table_unlock(&table->pool_version);
+	/* `earliest` stays in the past until here, so that other inserts wait for this sweep instead of
+	 * refusing. A writer that lowered it just before the store had lowered `written` first. */
+	zend_atomic_int64_store_ex(&slice->earliest, earliest);
+	table_lower(&slice->earliest, zend_atomic_int64_load_ex(&slice->written));
 
-	table_unlock(&table->sweep_version);
+	table_unlock(&slice->version);
 
 	return removed;
 }
@@ -514,24 +529,20 @@ static uint32_t table_sweep(shared_table_t *table)
 /* For an insert that found the table full. True when it is worth another try. */
 static bool table_make_room(shared_table_t *table)
 {
-	for (uint32_t seen = 0; seen < TABLE_SWEEP_LIMIT; seen += TABLE_SWEEP_SLICE) {
-		const bool has_expired = zend_atomic_int64_load_ex(&table->earliest) <= (int64_t) zend_hrtime();
+	const int64_t now = (int64_t) zend_hrtime();
+	uint32_t index = (uint32_t) zend_atomic_int_load_ex(&table->sweep_start);
 
-		/* Asked second: the sweep of another thread may have made the room and raised the bound */
-		if ((uint32_t) zend_atomic_int_load_ex(&table->used_rows) < table->max_rows) {
+	for (uint32_t i = 0; i < table->slice_count; i++) {
+		if (zend_atomic_int64_load_ex(&table->slices[index].earliest) <= now && table_sweep(table, index) > 0) {
+			zend_atomic_int_store_ex(&table->sweep_start, (int) index);
 			return true;
 		}
 
-		if (!has_expired) {
-			return false;
-		}
-
-		if (table_sweep(table) > 0) {
-			return true;
-		}
+		index = index + 1 < table->slice_count ? index + 1 : 0;
 	}
 
-	return false;
+	/* Another thread may have made the room */
+	return (uint32_t) zend_atomic_int_load_ex(&table->used_rows) < table->max_rows;
 }
 
 /* Under the lock of the bucket. NULL when the table is full. */
@@ -716,7 +727,7 @@ static bool table_expiry(double ttl, uint32_t arg_num, uint64_t *expires)
 	}
 
 	/* Centuries are no limit */
-	if (ttl < 1e10) {
+	if (ttl < TABLE_TTL_MAX) {
 		*expires = zend_hrtime() + (uint64_t) (ttl * ZEND_NANO_IN_SEC);
 	}
 
@@ -1029,8 +1040,7 @@ static bool table_write(shared_table_t *table, zend_string *key, const table_val
 		if (written) {
 			table_values_write(values, row);
 			if (mode != TABLE_UPDATE) {
-				row->expires = expires;
-				table_note_expiry(table, expires);
+				table_set_expiry(table, bucket, row, expires);
 			}
 		}
 
@@ -1103,9 +1113,7 @@ METHOD(__construct)
 	ZEND_ATOMIC_INT_INIT(&table->refcount, 1);
 	ZEND_ATOMIC_INT_INIT(&table->used_rows, 0);
 	ZEND_ATOMIC_INT_INIT(&table->pool_version, 0);
-	ZEND_ATOMIC_INT_INIT(&table->sweep_version, 0);
-	ZEND_ATOMIC_INT64_INIT(&table->earliest, TABLE_NEVER);
-	ZEND_ATOMIC_INT64_INIT(&table->next_earliest, TABLE_NEVER);
+	ZEND_ATOMIC_INT_INIT(&table->sweep_start, 0);
 	memcpy(table->seed, seed, sizeof(seed));
 	table->bucket_count = buckets;
 	table->row_count = buckets * 2;
@@ -1172,6 +1180,8 @@ METHOD(column)
 	column->offset = (uint32_t) table->data_size;
 	column->capacity = type == TABLE_TYPE_STRING ? (uint32_t) size : 0;
 	table->data_size = data_size;
+
+	RETURN_TRUE;
 }
 
 METHOD(create)
@@ -1192,8 +1202,10 @@ METHOD(create)
 
 	/* No two rows share a cache line, so writers of neighbours do not slow each other down */
 	const size_t row_size = ZEND_MM_ALIGNED_SIZE_EX(offsetof(table_row_t, data) + table->data_size, TABLE_CACHE_LINE);
+	const uint32_t slice_count = (table->bucket_count + TABLE_SLICE_BUCKETS - 1) / TABLE_SLICE_BUCKETS;
 	bool overflow;
-	const size_t memory_size = zend_safe_address(table->row_count, row_size, TABLE_CACHE_LINE, &overflow);
+	const size_t memory_size = zend_safe_address(
+		table->row_count, row_size, slice_count * sizeof(table_slice_t) + TABLE_CACHE_LINE, &overflow);
 	/* Not pecalloc(), which ends the process when there is no memory */
 	char *memory = overflow ? NULL : calloc(1, memory_size);
 
@@ -1205,9 +1217,19 @@ METHOD(create)
 	table->row_size = row_size;
 	table->memory_size = memory_size;
 	table->rows = (char *) ZEND_MM_ALIGNED_SIZE_EX((uintptr_t) memory, TABLE_CACHE_LINE);
+	table->slices = (table_slice_t *) (table->rows + table->row_count * row_size);
+	table->slice_count = slice_count;
+
+	for (uint32_t i = 0; i < slice_count; i++) {
+		ZEND_ATOMIC_INT64_INIT(&table->slices[i].earliest, TABLE_NEVER);
+		ZEND_ATOMIC_INT64_INIT(&table->slices[i].written, TABLE_NEVER);
+		ZEND_ATOMIC_INT_INIT(&table->slices[i].version, 0);
+	}
 
 	table->pool_unused = table->bucket_count;
 	table->memory = memory;
+
+	RETURN_TRUE;
 }
 
 static void table_write_method(INTERNAL_FUNCTION_PARAMETERS, table_write_mode_t mode)
@@ -1531,8 +1553,7 @@ METHOD(expire)
 	table_lock(&bucket->version);
 	table_row_t *row = table_find(table, bucket, key, hash, NULL, NULL);
 	if (row != NULL) {
-		row->expires = expires;
-		table_note_expiry(table, expires);
+		table_set_expiry(table, bucket, row, expires);
 	}
 	table_unlock(&bucket->version);
 

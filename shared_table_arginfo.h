@@ -1,17 +1,17 @@
 /* This is a generated file, edit shared_table.stub.php instead.
- * Stub hash: 11158e18a47d68a7f1c7d65ef4dfd008bae2a21b */
+ * Stub hash: 15e2ffc122efa95b9b35d10ba4668a33cad0afaf */
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Async_SharedTable___construct, 0, 0, 1)
 	ZEND_ARG_TYPE_INFO(0, size, IS_LONG, 0)
 ZEND_END_ARG_INFO()
 
-ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Async_SharedTable_column, 0, 2, IS_VOID, 0)
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Async_SharedTable_column, 0, 2, _IS_BOOL, 0)
 	ZEND_ARG_TYPE_INFO(0, name, IS_STRING, 0)
 	ZEND_ARG_TYPE_INFO(0, type, IS_LONG, 0)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, size, IS_LONG, 0, "0")
 ZEND_END_ARG_INFO()
 
-ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Async_SharedTable_create, 0, 0, IS_VOID, 0)
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Async_SharedTable_create, 0, 0, _IS_BOOL, 0)
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Async_SharedTable_set, 0, 2, _IS_BOOL, 0)
@@ -71,7 +71,8 @@ ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Async_SharedTable_purge, 0, 0, IS_LONG, 0)
 ZEND_END_ARG_INFO()
 
-#define arginfo_class_Async_SharedTable_clear arginfo_class_Async_SharedTable_create
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Async_SharedTable_clear, 0, 0, IS_VOID, 0)
+ZEND_END_ARG_INFO()
 
 #define arginfo_class_Async_SharedTable_count arginfo_class_Async_SharedTable_purge
 
@@ -79,10 +80,9 @@ ZEND_END_ARG_INFO()
 
 #define arginfo_class_Async_SharedTable_getMemorySize arginfo_class_Async_SharedTable_purge
 
-#define arginfo_class_Async_SharedTable_rewind arginfo_class_Async_SharedTable_create
+#define arginfo_class_Async_SharedTable_rewind arginfo_class_Async_SharedTable_clear
 
-ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Async_SharedTable_valid, 0, 0, _IS_BOOL, 0)
-ZEND_END_ARG_INFO()
+#define arginfo_class_Async_SharedTable_valid arginfo_class_Async_SharedTable_create
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Async_SharedTable_current, 0, 0, IS_ARRAY, 0)
 ZEND_END_ARG_INFO()
@@ -90,7 +90,7 @@ ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Async_SharedTable_key, 0, 0, IS_STRING, 0)
 ZEND_END_ARG_INFO()
 
-#define arginfo_class_Async_SharedTable_next arginfo_class_Async_SharedTable_create
+#define arginfo_class_Async_SharedTable_next arginfo_class_Async_SharedTable_clear
 
 ZEND_METHOD(Async_SharedTable, __construct);
 ZEND_METHOD(Async_SharedTable, column);
