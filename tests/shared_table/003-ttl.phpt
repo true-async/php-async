@@ -34,8 +34,8 @@ $table->clear();
 var_dump(count($table));
 for ($i = 0; $table->set("k$i", ['n' => $i], 0.05); $i++);
 var_dump($i, $table->set('new', ['n' => 1]));
-usleep(160_000);
-var_dump($table->set('new', ['n' => 1]), count($table));
+usleep(60_000);
+var_dump($table->set('new', ['n' => 1]), $table->purge() < 64, count($table));
 ?>
 --EXPECT--
 int(1)
@@ -65,5 +65,6 @@ bool(false)
 int(0)
 int(64)
 bool(false)
+bool(true)
 bool(true)
 int(1)

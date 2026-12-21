@@ -42,7 +42,7 @@ final class SharedTable implements \Iterator, \Countable
     public function column(string $name, int $type, int $size = 0): void {}
 
     /**
-     * Allocate the table. The system gives it real memory as the rows are first written.
+     * Allocate the table. The system gives it real memory page by page, as rows are first written.
      */
     public function create(): void {}
 
@@ -116,6 +116,9 @@ final class SharedTable implements \Iterator, \Countable
      * Delete the rows whose time is over. An expired row is invisible without it and its place
      * is reused, but it takes a place and count() includes it until then.
      *
+     * An insert into a full table looks for expired rows by itself. In a table of more than
+     * 65536 rows it may give up before it has looked at all of them.
+     *
      * @return int Rows deleted
      */
     public function purge(): int {}
@@ -136,7 +139,7 @@ final class SharedTable implements \Iterator, \Countable
     public function getSize(): int {}
 
     /**
-     * Bytes the table reserves; rows never written take no real memory.
+     * Bytes the table reserves. It takes real memory page by page, as rows are first written.
      */
     public function getMemorySize(): int {}
 

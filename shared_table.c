@@ -21,6 +21,7 @@
 #include "zend_exceptions.h"
 #include "zend_hrtime.h"
 #include "zend_interfaces.h"
+#include "ext/random/php_random.h"
 
 #ifdef PHP_WIN32
 # include <intrin.h>
@@ -64,8 +65,10 @@
 #define TABLE_READ_TRIES 64
 #define TABLE_SPIN_ROUNDS 8
 #define TABLE_COPY_ON_STACK 1024
-/* An insert that finds no free row sweeps the expired ones at most this often */
-#define TABLE_SWEEP_INTERVAL_NS (100 * 1000 * 1000)
+/* Buckets an insert into a full table looks through at a time for expired rows, and in all */
+#define TABLE_SWEEP_SLICE 256
+#define TABLE_SWEEP_LIMIT (1u << 16)
+#define TABLE_NEVER INT64_MAX
 
 typedef struct {
 	/* Of the bucket; used in its first row only */
@@ -90,8 +93,6 @@ typedef struct {
 } table_column_t;
 
 typedef struct {
-	zend_atomic_int refcount;
-
 	uint32_t max_rows;
 	uint32_t bucket_count;
 	uint32_t row_count;
@@ -103,29 +104,49 @@ typedef struct {
 
 	uint32_t column_count;
 	table_column_t *columns;
+	/* Of the hash of the keys: a client that chooses them must not choose their bucket too */
+	uint64_t seed[2];
 
 	/* Written by inserts and deletes; away from the fields above, which every access reads */
 	char padding[TABLE_CACHE_LINE];
+	zend_atomic_int refcount;
 	zend_atomic_int used_rows;
 	zend_atomic_int pool_version;
 	uint32_t pool_free;   /* rows given back, linked by next; 0 for none */
 	uint32_t pool_unused; /* rows from here on were never taken */
-	uint64_t next_sweep;
+
+	/* No row expires before `earliest`, so a full table without expired rows refuses an insert at
+	 * once. The sweep goes round the buckets and collects the next value in `next_earliest`; a row
+	 * written meanwhile lowers both. Changed under pool_version. */
+	zend_atomic_int64 earliest;
+	zend_atomic_int64 next_earliest;
+	zend_atomic_int sweep_version; /* one sweep at a time; taken before the version of a bucket */
+	uint32_t sweep_bucket;
 } shared_table_t;
+
+/* The place of one foreach */
+typedef struct {
+	uint32_t position;
+	zend_string *key; /* NULL past the end */
+	zval row;
+} table_cursor_t;
 
 typedef struct {
 	shared_table_t *table;
 	/* The column names as strings of this thread, made on the first read of a whole row */
 	zend_string **names;
-	/* foreach */
-	uint32_t position;
-	zend_string *current_key;
-	zval current;
+	/* Of the methods of Iterator; a foreach has a cursor of its own */
+	table_cursor_t cursor;
 	zend_object std;
 } table_object_t;
 
 zend_class_entry *async_ce_shared_table = NULL;
 static zend_object_handlers table_handlers;
+
+typedef struct {
+	zend_object_iterator base;
+	table_cursor_t cursor;
+} table_iterator_t;
 
 #define TABLE_FROM_OBJ(object) ((table_object_t *) ((char *) (object) - offsetof(table_object_t, std)))
 #define METHOD(name) PHP_METHOD(Async_SharedTable, name)
@@ -153,12 +174,13 @@ static zend_always_inline void table_pause(void)
 #endif
 }
 
-static zend_always_inline void table_fence(void)
+/* Orders what was written before it with the writes after. */
+static zend_always_inline void table_write_fence(void)
 {
 #if defined(PHP_WIN32)
 	MemoryBarrier();
 #else
-	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	__atomic_thread_fence(__ATOMIC_RELEASE);
 #endif
 }
 
@@ -169,6 +191,17 @@ static zend_always_inline void table_read_fence(void)
 	MemoryBarrier();
 #else
 	__atomic_thread_fence(__ATOMIC_ACQUIRE);
+#endif
+}
+
+/* zend_atomic_int_load_ex() is a locked write on Windows, which would make the readers of one key
+ * wait for each other. */
+static zend_always_inline int table_version(zend_atomic_int *version)
+{
+#if defined(PHP_WIN32)
+	return (int) ReadAcquire(&version->value);
+#else
+	return zend_atomic_int_load_ex(version);
 #endif
 }
 
@@ -197,11 +230,11 @@ static void table_lock(zend_atomic_int *version)
 	uint32_t rounds = 0;
 
 	while (true) {
-		int seen = zend_atomic_int_load_ex(version);
+		int seen = table_version(version);
 
 		if (!(seen & 1) && zend_atomic_int_compare_exchange_ex(version, &seen, (int) ((uint32_t) seen + 1))) {
 			/* The odd version must be visible before any write it covers */
-			table_fence();
+			table_write_fence();
 			return;
 		}
 
@@ -217,6 +250,20 @@ static int table_counter_add(zend_atomic_int *counter, int by)
 	}
 
 	return seen + by;
+}
+
+/* False when the counter is at the limit; it never goes past it. */
+static bool table_counter_take(zend_atomic_int *counter, uint32_t limit)
+{
+	int seen = zend_atomic_int_load_ex(counter);
+
+	do {
+		if ((uint32_t) seen >= limit) {
+			return false;
+		}
+	} while (!zend_atomic_int_compare_exchange_ex(counter, &seen, seen + 1));
+
+	return true;
 }
 
 static void table_unlock(zend_atomic_int *version)
@@ -238,11 +285,60 @@ static zend_always_inline uint32_t table_row_index(const shared_table_t *table, 
 	return (uint32_t) ((size_t) ((const char *) row - table->rows) / table->row_size);
 }
 
-static zend_always_inline uint32_t table_hash(zend_string *key)
+static zend_always_inline uint64_t table_rotate(uint64_t value, int bits)
 {
-	const zend_ulong hash = ZSTR_HASH(key);
+	return (value << bits) | (value >> (64 - bits));
+}
 
-	return (uint32_t) hash ^ (uint32_t) ((uint64_t) hash >> 32);
+static zend_always_inline void table_hash_round(uint64_t v[4])
+{
+	v[0] += v[1];
+	v[2] += v[3];
+	v[1] = table_rotate(v[1], 13) ^ v[0];
+	v[3] = table_rotate(v[3], 16) ^ v[2];
+	v[0] = table_rotate(v[0], 32);
+	v[2] += v[1];
+	v[0] += v[3];
+	v[1] = table_rotate(v[1], 17) ^ v[2];
+	v[3] = table_rotate(v[3], 21) ^ v[0];
+	v[2] = table_rotate(v[2], 32);
+}
+
+/* SipHash-1-3 with the seed of the table. The hash PHP keeps in the string will not do: strings
+ * that share all of it are easy to make, and a chain of them would outlive the request. */
+static uint32_t table_hash(const shared_table_t *table, const zend_string *key)
+{
+	const char *bytes = ZSTR_VAL(key);
+	size_t left = ZSTR_LEN(key);
+	uint64_t word;
+	uint64_t v[4] = {
+		table->seed[0] ^ UINT64_C(0x736f6d6570736575),
+		table->seed[1] ^ UINT64_C(0x646f72616e646f6d),
+		table->seed[0] ^ UINT64_C(0x6c7967656e657261),
+		table->seed[1] ^ UINT64_C(0x7465646279746573),
+	};
+
+	for (; left >= sizeof(word); left -= sizeof(word), bytes += sizeof(word)) {
+		memcpy(&word, bytes, sizeof(word));
+		v[3] ^= word;
+		table_hash_round(v);
+		v[0] ^= word;
+	}
+
+	word = (uint64_t) ZSTR_LEN(key) << 56;
+	for (size_t i = 0; i < left; i++) {
+		word |= (uint64_t) (unsigned char) bytes[i] << (8 * i);
+	}
+
+	v[3] ^= word;
+	table_hash_round(v);
+	v[0] ^= word;
+	v[2] ^= 0xff;
+	table_hash_round(v);
+	table_hash_round(v);
+	table_hash_round(v);
+
+	return (uint32_t) (v[0] ^ v[1] ^ v[2] ^ v[3]);
 }
 
 static zend_always_inline table_row_t *table_bucket(const shared_table_t *table, uint32_t hash)
@@ -294,9 +390,9 @@ static table_row_t *table_find(const shared_table_t *table, table_row_t *bucket,
 static void table_remove(shared_table_t *table, table_row_t *bucket, table_row_t *row)
 {
 	row->used = false;
-	table_counter_add(&table->used_rows, -1);
 
 	if (row == bucket) {
+		table_counter_add(&table->used_rows, -1);
 		return;
 	}
 
@@ -313,6 +409,9 @@ static void table_remove(shared_table_t *table, table_row_t *bucket, table_row_t
 	row->next = table->pool_free;
 	table->pool_free = index;
 	table_unlock(&table->pool_version);
+
+	/* Only now: an insert that takes the place must find a row in the pool */
+	table_counter_add(&table->used_rows, -1);
 }
 
 static uint32_t table_purge(shared_table_t *table, bool expired_only)
@@ -347,20 +446,92 @@ static uint32_t table_purge(shared_table_t *table, bool expired_only)
 	return removed;
 }
 
-/* Whether this thread is the one to sweep now. */
-static bool table_should_sweep(shared_table_t *table)
+/* Under the lock of the bucket, after the row was written. */
+static void table_note_expiry(shared_table_t *table, uint64_t expires)
 {
-	const uint64_t now = zend_hrtime();
-	bool sweep = false;
+	if (expires == 0 || (int64_t) expires >= zend_atomic_int64_load_ex(&table->next_earliest)) {
+		return;
+	}
 
 	table_lock(&table->pool_version);
-	if (now >= table->next_sweep) {
-		table->next_sweep = now + TABLE_SWEEP_INTERVAL_NS;
-		sweep = true;
+	if ((int64_t) expires < zend_atomic_int64_load_ex(&table->next_earliest)) {
+		zend_atomic_int64_store_ex(&table->next_earliest, (int64_t) expires);
+	}
+	if ((int64_t) expires < zend_atomic_int64_load_ex(&table->earliest)) {
+		zend_atomic_int64_store_ex(&table->earliest, (int64_t) expires);
+	}
+	table_unlock(&table->pool_version);
+}
+
+/* Deletes the expired rows of the next few buckets. */
+static uint32_t table_sweep(shared_table_t *table)
+{
+	uint32_t removed = 0;
+	int64_t earliest = TABLE_NEVER;
+
+	table_lock(&table->sweep_version);
+	const uint32_t end = MIN(table->sweep_bucket + TABLE_SWEEP_SLICE, table->bucket_count);
+
+	for (uint32_t i = table->sweep_bucket; i < end; i++) {
+		table_row_t *bucket = table_row(table, i);
+
+		/* Even an empty one: whoever writes to it later sees the bounds this sweep started with */
+		table_lock(&bucket->version);
+
+		for (table_row_t *row = bucket; row != NULL;) {
+			table_row_t *next = row->next != 0 ? table_row(table, row->next) : NULL;
+
+			if (row->used && !table_is_alive(row)) {
+				table_remove(table, bucket, row);
+				removed++;
+			} else if (row->used && row->expires != 0) {
+				earliest = MIN(earliest, (int64_t) row->expires);
+			}
+
+			row = next;
+		}
+
+		table_unlock(&bucket->version);
+	}
+
+	table_lock(&table->pool_version);
+	earliest = MIN(earliest, zend_atomic_int64_load_ex(&table->next_earliest));
+	if (end == table->bucket_count) {
+		zend_atomic_int64_store_ex(&table->earliest, earliest);
+		zend_atomic_int64_store_ex(&table->next_earliest, TABLE_NEVER);
+		table->sweep_bucket = 0;
+	} else {
+		zend_atomic_int64_store_ex(&table->next_earliest, earliest);
+		table->sweep_bucket = end;
 	}
 	table_unlock(&table->pool_version);
 
-	return sweep;
+	table_unlock(&table->sweep_version);
+
+	return removed;
+}
+
+/* For an insert that found the table full. True when it is worth another try. */
+static bool table_make_room(shared_table_t *table)
+{
+	for (uint32_t seen = 0; seen < TABLE_SWEEP_LIMIT; seen += TABLE_SWEEP_SLICE) {
+		const bool has_expired = zend_atomic_int64_load_ex(&table->earliest) <= (int64_t) zend_hrtime();
+
+		/* Asked second: the sweep of another thread may have made the room and raised the bound */
+		if ((uint32_t) zend_atomic_int_load_ex(&table->used_rows) < table->max_rows) {
+			return true;
+		}
+
+		if (!has_expired) {
+			return false;
+		}
+
+		if (table_sweep(table) > 0) {
+			return true;
+		}
+	}
+
+	return false;
 }
 
 /* Under the lock of the bucket. NULL when the table is full. */
@@ -370,9 +541,7 @@ static table_row_t *table_insert(shared_table_t *table, const zend_string *key, 
 	table_row_t *row = vacant;
 
 	/* An expired row is still counted */
-	if ((row == NULL || !row->used)
-		&& UNEXPECTED(table_counter_add(&table->used_rows, 1) > (int) table->max_rows)) {
-		table_counter_add(&table->used_rows, -1);
+	if ((row == NULL || !row->used) && UNEXPECTED(!table_counter_take(&table->used_rows, table->max_rows))) {
 		return NULL;
 	}
 
@@ -395,7 +564,11 @@ static table_row_t *table_insert(shared_table_t *table, const zend_string *key, 
 	row->hash = hash;
 	row->key_len = (uint8_t) ZSTR_LEN(key);
 	memcpy(row->key, ZSTR_VAL(key), ZSTR_LEN(key));
-	memset(row->data, 0, table->data_size);
+	/* Of a string the length is enough, and its bytes may be many */
+	for (uint32_t i = 0; i < table->column_count; i++) {
+		const table_column_t *column = &table->columns[i];
+		memset(row->data + column->offset, 0, column->type == TABLE_TYPE_STRING ? sizeof(uint32_t) : sizeof(double));
+	}
 	row->expires = 0;
 	row->used = true;
 
@@ -421,15 +594,15 @@ static void table_release(shared_table_t *table)
 	pefree(table, 1);
 }
 
-static void table_reset_current(table_object_t *object)
+static void table_cursor_reset(table_cursor_t *cursor)
 {
-	if (object->current_key != NULL) {
-		zend_string_release(object->current_key);
-		object->current_key = NULL;
+	if (cursor->key != NULL) {
+		zend_string_release(cursor->key);
+		cursor->key = NULL;
 	}
 
-	zval_ptr_dtor(&object->current);
-	ZVAL_UNDEF(&object->current);
+	zval_ptr_dtor(&cursor->row);
+	ZVAL_UNDEF(&cursor->row);
 }
 
 static zend_object *table_create_object(zend_class_entry *ce)
@@ -446,7 +619,7 @@ static void table_free_object(zend_object *std)
 {
 	table_object_t *object = TABLE_FROM_OBJ(std);
 
-	table_reset_current(object);
+	table_cursor_reset(&object->cursor);
 
 	if (object->names != NULL) {
 		for (uint32_t i = 0; i < object->table->column_count; i++) {
@@ -761,12 +934,12 @@ static zend_always_inline void table_copy_row(
 static bool table_read(const shared_table_t *table, zend_string *key, const table_column_t *column,
 	char *to, uint64_t *expires)
 {
-	const uint32_t hash = table_hash(key);
+	const uint32_t hash = table_hash(table, key);
 	table_row_t *bucket = table_bucket(table, hash);
 	uint32_t rounds = 0;
 
 	for (uint32_t tries = 0; tries < TABLE_READ_TRIES; tries++) {
-		const int version = zend_atomic_int_load_ex(&bucket->version);
+		const int version = table_version(&bucket->version);
 
 		if (UNEXPECTED(version & 1)) {
 			table_backoff(&rounds);
@@ -792,7 +965,7 @@ static bool table_read(const shared_table_t *table, zend_string *key, const tabl
 			const uint32_t next = row->next;
 
 			if (next == 0 || UNEXPECTED(next >= table->row_count)
-				|| UNEXPECTED((steps & 15) == 15 && zend_atomic_int_load_ex(&bucket->version) != version)) {
+				|| UNEXPECTED((steps & 15) == 15 && table_version(&bucket->version) != version)) {
 				break;
 			}
 
@@ -801,7 +974,7 @@ static bool table_read(const shared_table_t *table, zend_string *key, const tabl
 
 		table_read_fence();
 
-		if (EXPECTED(zend_atomic_int_load_ex(&bucket->version) == version)) {
+		if (EXPECTED(table_version(&bucket->version) == version)) {
 			return found;
 		}
 	}
@@ -835,7 +1008,7 @@ typedef enum {
 static bool table_write(shared_table_t *table, zend_string *key, const table_values_t *values,
 	const table_values_t *expected, table_write_mode_t mode, uint64_t expires)
 {
-	const uint32_t hash = table_hash(key);
+	const uint32_t hash = table_hash(table, key);
 	table_row_t *bucket = table_bucket(table, hash);
 
 	while (true) {
@@ -857,12 +1030,13 @@ static bool table_write(shared_table_t *table, zend_string *key, const table_val
 			table_values_write(values, row);
 			if (mode != TABLE_UPDATE) {
 				row->expires = expires;
+				table_note_expiry(table, expires);
 			}
 		}
 
 		table_unlock(&bucket->version);
 
-		if (!full || !table_should_sweep(table) || table_purge(table, true) == 0) {
+		if (!full || !table_make_room(table)) {
 			return written;
 		}
 	}
@@ -871,7 +1045,7 @@ static bool table_write(shared_table_t *table, zend_string *key, const table_val
 static bool table_delete(shared_table_t *table, zend_string *key, const table_values_t *expected,
 	const table_column_t *column, char *to)
 {
-	const uint32_t hash = table_hash(key);
+	const uint32_t hash = table_hash(table, key);
 	table_row_t *bucket = table_bucket(table, hash);
 
 	table_lock(&bucket->version);
@@ -914,6 +1088,12 @@ METHOD(__construct)
 		RETURN_THROWS();
 	}
 
+	uint64_t seed[2];
+
+	if (UNEXPECTED(php_random_bytes_throw(seed, sizeof(seed)) == FAILURE)) {
+		RETURN_THROWS();
+	}
+
 	uint32_t buckets = TABLE_MIN_BUCKETS;
 	while (buckets < (uint32_t) size) {
 		buckets <<= 1;
@@ -923,6 +1103,10 @@ METHOD(__construct)
 	ZEND_ATOMIC_INT_INIT(&table->refcount, 1);
 	ZEND_ATOMIC_INT_INIT(&table->used_rows, 0);
 	ZEND_ATOMIC_INT_INIT(&table->pool_version, 0);
+	ZEND_ATOMIC_INT_INIT(&table->sweep_version, 0);
+	ZEND_ATOMIC_INT64_INIT(&table->earliest, TABLE_NEVER);
+	ZEND_ATOMIC_INT64_INIT(&table->next_earliest, TABLE_NEVER);
+	memcpy(table->seed, seed, sizeof(seed));
 	table->bucket_count = buckets;
 	table->row_count = buckets * 2;
 	table->max_rows = (uint32_t) size;
@@ -1254,7 +1438,8 @@ static void table_incr_method(INTERNAL_FUNCTION_PARAMETERS, bool negate)
 		RETURN_THROWS();
 	}
 
-	zend_long lval = by != NULL ? zval_get_long(by) : 1;
+	/* A large float has no int form, and asking for it would warn */
+	zend_long lval = by != NULL && !is_float ? Z_LVAL_P(by) : 1;
 	double dval = by != NULL ? zval_get_double(by) : 1.0;
 
 	if (negate) {
@@ -1262,7 +1447,7 @@ static void table_incr_method(INTERNAL_FUNCTION_PARAMETERS, bool negate)
 		dval = -dval;
 	}
 
-	const uint32_t hash = table_hash(key);
+	const uint32_t hash = table_hash(table, key);
 	table_row_t *bucket = table_bucket(table, hash);
 	table_row_t *row;
 
@@ -1296,7 +1481,7 @@ static void table_incr_method(INTERNAL_FUNCTION_PARAMETERS, bool negate)
 
 		table_unlock(&bucket->version);
 
-		if (EXPECTED(row != NULL) || !table_should_sweep(table) || table_purge(table, true) == 0) {
+		if (EXPECTED(row != NULL) || !table_make_room(table)) {
 			break;
 		}
 	}
@@ -1340,13 +1525,14 @@ METHOD(expire)
 		RETURN_THROWS();
 	}
 
-	const uint32_t hash = table_hash(key);
+	const uint32_t hash = table_hash(table, key);
 	table_row_t *bucket = table_bucket(table, hash);
 
 	table_lock(&bucket->version);
 	table_row_t *row = table_find(table, bucket, key, hash, NULL, NULL);
 	if (row != NULL) {
 		row->expires = expires;
+		table_note_expiry(table, expires);
 	}
 	table_unlock(&bucket->version);
 
@@ -1432,16 +1618,17 @@ METHOD(getMemorySize)
 
 /* Moves to the next live row in the order of the memory. A row never moves, so each one that
  * is there from the first step to the last is met exactly once. */
-static void table_advance(table_object_t *object)
+static void table_cursor_advance(table_cursor_t *cursor, table_object_t *object)
 {
 	const shared_table_t *table = object->table;
 	char *copy = NULL;
 	char key[TABLE_KEY_MAX];
 
-	table_reset_current(object);
+	table_cursor_reset(cursor);
 
-	while (object->position < table->row_count) {
-		const table_row_t *row = table_row(table, object->position++);
+	/* The rows of the pool from pool_unused on were never taken. It only grows. */
+	while (cursor->position < table->pool_unused) {
+		const table_row_t *row = table_row(table, cursor->position++);
 
 		if (!row->used) {
 			continue;
@@ -1469,8 +1656,8 @@ static void table_advance(table_object_t *object)
 		table_unlock(&bucket->version);
 
 		if (alive) {
-			object->current_key = zend_string_init(key, key_len, false);
-			table_data_to_array(object, copy, &object->current);
+			cursor->key = zend_string_init(key, key_len, false);
+			table_data_to_array(object, copy, &cursor->row);
 			break;
 		}
 	}
@@ -1486,8 +1673,8 @@ METHOD(rewind)
 	THIS_CREATED_TABLE(object, table);
 	(void) table;
 
-	object->position = 0;
-	table_advance(object);
+	object->cursor.position = 0;
+	table_cursor_advance(&object->cursor, object);
 }
 
 METHOD(next)
@@ -1496,14 +1683,14 @@ METHOD(next)
 	THIS_CREATED_TABLE(object, table);
 	(void) table;
 
-	table_advance(object);
+	table_cursor_advance(&object->cursor, object);
 }
 
 METHOD(valid)
 {
 	ZEND_PARSE_PARAMETERS_NONE();
 
-	RETURN_BOOL(TABLE_FROM_OBJ(Z_OBJ_P(ZEND_THIS))->current_key != NULL);
+	RETURN_BOOL(TABLE_FROM_OBJ(Z_OBJ_P(ZEND_THIS))->cursor.key != NULL);
 }
 
 METHOD(current)
@@ -1512,12 +1699,12 @@ METHOD(current)
 
 	const table_object_t *object = TABLE_FROM_OBJ(Z_OBJ_P(ZEND_THIS));
 
-	if (UNEXPECTED(object->current_key == NULL)) {
+	if (UNEXPECTED(object->cursor.key == NULL)) {
 		zend_throw_error(NULL, "There is no current row");
 		RETURN_THROWS();
 	}
 
-	RETURN_COPY(&object->current);
+	RETURN_COPY(&object->cursor.row);
 }
 
 METHOD(key)
@@ -1526,12 +1713,77 @@ METHOD(key)
 
 	const table_object_t *object = TABLE_FROM_OBJ(Z_OBJ_P(ZEND_THIS));
 
-	if (UNEXPECTED(object->current_key == NULL)) {
+	if (UNEXPECTED(object->cursor.key == NULL)) {
 		zend_throw_error(NULL, "There is no current row");
 		RETURN_THROWS();
 	}
 
-	RETURN_STR_COPY(object->current_key);
+	RETURN_STR_COPY(object->cursor.key);
+}
+
+static void table_iterator_dtor(zend_object_iterator *base)
+{
+	table_cursor_reset(&((table_iterator_t *) base)->cursor);
+	zval_ptr_dtor(&base->data);
+}
+
+static zend_result table_iterator_valid(zend_object_iterator *base)
+{
+	return ((table_iterator_t *) base)->cursor.key != NULL ? SUCCESS : FAILURE;
+}
+
+static zval *table_iterator_current(zend_object_iterator *base)
+{
+	return &((table_iterator_t *) base)->cursor.row;
+}
+
+static void table_iterator_key(zend_object_iterator *base, zval *key)
+{
+	ZVAL_STR_COPY(key, ((table_iterator_t *) base)->cursor.key);
+}
+
+static void table_iterator_next(zend_object_iterator *base)
+{
+	table_cursor_advance(&((table_iterator_t *) base)->cursor, TABLE_FROM_OBJ(Z_OBJ(base->data)));
+}
+
+static void table_iterator_rewind(zend_object_iterator *base)
+{
+	((table_iterator_t *) base)->cursor.position = 0;
+	table_iterator_next(base);
+}
+
+static const zend_object_iterator_funcs table_iterator_funcs = {
+	.dtor = table_iterator_dtor,
+	.valid = table_iterator_valid,
+	.get_current_data = table_iterator_current,
+	.get_current_key = table_iterator_key,
+	.move_forward = table_iterator_next,
+	.rewind = table_iterator_rewind,
+};
+
+/* Coroutines share the object, so the cursor of a foreach cannot live in it: two loops would
+ * divide the rows between them. */
+static zend_object_iterator *table_get_iterator(zend_class_entry *ce, zval *object, int by_ref)
+{
+	const shared_table_t *table = TABLE_FROM_OBJ(Z_OBJ_P(object))->table;
+
+	if (UNEXPECTED(by_ref)) {
+		zend_throw_error(NULL, "An iterator cannot be used with foreach by reference");
+		return NULL;
+	}
+
+	if (UNEXPECTED(table == NULL || table->memory == NULL)) {
+		zend_throw_error(NULL, "The table is not created: call create() first");
+		return NULL;
+	}
+
+	table_iterator_t *iterator = ecalloc(1, sizeof(table_iterator_t));
+	zend_iterator_init(&iterator->base);
+	ZVAL_OBJ_COPY(&iterator->base.data, Z_OBJ_P(object));
+	iterator->base.funcs = &table_iterator_funcs;
+
+	return &iterator->base;
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -1541,6 +1793,7 @@ void async_register_shared_table_ce(void)
 	async_ce_shared_table = register_class_Async_SharedTable(zend_ce_iterator, zend_ce_countable);
 	async_ce_shared_table->create_object = table_create_object;
 	async_ce_shared_table->default_object_handlers = &table_handlers;
+	async_ce_shared_table->get_iterator = table_get_iterator;
 
 	memcpy(&table_handlers, &std_object_handlers, sizeof(zend_object_handlers));
 	table_handlers.offset = offsetof(table_object_t, std);
