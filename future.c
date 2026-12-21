@@ -2138,6 +2138,15 @@ void async_future_shared_state_complete(zend_future_shared_state_t *state, zval 
 	zend_atomic_int_store(&state->completed, 1);
 	async_thread_transfer_zval(&state->transferred_result, result);
 
+	/* A result that cannot be transferred is the awaiter's error, not a null */
+	if (UNEXPECTED(Z_ISUNDEF(state->transferred_result) && !Z_ISUNDEF_P(result) && EG(exception) != NULL)) {
+		zend_object *exception = EG(exception);
+		GC_ADDREF(exception);
+		zend_clear_exception();
+		async_thread_transfer_exception(&state->transferred_exception, exception);
+		OBJ_RELEASE(exception);
+	}
+
 	/* Owner may have already torn down the trigger — nobody to notify. */
 	if (state->trigger != NULL) {
 		state->trigger->trigger(state->trigger);
@@ -2163,10 +2172,7 @@ void async_future_shared_state_reject(zend_future_shared_state_t *state, zend_ob
 
 	zend_atomic_int_store(&state->completed, 1);
 
-	zval exc_zval;
-	ZVAL_OBJ_COPY(&exc_zval, exception);
-	async_thread_transfer_zval(&state->transferred_exception, &exc_zval);
-	zval_ptr_dtor(&exc_zval);
+	async_thread_transfer_exception(&state->transferred_exception, exception);
 
 	/* Owner may have already torn down the trigger — nobody to notify. */
 	if (state->trigger != NULL) {

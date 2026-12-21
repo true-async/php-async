@@ -32,6 +32,16 @@ function target($a, $b)
 $array = [str_repeat('a', 5), [1, 2, $argc]];
 $box = new Box($array);
 $inner = static fn() => $box;
+$cycle = new Box([]);
+$cycle->handler = $cycle->bound();
+
+// A refusal inside a WeakMap, whose copy goes on with the other entries.
+$keys = [new stdClass, new stdClass, new stdClass, new stdClass];
+$map = new WeakMap;
+$map[$keys[0]] = static function () { return new class {}; };
+$map[$keys[1]] = [$array];
+$map[$keys[2]] = str_repeat('b', 24 + $argc);
+$map[$keys[3]] = $array;
 $bad = STDIN;
 
 $cases = [
@@ -40,6 +50,9 @@ $cases = [
     'bound object' => [$box->bound(), $box->bound(), STDIN],
     'closure in a closure' => [static fn() => $inner, static fn() => $inner, $inner, STDIN],
     'capture refused halfway' => [static fn() => $box, static fn() => [$box, $array, $bad]],
+    'cycle through a closure' => [$cycle->handler, $cycle, STDIN],
+    'property' => new Box([$array, STDIN]),
+    'weak map' => $map,
     'object, then a closure that is refused' => [$box, static function ($f = target(?, 1)) use ($box) {}],
 ];
 
@@ -68,6 +81,9 @@ object: Cannot transfer a resource between threads
 bound object: Cannot transfer a resource between threads
 closure in a closure: Cannot transfer a resource between threads
 capture refused halfway: Cannot transfer a resource between threads
+cycle through a closure: Cannot transfer a resource between threads
+property: Cannot transfer a resource between threads
+weak map: Cannot transfer closure to another thread
 object, then a closure that is refused: Cannot transfer closure to another thread
 int(0)
 bool(true)

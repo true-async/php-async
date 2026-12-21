@@ -232,6 +232,18 @@ typedef struct {
 	async_thread_channel_t *channel;
 } thread_pool_worker_ctx_t;
 
+/* The pending exception becomes the answer of the task. It is taken out first: the transfer may
+ * have an exception of its own. */
+static void thread_pool_reject_pending(zend_future_shared_state_t *state)
+{
+	zend_object *exception = EG(exception);
+
+	GC_ADDREF(exception);
+	zend_clear_exception();
+	async_future_shared_state_reject(state, exception);
+	OBJ_RELEASE(exception);
+}
+
 /* The answer for a task that never ran, and the one the drain path already
  * gives, so a cancelled task reads the same whichever side dropped it. */
 static void thread_pool_reject_cancelled(zend_future_shared_state_t *state)
@@ -466,8 +478,7 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 				zend_atomic_int_inc(&pool->base.completed_count);
 
 				if (EG(exception)) {
-					async_future_shared_state_reject(state, EG(exception));
-					zend_clear_exception();
+					thread_pool_reject_pending(state);
 				} else {
 					zval undef;
 					ZVAL_UNDEF(&undef);
@@ -515,8 +526,7 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 					 * a task that leaves here unsettled is an awaiter waiting
 					 * forever. */
 					if (EG(exception)) {
-						async_future_shared_state_reject(state, EG(exception));
-						zend_clear_exception();
+						thread_pool_reject_pending(state);
 					} else {
 						zend_object *failed = async_new_exception(
 							async_ce_thread_pool_exception,
@@ -546,8 +556,7 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 			if (UNEXPECTED(EG(exception))) {
 				zend_atomic_int_dec(&pool->base.running_count);
 				zend_atomic_int_inc(&pool->base.completed_count);
-				async_future_shared_state_reject(state, EG(exception));
-				zend_clear_exception();
+				thread_pool_reject_pending(state);
 				goto task_cleanup;
 			}
 
@@ -558,8 +567,7 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 				zend_atomic_int_dec(&pool->base.running_count);
 				zend_atomic_int_inc(&pool->base.completed_count);
 				if (EG(exception)) {
-					async_future_shared_state_reject(state, EG(exception));
-					zend_clear_exception();
+					thread_pool_reject_pending(state);
 				}
 				goto task_cleanup;
 			}
@@ -588,8 +596,7 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 						zend_atomic_int_dec(&pool->base.running_count);
 						zend_atomic_int_inc(&pool->base.completed_count);
 						if (EG(exception)) {
-							async_future_shared_state_reject(state, EG(exception));
-							zend_clear_exception();
+							thread_pool_reject_pending(state);
 						}
 						goto task_cleanup;
 					}
@@ -641,8 +648,7 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 				/* Spawn failed — reject the future with the pending exception
 				 * (if any) and free everything synchronously. */
 				if (EG(exception)) {
-					async_future_shared_state_reject(state, EG(exception));
-					zend_clear_exception();
+					thread_pool_reject_pending(state);
 				}
 				goto task_cleanup;
 			}
@@ -658,8 +664,7 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 				zend_atomic_int_dec(&pool->base.running_count);
 				zend_atomic_int_inc(&pool->base.completed_count);
 				if (EG(exception)) {
-					async_future_shared_state_reject(state, EG(exception));
-					zend_clear_exception();
+					thread_pool_reject_pending(state);
 				}
 				goto task_cleanup;
 			}
@@ -676,8 +681,7 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 				zend_atomic_int_dec(&pool->base.running_count);
 				zend_atomic_int_inc(&pool->base.completed_count);
 				if (EG(exception)) {
-					async_future_shared_state_reject(state, EG(exception));
-					zend_clear_exception();
+					thread_pool_reject_pending(state);
 				}
 				goto task_cleanup;
 			}
