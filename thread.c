@@ -711,6 +711,9 @@ static void thread_copy_op_array(thread_copy_ctx_t *ctx, zval *zv)
  */
 #define THREAD_TRANSFER_MAX_DEPTH 512
 
+/* ctx->error of a transfer whose exception is already thrown */
+static const char thread_transfer_error_thrown[] = "Cannot transfer the value between threads";
+
 #define THREAD_DEPTH_CHECK(ctx, ret) do { \
 	if (UNEXPECTED((ctx)->depth >= THREAD_TRANSFER_MAX_DEPTH)) { \
 		(ctx)->error = "Maximum nesting depth exceeded during thread data transfer"; \
@@ -915,6 +918,9 @@ static zend_object *thread_transfer_object(thread_transfer_ctx_t *ctx, const zen
 			(zend_object_transfer_default_fn) thread_transfer_object_default);
 		if (dst) {
 			thread_transfer_xlat_put(ctx, src, dst);
+		} else if (ctx->error == NULL && EG(exception) != NULL) {
+			/* A handler may refuse by throwing; the graph must not go on without the object */
+			ctx->error = thread_transfer_error_thrown;
 		}
 		THREAD_DEPTH_RELEASE(ctx);
 		return dst;
@@ -1048,7 +1054,9 @@ void async_thread_transfer_zval(zval *dst, const zval *src)
 		thread_release_subgraph_zval(dst);
 		ZVAL_UNDEF(dst);
 		thread_transfer_ctx_destroy(&ctx);
-		zend_throw_error(NULL, "%s", error);
+		if (error != thread_transfer_error_thrown) {
+			zend_throw_error(NULL, "%s", error);
+		}
 		return;
 	}
 
@@ -1311,11 +1319,15 @@ void async_thread_load_zval(zval *dst, const zval *src)
 
 struct _thread_release_ctx_t {
 	HashTable seen;   /* node address → empty (set semantics) */
+	/* A failed build: part of the graph may still be held elsewhere, so nodes
+	 * go by their refcounts, see thread_release_subgraph_zval(). */
+	bool by_refcount;
 };
 
 static zend_always_inline void thread_release_ctx_init(thread_release_ctx_t *ctx)
 {
 	zend_hash_init(&ctx->seen, 16, NULL, NULL, 0);
+	ctx->by_refcount = false;
 }
 
 static zend_always_inline void thread_release_ctx_destroy(thread_release_ctx_t *ctx)
@@ -1334,6 +1346,11 @@ static void thread_release_transferred_object(thread_release_ctx_t *ctx, zend_ob
 
 static void thread_release_transferred_zval(thread_release_ctx_t *ctx, zval *z)
 {
+	if (ctx->by_refcount) {
+		thread_release_subgraph_zval(z);
+		return;
+	}
+
 	switch (Z_TYPE_P(z)) {
 		case IS_STRING:
 			zend_string_release(Z_STR_P(z));
@@ -1449,6 +1466,16 @@ void async_thread_release_transferred_zvals(zval **roots, size_t count)
 static void thread_release_subgraph_ht(HashTable *ht);
 static void thread_release_subgraph_obj(zend_object *obj);
 
+/* What closures captured is shared with the rest of the graph through xlat. */
+static void thread_release_subgraph_snapshot(async_thread_snapshot_t *snapshot)
+{
+	thread_release_ctx_t ctx;
+	thread_release_ctx_init(&ctx);
+	ctx.by_refcount = true;
+	async_thread_snapshot_destroy_ex(snapshot, &ctx);
+	thread_release_ctx_destroy(&ctx);
+}
+
 static void thread_release_subgraph_zval(zval *z)
 {
 	switch (Z_TYPE_P(z)) {
@@ -1492,7 +1519,7 @@ static void thread_release_subgraph_obj(zend_object *obj)
 
 	/* Refcounted walk — no visited set to share. */
 	if (obj->properties != NULL && zend_string_equals_literal(class_name, "Closure")) {
-		async_thread_snapshot_destroy((async_thread_snapshot_t *) obj->properties);
+		thread_release_subgraph_snapshot((async_thread_snapshot_t *) obj->properties);
 		obj->properties = NULL;
 	}
 	for (uint32_t i = 0; i < prop_count; i++) {
@@ -1853,7 +1880,10 @@ static void thread_copy_callable(
 			pefree(dst->bound_vars, 1);
 			dst->bound_vars = NULL;
 		}
-		zend_throw_error(NULL, "%s", transfer->error);
+		if (transfer->error != thread_transfer_error_thrown) {
+			zend_throw_error(NULL, "%s", transfer->error);
+			transfer->error = thread_transfer_error_thrown;
+		}
 	}
 
 	/* A borrowed ctx is the caller's to tear down; its error is already there. */
@@ -1931,7 +1961,7 @@ async_thread_snapshot_t *async_thread_snapshot_create_ex(
 	 * object's transfer_obj handler refused). In that case the snapshot is
 	 * partially initialized — destroy it and propagate the exception. */
 	if (UNEXPECTED(EG(exception))) {
-		async_thread_snapshot_destroy(snapshot);
+		thread_release_subgraph_snapshot(snapshot);
 		return NULL;
 	}
 
