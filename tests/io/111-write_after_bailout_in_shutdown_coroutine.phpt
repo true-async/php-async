@@ -6,8 +6,8 @@ A coroutine of a shutdown function writes to a stream whose write a fatal error 
 use function Async\spawn;
 use function Async\await;
 
-/* The interrupted write belongs to nobody after the fatal error: it neither
- * holds the stream's write side nor delays its close. */
+/* The interrupted write belongs to nobody after the fatal error: it does
+ * not keep another write out. */
 class Stream
 {
     public $context;
@@ -43,7 +43,7 @@ register_shutdown_function(function () use ($handle) {
     echo "shutdown function ends\n";
 });
 
-fwrite($handle, 'fatal');
+await(spawn(fn() => fwrite($handle, 'fatal')));
 
 ?>
 --EXPECTF--

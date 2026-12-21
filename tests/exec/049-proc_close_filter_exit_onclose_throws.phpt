@@ -12,6 +12,15 @@ use function Async\spawn;
 use function Async\await;
 use function Async\suspend;
 
+/* It is dropped in favour of the exit, and its destructor still runs. */
+class CloseError extends RuntimeException
+{
+    public function __destruct()
+    {
+        echo "CloseError destroyed\n";
+    }
+}
+
 final class Sync
 {
     public static bool $filterIn = false;
@@ -43,7 +52,7 @@ class Gate extends php_user_filter
     public function onClose(): void
     {
         echo "onClose\n";
-        throw new RuntimeException("from onClose");
+        throw new CloseError("from onClose");
     }
 }
 
@@ -76,3 +85,4 @@ echo "not reached\n";
 --EXPECT--
 proc_close: 0
 onClose
+CloseError destroyed
