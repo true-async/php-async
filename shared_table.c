@@ -213,6 +213,16 @@ static zend_always_inline int table_version(zend_atomic_int *version)
 #endif
 }
 
+/* The same for the bounds of the slices, which every insert into a full table goes through. */
+static zend_always_inline int64_t table_bound(zend_atomic_int64 *bound)
+{
+#if defined(PHP_WIN32)
+	return (int64_t) ReadAcquire64(&bound->value);
+#else
+	return zend_atomic_int64_load_ex(bound);
+#endif
+}
+
 /* A writer holds a version for a few copies, so a thread waits for it in place. The pauses grow,
  * which leaves the cache line to the writer when many threads want one bucket. The time slice is
  * given away when the writer seems to have lost its own. */
@@ -533,7 +543,7 @@ static bool table_make_room(shared_table_t *table)
 	uint32_t index = (uint32_t) zend_atomic_int_load_ex(&table->sweep_start);
 
 	for (uint32_t i = 0; i < table->slice_count; i++) {
-		if (zend_atomic_int64_load_ex(&table->slices[index].earliest) <= now && table_sweep(table, index) > 0) {
+		if (table_bound(&table->slices[index].earliest) <= now && table_sweep(table, index) > 0) {
 			zend_atomic_int_store_ex(&table->sweep_start, (int) index);
 			return true;
 		}
