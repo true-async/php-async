@@ -12,6 +12,9 @@ interface Completable extends Awaitable {
     public function isCancelled(): bool;
 }
 
+/**
+ * @not-serializable
+ */
 final class Timeout implements Completable
 {
     private function __construct() {}

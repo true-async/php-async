@@ -63,9 +63,15 @@
 static struct sigaction async_saved_sigactions[NSIG];
 static bool async_signal_active[NSIG] = { false };
 
-static bool libuv_sigaction_is_default(const struct sigaction *action)
+/* The handler that libuv installs for every signal, learned from the first uv_signal_start(). */
+static void (*async_libuv_signal_handler)(int) = NULL;
+
+static bool libuv_signal_is_watched(int signum)
 {
-	return !(action->sa_flags & SA_SIGINFO) && action->sa_handler == SIG_DFL;
+	struct sigaction current;
+
+	return async_libuv_signal_handler != NULL && sigaction(signum, NULL, &current) == 0 &&
+			current.sa_handler == async_libuv_signal_handler;
 }
 
 static void libuv_restore_signal_handler(int signum)
@@ -74,8 +80,7 @@ static void libuv_restore_signal_handler(int signum)
 		/* libuv resets the signal when its last watcher stops. Until then its handler still serves
 		 * another one: uv_spawn() watches SIGCHLD for exec(), and restoring here would leave the
 		 * exit of that child unseen. The saved action stays for the next release. */
-		struct sigaction current;
-		if (sigaction(signum, NULL, &current) == 0 && !libuv_sigaction_is_default(&current)) {
+		if (libuv_signal_is_watched(signum)) {
 			return;
 		}
 
@@ -1471,13 +1476,9 @@ static uv_signal_t *libuv_get_or_create_signal_handler(int signum)
 	/* Save the current sigaction (zend_signal_handler_defer) before libuv
 	 * overwrites it via uv_signal_start() → sigaction(). */
 	if (signum > 0 && signum < NSIG) {
-		struct sigaction current;
-		const bool known = sigaction(signum, NULL, &current) == 0;
-
-		/* A saved action that waits for its release (see libuv_restore_signal_handler()) is kept
-		 * while libuv's handler is in place. */
-		if (known && (!async_signal_active[signum] || libuv_sigaction_is_default(&current))) {
-			async_saved_sigactions[signum] = current;
+		/* libuv's own handler is never saved: an action saved before it, which waits for its
+		 * release (see libuv_restore_signal_handler()), stays. */
+		if (!libuv_signal_is_watched(signum) && sigaction(signum, NULL, &async_saved_sigactions[signum]) == 0) {
 			async_signal_active[signum] = true;
 		}
 	}
@@ -1489,6 +1490,16 @@ static uv_signal_t *libuv_get_or_create_signal_handler(int signum)
 		uv_close((uv_handle_t *) handler, libuv_signal_close_cb);
 		return NULL;
 	}
+
+#ifdef ZEND_SIGNALS
+	if (async_libuv_signal_handler == NULL) {
+		struct sigaction installed;
+
+		if (sigaction(signum, NULL, &installed) == 0) {
+			async_libuv_signal_handler = installed.sa_handler;
+		}
+	}
+#endif
 
 	if (UNEXPECTED(zend_hash_index_add_ptr(ASYNC_G(signal_handlers), signum, handler) == NULL)) {
 		async_throw_error("Failed to store signal handler");
@@ -1540,6 +1551,58 @@ static void libuv_add_signal_event(int signum, zend_async_event_t *event)
 
 /* }}} */
 
+/* {{{ libuv_release_signal
+ * Nothing in the reactor waits for the signal any more. A Zend-chain subscriber (pcntl_signal() was
+ * called during the wait) gets the signal back, with its siginfo. When that is impossible, because
+ * exec() still watches the signal in libuv or the signal is blocked, which zend_sigaction() would
+ * undo, the handler stays armed and forwards it, but stops pinning the loop. */
+static void libuv_release_signal(uv_signal_t *handler, int signum)
+{
+#ifdef ZEND_SIGNALS
+	const bool subscribed = (bool) (uintptr_t) handler->data;
+	sigset_t mask;
+
+	if (subscribed && (sigprocmask(SIG_SETMASK, NULL, &mask) != 0 || sigismember(&mask, signum) == 1)) {
+		uv_unref((uv_handle_t *) handler);
+		return;
+	}
+#endif
+
+	uv_signal_stop(handler);
+
+#ifdef ZEND_SIGNALS
+	if (subscribed && libuv_signal_is_watched(signum) &&
+		uv_signal_start(handler, libuv_global_signal_callback, signum) == 0) {
+		uv_unref((uv_handle_t *) handler);
+		return;
+	}
+
+	libuv_restore_signal_handler(signum);
+#endif
+	uv_close((uv_handle_t *) handler, libuv_signal_close_cb);
+	zend_hash_index_del(ASYNC_G(signal_handlers), signum);
+
+#ifdef ZEND_SIGNALS
+	if (subscribed) {
+		const zend_signal_entry_t entry = SIGG(handlers)[signum - 1];
+		struct sigaction action;
+
+		memset(&action, 0, sizeof(action));
+		action.sa_flags = entry.flags;
+
+		if (entry.flags & SA_SIGINFO) {
+			action.sa_sigaction = (void (*)(int, siginfo_t *, void *)) entry.handler;
+		} else {
+			action.sa_handler = (void (*)(int)) entry.handler;
+		}
+
+		zend_sigaction(signum, &action, NULL);
+	}
+#endif
+}
+
+/* }}} */
+
 /* {{{ libuv_remove_signal_event */
 static void libuv_remove_signal_event(int signum, zend_async_event_t *event)
 {
@@ -1568,18 +1631,7 @@ static void libuv_remove_signal_event(int signum, zend_async_event_t *event)
 		if (can_remove_handler && ASYNC_G(signal_handlers) != NULL) {
 			uv_signal_t *handler = zend_hash_index_find_ptr(ASYNC_G(signal_handlers), signum);
 			if (handler != NULL) {
-				if ((bool) (uintptr_t) handler->data) {
-					/* A Zend-chain subscriber (pcntl etc.) still needs delivery —
-					 * keep the handler armed but stop pinning the loop. */
-					uv_unref((uv_handle_t *) handler);
-				} else {
-					uv_signal_stop(handler);
-#ifdef ZEND_SIGNALS
-					libuv_restore_signal_handler(signum);
-#endif
-					uv_close((uv_handle_t *) handler, libuv_signal_close_cb);
-					zend_hash_index_del(ASYNC_G(signal_handlers), signum);
-				}
+				libuv_release_signal(handler, signum);
 			}
 		}
 
@@ -1637,6 +1689,10 @@ static bool libuv_zend_sigaction(const int signo)
 	if (has_waiters ||
 		(signo == SIGCHLD && ASYNC_G(process_events) != NULL &&
 		 zend_hash_num_elements(ASYNC_G(process_events)) > 0)) {
+		/* Takes effect when the reactor lets the signal go. */
+		memset(&async_saved_sigactions[signo], 0, sizeof(struct sigaction));
+		async_saved_sigactions[signo].sa_handler = (void (*)(int)) entry.handler;
+		async_signal_active[signo] = true;
 		return true;
 	}
 
@@ -1790,17 +1846,7 @@ static void libuv_release_process_watch(void)
 	if (!has_sigchld_signal_events && ASYNC_G(signal_handlers) != NULL) {
 		uv_signal_t *handler = zend_hash_index_find_ptr(ASYNC_G(signal_handlers), SIGCHLD);
 		if (handler != NULL) {
-			if ((bool) (uintptr_t) handler->data) {
-				// pcntl still needs delivery; closing reverts the OS disposition.
-				uv_unref((uv_handle_t *) handler);
-			} else {
-				uv_signal_stop(handler);
-#ifdef ZEND_SIGNALS
-				libuv_restore_signal_handler(SIGCHLD);
-#endif
-				uv_close((uv_handle_t *) handler, libuv_signal_close_cb);
-				zend_hash_index_del(ASYNC_G(signal_handlers), SIGCHLD);
-			}
+			libuv_release_signal(handler, SIGCHLD);
 		}
 	}
 

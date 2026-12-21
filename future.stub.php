@@ -69,6 +69,7 @@ final class FutureState
 
 /**
  * @template-covariant T
+ * @not-serializable
  */
 final class Future implements Completable
 {

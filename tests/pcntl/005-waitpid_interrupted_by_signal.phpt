@@ -17,15 +17,17 @@ $self = getmypid();
 // Signals come from outside: no coroutine of this process has to run for them.
 [$process, $pid] = start_child(['sh', '-c', "sleep 0.1; kill -USR1 $self; sleep 0.2; kill -USR2 $self; sleep 0.3; exit 5"]);
 
-[$result] = ticks_during(function () use ($pid) {
+[$result, $ticks] = ticks_during(function () use ($pid) {
     $first = pcntl_waitpid($pid, $status);
     $error = pcntl_get_last_error();
     $second = pcntl_waitpid($pid, $status);
     return [$first, $error === PCNTL_EINTR, $second === $pid, pcntl_wexitstatus($status)];
 });
 echo json_encode($result), "\n";
+echo $ticks >= 5 ? "others ran\n" : "others stood still: $ticks\n";
 ?>
 --EXPECT--
 restarting handler
 interrupting handler
 [-1,true,true,5]
+others ran
