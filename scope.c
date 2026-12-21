@@ -808,10 +808,18 @@ static void scope_timeout_callback(zend_async_event_t *event,
 	scope->dispose_timer = NULL;
 	event->dispose(event);
 
-	// No main scope: the script is past its graceful shutdown, which has cancelled every
-	// coroutine already. Spawning with a NULL scope would create a new main scope.
+	// The main scope is freed with its last coroutine, which can happen before this timer fires.
 	if (UNEXPECTED(ZEND_ASYNC_MAIN_SCOPE == NULL)) {
-		return;
+		// A graceful shutdown has cancelled every coroutine already.
+		if (ZEND_ASYNC_GRACEFUL_SHUTDOWN) {
+			return;
+		}
+
+		ZEND_ASYNC_MAIN_SCOPE = ZEND_ASYNC_NEW_SCOPE(NULL);
+
+		if (UNEXPECTED(ZEND_ASYNC_MAIN_SCOPE == NULL)) {
+			return;
+		}
 	}
 
 	zend_coroutine_t *coroutine = ZEND_ASYNC_SPAWN_WITH(ZEND_ASYNC_MAIN_SCOPE);
@@ -1146,6 +1154,12 @@ static bool scope_catch_or_cancel(zend_async_scope_t *scope,
 	// Then cancel all coroutines
 	for (uint32_t i = 0; i < async_scope->coroutines.length; ++i) {
 		async_coroutine_t *scope_coroutine = async_scope->coroutines.data[i];
+
+		// A failed coroutine is passed down the tree; a request to cancel has none.
+		if (coroutine == NULL) {
+			scope_coroutine->scope_closed = true;
+		}
+
 		ZEND_ASYNC_CANCEL_EX(&scope_coroutine->coroutine, is_cancellation ? exception : NULL, false, is_safely);
 		if (UNEXPECTED(EG(exception))) {
 			critical_exception = zend_exception_merge(critical_exception, true, true);
