@@ -63,9 +63,22 @@
 static struct sigaction async_saved_sigactions[NSIG];
 static bool async_signal_active[NSIG] = { false };
 
+static bool libuv_sigaction_is_default(const struct sigaction *action)
+{
+	return !(action->sa_flags & SA_SIGINFO) && action->sa_handler == SIG_DFL;
+}
+
 static void libuv_restore_signal_handler(int signum)
 {
 	if (signum > 0 && signum < NSIG && async_signal_active[signum]) {
+		/* libuv resets the signal when its last watcher stops. Until then its handler still serves
+		 * another one: uv_spawn() watches SIGCHLD for exec(), and restoring here would leave the
+		 * exit of that child unseen. The saved action stays for the next release. */
+		struct sigaction current;
+		if (sigaction(signum, NULL, &current) == 0 && !libuv_sigaction_is_default(&current)) {
+			return;
+		}
+
 		sigaction(signum, &async_saved_sigactions[signum], NULL);
 		async_signal_active[signum] = false;
 	}
@@ -1457,9 +1470,16 @@ static uv_signal_t *libuv_get_or_create_signal_handler(int signum)
 #ifdef ZEND_SIGNALS
 	/* Save the current sigaction (zend_signal_handler_defer) before libuv
 	 * overwrites it via uv_signal_start() → sigaction(). */
-	if (signum > 0 && signum < NSIG && !async_signal_active[signum]) {
-		sigaction(signum, NULL, &async_saved_sigactions[signum]);
-		async_signal_active[signum] = true;
+	if (signum > 0 && signum < NSIG) {
+		struct sigaction current;
+		const bool known = sigaction(signum, NULL, &current) == 0;
+
+		/* A saved action that waits for its release (see libuv_restore_signal_handler()) is kept
+		 * while libuv's handler is in place. */
+		if (known && (!async_signal_active[signum] || libuv_sigaction_is_default(&current))) {
+			async_saved_sigactions[signum] = current;
+			async_signal_active[signum] = true;
+		}
 	}
 #endif
 
@@ -1671,13 +1691,22 @@ static void libuv_handle_process_events(void)
 		}
 
 #ifndef PHP_WIN32
+		// A notified event outlives this sweep; its exit code is final.
+		if (process->exit_recorded) {
+			continue;
+		}
+
 		pid_t pid = (pid_t) process->event.process;
 		int status;
 		pid_t result = waitpid(pid, &status, WNOHANG);
 
-		if (result == pid) {
-			// Process has exited
-			if (WIFEXITED(status)) {
+		// ECHILD: pcntl_waitpid() or a library has reaped the child, and its status is lost.
+		if (result == pid || (result == -1 && errno == ECHILD)) {
+			process->exit_recorded = true;
+
+			if (result == -1) {
+				process->event.exit_code = -1;
+			} else if (WIFEXITED(status)) {
 				process->event.exit_code = WEXITSTATUS(status);
 			} else if (WIFSIGNALED(status)) {
 				process->event.exit_code = -WTERMSIG(status);
@@ -1693,8 +1722,6 @@ static void libuv_handle_process_events(void)
 				ZEND_ASYNC_EVENT_RELEASE(event);
 			}
 		}
-		// ECHILD is not settled here: a notified event outlives this sweep, so a
-		// second sweep would overwrite its exit code with a made-up one.
 #endif
 	}
 

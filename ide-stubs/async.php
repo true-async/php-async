@@ -142,12 +142,17 @@ class PoolException extends AsyncException {}
 /**
  * Marker interface for objects that can be awaited.
  *
+ * Only internal classes can implement it; a PHP class that does is a fatal error. To complete an
+ * awaitable from PHP code, use {@see Future} with {@see FutureState}.
+ *
  * @since 8.6
  */
 interface Awaitable {}
 
 /**
  * Interface for objects that represent a completable asynchronous operation.
+ *
+ * Only internal classes can implement it, see {@see Awaitable}.
  *
  * @since 8.6
  */

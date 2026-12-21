@@ -129,6 +129,9 @@ struct _async_process_event_t
 	zend_async_process_event_t event;
 #ifdef PHP_WIN32
 	HANDLE hJob;
+#else
+	/* The exit code is known and the waiters were told */
+	bool exit_recorded;
 #endif
 };
 

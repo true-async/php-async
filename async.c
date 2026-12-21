@@ -1584,9 +1584,36 @@ PHP_METHOD(Async_Timeout, isCancelled)
 
 ZEND_DECLARE_MODULE_GLOBALS(async)
 
+/* An Awaitable carries the event that the scheduler waits for, which PHP code cannot provide: the
+ * await functions and the cancellation tokens would read past the object. Only internal classes
+ * and their descendants have it. */
+static int async_awaitable_implemented(zend_class_entry *interface, zend_class_entry *class_type)
+{
+	if (class_type->type == ZEND_INTERNAL_CLASS ||
+		(class_type->parent != NULL && instanceof_function(class_type->parent, async_ce_awaitable))) {
+		return SUCCESS;
+	}
+
+	/* Awaitable is reported for a class that names Completable only: say what was written. */
+	for (uint32_t i = 0; i < class_type->num_interfaces; i++) {
+		if (class_type->interfaces[i] == async_ce_completable) {
+			interface = async_ce_completable;
+		}
+	}
+
+	zend_error_noreturn(E_ERROR,
+						"%s %s cannot implement interface %s, only internal classes can; use Async\\Future with "
+						"Async\\FutureState to complete an awaitable from PHP code",
+						zend_get_object_type_uc(class_type),
+						ZSTR_VAL(class_type->name),
+						ZSTR_VAL(interface->name));
+	return FAILURE;
+}
+
 void async_register_awaitable_ce(void)
 {
 	async_ce_awaitable = register_class_Async_Awaitable();
+	async_ce_awaitable->interface_gets_implemented = async_awaitable_implemented;
 	async_ce_completable = register_class_Async_Completable(async_ce_awaitable);
 }
 
