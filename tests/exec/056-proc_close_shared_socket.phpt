@@ -4,6 +4,7 @@ proc_close() under a suspended filter does not cut off another process that shar
 <?php
 if (!function_exists("proc_open")) echo "skip proc_open() is not available";
 if (getenv('TEST_PHP_EXECUTABLE') === false) echo "skip no php executable defined";
+if (PHP_OS_FAMILY === 'Windows') echo "skip proc_open() on Windows does not take a socket stream as a descriptor";
 ?>
 --FILE--
 <?php
