@@ -79,7 +79,8 @@ static void libuv_restore_signal_handler(int signum)
 	if (signum > 0 && signum < NSIG && async_signal_active[signum]) {
 		/* libuv resets the signal when its last watcher stops. Until then its handler still serves
 		 * another one: uv_spawn() watches SIGCHLD for exec(), and restoring here would leave the
-		 * exit of that child unseen. The saved action stays for the next release. */
+		 * exit of that child unseen. The saved action stays for the next release, see
+		 * exec_on_exit(). */
 		if (libuv_signal_is_watched(signum)) {
 			return;
 		}
@@ -1476,7 +1477,7 @@ static uv_signal_t *libuv_get_or_create_signal_handler(int signum)
 	/* Save the current sigaction (zend_signal_handler_defer) before libuv
 	 * overwrites it via uv_signal_start() → sigaction(). */
 	if (signum > 0 && signum < NSIG) {
-		/* libuv's own handler is never saved: an action saved before it, which waits for its
+		/* libuv's own handler is not saved: an action saved before it, which waits for its
 		 * release (see libuv_restore_signal_handler()), stays. */
 		if (!libuv_signal_is_watched(signum) && sigaction(signum, NULL, &async_saved_sigactions[signum]) == 0) {
 			async_signal_active[signum] = true;
@@ -1551,22 +1552,43 @@ static void libuv_add_signal_event(int signum, zend_async_event_t *event)
 
 /* }}} */
 
+/* {{{ libuv_signal_is_blocked */
+static bool libuv_signal_is_blocked(int signum)
+{
+#ifdef PHP_WIN32
+	return false;
+#else
+	sigset_t mask;
+
+	return sigprocmask(SIG_SETMASK, NULL, &mask) != 0 || sigismember(&mask, signum) == 1;
+#endif
+}
+
+/* }}} */
+
 /* {{{ libuv_release_signal
  * Nothing in the reactor waits for the signal any more. A Zend-chain subscriber (pcntl_signal() was
- * called during the wait) gets the signal back, with its siginfo. When that is impossible, because
- * exec() still watches the signal in libuv or the signal is blocked, which zend_sigaction() would
- * undo, the handler stays armed and forwards it, but stops pinning the loop. */
+ * called during the wait) gets the signal back, with its siginfo. The handler stays armed and
+ * forwards the signal, but stops pinning the loop, when letting it go would lose something:
+ * - the signal is blocked: the change of its action drops a pending one that pcntl_sigwaitinfo()
+ *   may wait for, and zend_sigaction() would unblock it;
+ * - the subscriber has not seen a signal that libuv has already caught;
+ * - exec() still watches the signal in libuv. */
 static void libuv_release_signal(uv_signal_t *handler, int signum)
 {
 #ifdef ZEND_SIGNALS
 	const bool subscribed = (bool) (uintptr_t) handler->data;
-	sigset_t mask;
 
-	if (subscribed && (sigprocmask(SIG_SETMASK, NULL, &mask) != 0 || sigismember(&mask, signum) == 1)) {
+	if (subscribed && handler->caught_signals != handler->dispatched_signals) {
 		uv_unref((uv_handle_t *) handler);
 		return;
 	}
 #endif
+
+	if (libuv_signal_is_blocked(signum)) {
+		uv_unref((uv_handle_t *) handler);
+		return;
+	}
 
 	uv_signal_stop(handler);
 
@@ -1661,7 +1683,9 @@ static bool libuv_zend_sigaction(const int signo)
 
 	HashTable *events_list =
 			ASYNC_G(signal_events) != NULL ? zend_hash_index_find_ptr(ASYNC_G(signal_events), signo) : NULL;
-	const bool has_waiters = events_list != NULL && zend_hash_num_elements(events_list) > 0;
+	const bool has_waiters = (events_list != NULL && zend_hash_num_elements(events_list) > 0) ||
+			(signo == SIGCHLD && ASYNC_G(process_events) != NULL &&
+			 zend_hash_num_elements(ASYNC_G(process_events)) > 0);
 
 	uv_signal_t *owned = ASYNC_G(signal_handlers) != NULL
 			? zend_hash_index_find_ptr(ASYNC_G(signal_handlers), signo)
@@ -1676,6 +1700,12 @@ static bool libuv_zend_sigaction(const int signo)
 		}
 
 		owned->data = (void *) (uintptr_t) true;
+
+		/* Kept armed after the last wait, see libuv_release_signal(): the reason may be gone. */
+		if (!has_waiters) {
+			libuv_release_signal(owned, signo);
+		}
+
 		return true;
 	}
 
@@ -1686,9 +1716,7 @@ static bool libuv_zend_sigaction(const int signo)
 
 	owned->data = NULL;
 
-	if (has_waiters ||
-		(signo == SIGCHLD && ASYNC_G(process_events) != NULL &&
-		 zend_hash_num_elements(ASYNC_G(process_events)) > 0)) {
+	if (has_waiters) {
 		/* Takes effect when the reactor lets the signal go. */
 		memset(&async_saved_sigactions[signo], 0, sizeof(struct sigaction));
 		async_saved_sigactions[signo].sa_handler = (void (*)(int)) entry.handler;
@@ -3953,6 +3981,11 @@ static void exec_on_exit(uv_process_t *process, const int64_t exit_status, int t
 
 	uv_close((uv_handle_t *) process, libuv_close_handle_cb);
 
+#ifdef ZEND_SIGNALS
+	/* With its last child libuv stops watching SIGCHLD: an action that waits for this takes effect. */
+	libuv_restore_signal_handler(SIGCHLD);
+#endif
+
 	if (exec->event.terminated != true) {
 		exec->event.terminated = true;
 		ZEND_ASYNC_DECREASE_EVENT_COUNT(&exec->event.base);
@@ -4498,12 +4531,17 @@ static int libuv_exec(zend_async_exec_mode exec_mode,
 					  const zend_ulong timeout)
 {
 	zval tmp_return_value, tmp_return_buffer;
+	zend_long first_line_index = 0;
 
 	ZVAL_UNDEF(&tmp_return_value);
 	ZVAL_UNDEF(&tmp_return_buffer);
 
 	if (return_value != NULL) {
 		ZVAL_BOOL(return_value, false);
+	}
+
+	if (return_buffer != NULL && Z_TYPE_P(return_buffer) == IS_ARRAY) {
+		first_line_index = Z_ARRVAL_P(return_buffer)->nNextFreeElement;
 	}
 
 	zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
@@ -4586,17 +4624,17 @@ static int libuv_exec(zend_async_exec_mode exec_mode,
 				ZVAL_STRINGL(return_value, exec_wrapper->line_buf, len);
 			}
 		} else if (return_value != NULL) {
-			/* No pending — return_value = last element of the array, or "". */
+			/* No pending — return_value = the last line added to the array, or "". It is a copy:
+			 * the optimizer relies on a result that nothing else refers to. */
 			zval_ptr_dtor(return_value);
 			if (return_buffer != NULL && Z_TYPE_P(return_buffer) == IS_ARRAY) {
-				const uint32_t count = zend_hash_num_elements(Z_ARRVAL_P(return_buffer));
-				if (count > 0) {
-					const zval *last = zend_hash_index_find(Z_ARRVAL_P(return_buffer), count - 1);
-					if (last != NULL) {
-						ZVAL_COPY(return_value, last);
-					} else {
-						ZVAL_EMPTY_STRING(return_value);
-					}
+				const zend_long next_index = Z_ARRVAL_P(return_buffer)->nNextFreeElement;
+				const zval *last = next_index != first_line_index
+						? zend_hash_index_find(Z_ARRVAL_P(return_buffer), next_index - 1)
+						: NULL;
+
+				if (last != NULL && Z_TYPE_P(last) == IS_STRING) {
+					ZVAL_STRINGL(return_value, Z_STRVAL_P(last), Z_STRLEN_P(last));
 				} else {
 					ZVAL_EMPTY_STRING(return_value);
 				}

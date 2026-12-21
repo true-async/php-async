@@ -22,7 +22,7 @@ pcntl_async_signals(true);
 function during_a_wait(Closure $set): void
 {
     [$process, $pid] = start_child(['sleep', '0.2']);
-    $waiter = spawn(fn () => pcntl_waitpid($pid, $status));
+    $waiter = spawn(fn () => proc_close($process));
     $setter = spawn(function () use ($set) {
         delay(50);
         $set();
@@ -48,6 +48,15 @@ delay(200);
 var_dump(pcntl_waitpid($pid, $status, WNOHANG));
 pcntl_signal(SIGCHLD, SIG_DFL);
 
+// SIG_IGN, set while exec() runs too, waits for the end of exec().
+$exec = spawn(fn () => exec('sleep 0.4'));
+during_a_wait(fn () => pcntl_signal(SIGCHLD, SIG_IGN));
+await($exec);
+[$process, $pid] = start_child(['true']);
+delay(200);
+var_dump(pcntl_waitpid($pid, $status, WNOHANG));
+pcntl_signal(SIGCHLD, SIG_DFL);
+
 // exec() ends after another wait; a handler installed later survives the wait after it.
 $exec = spawn(fn () => exec('sleep 0.3'));
 $close = spawn(function () {
@@ -68,5 +77,6 @@ echo "handler calls: $calls\n";
 ?>
 --EXPECT--
 handler got the pid
+int(-1)
 int(-1)
 handler calls: 1

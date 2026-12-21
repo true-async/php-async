@@ -35,8 +35,8 @@ foreach ($waits as $name => $wait) {
     for ($i = 0; $i < 3; $i++) {
         spawn(function () use (&$done) {
             while (!$done) {
-                usleep(1000);
                 for ($end = hrtime(true) + 20_000_000; hrtime(true) < $end;);
+                delay(1);
             }
         });
     }
