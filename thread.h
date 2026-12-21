@@ -173,11 +173,24 @@ typedef zend_async_thread_transfer_ctx_t thread_transfer_ctx_t;
 void async_thread_transfer_zval(zval *dst, const zval *src);
 
 /**
- * Copy an exception for another thread. It always arrives: without the arguments in its trace when
- * one of them is refused, or else as a ThreadTransferException with its class and message.
- * EG(exception) must be empty.
+ * Copy an exception for another thread: without the arguments in its trace when one of them is
+ * refused, or else as a ThreadTransferException with its class and message. *dst is always set.
+ * EG(exception) must be empty. Without an active execute_data, as at the end of a spawn_thread()
+ * thread, a value refused by an exception still ends in a bailout.
  */
 void async_thread_transfer_exception(zval *dst, zend_object *exception);
+
+/**
+ * Load what async_thread_transfer_exception() made. Never leaves an exception pending: one that
+ * cannot be loaded comes back as a ThreadTransferException. The caller owns the reference.
+ */
+zend_object *async_thread_load_exception(zval *src);
+
+/**
+ * The pending exception of a failed async_thread_load_zval(), wrapped in a ThreadTransferException
+ * and taken out of EG(exception); NULL when there is none. The caller owns the reference.
+ */
+zend_object *async_thread_take_load_error(const char *message);
 
 /**
  * Load a persistent zval into the current thread's emalloc heap.

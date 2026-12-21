@@ -1633,8 +1633,14 @@ static const char *async_thread_op_array_unshareable_function(const zend_op_arra
  * transfers (ThreadPool resubmits, channel resends) skip the scan. */
 static bool async_thread_check_op_array(zend_op_array *op_array)
 {
-	if (op_array->type != ZEND_USER_FUNCTION
-		|| (op_array->fn_flags2 & ASYNC_FN_FLAG_THREAD_TRANSFER_OK)) {
+	if (UNEXPECTED(op_array->type != ZEND_USER_FUNCTION)) {
+		zend_throw_error(NULL,
+			"Cannot transfer closure to another thread: %s() is a built-in function, wrap it in a closure",
+			op_array->function_name ? ZSTR_VAL(op_array->function_name) : "it");
+		return false;
+	}
+
+	if (op_array->fn_flags2 & ASYNC_FN_FLAG_THREAD_TRANSFER_OK) {
 		return true;
 	}
 
@@ -1989,13 +1995,23 @@ static zend_object *thread_create_transfer_exception(
 	return Z_OBJ(exception_zv);
 }
 
+/* Previous exceptions may go in a circle; the caller stops at one it has seen. */
+static zend_object *thread_exception_previous(zend_object *exception)
+{
+	zval rv;
+	const zval *previous = zend_read_property_ex(
+		zend_get_exception_base(exception), exception, ZSTR_KNOWN(ZEND_STR_PREVIOUS), 1, &rv);
+
+	return Z_TYPE_P(previous) == IS_OBJECT ? Z_OBJ_P(previous) : NULL;
+}
+
 /* Takes the arguments out of the traces of an exception and its previous ones. Returns the traces
- * as they were, for thread_exception_restore_traces(). */
+ * as they were, by object handle, for thread_exception_restore_traces(). */
 static HashTable *thread_exception_strip_traces(zend_object *exception)
 {
 	HashTable *saved = zend_new_array(1);
 
-	while (exception != NULL) {
+	while (exception != NULL && !zend_hash_index_exists(saved, exception->handle)) {
 		zend_class_entry *base = zend_get_exception_base(exception);
 		zval rv, stripped;
 		zval *trace = zend_read_property_ex(base, exception, ZSTR_KNOWN(ZEND_STR_TRACE), 1, &rv);
@@ -2016,12 +2032,11 @@ static HashTable *thread_exception_strip_traces(zend_object *exception)
 		}
 
 		Z_TRY_ADDREF_P(trace);
-		zend_hash_next_index_insert(saved, trace);
+		zend_hash_index_add_new(saved, exception->handle, trace);
 		zend_update_property_ex(base, exception, ZSTR_KNOWN(ZEND_STR_TRACE), &stripped);
 		zval_ptr_dtor(&stripped);
 
-		const zval *previous = zend_read_property_ex(base, exception, ZSTR_KNOWN(ZEND_STR_PREVIOUS), 1, &rv);
-		exception = Z_TYPE_P(previous) == IS_OBJECT ? Z_OBJ_P(previous) : NULL;
+		exception = thread_exception_previous(exception);
 	}
 
 	return saved;
@@ -2031,14 +2046,12 @@ static void thread_exception_restore_traces(zend_object *exception, HashTable *s
 {
 	zval *trace;
 
-	ZEND_HASH_FOREACH_VAL(saved, trace) {
-		zend_class_entry *base = zend_get_exception_base(exception);
-		zval rv;
-
-		zend_update_property_ex(base, exception, ZSTR_KNOWN(ZEND_STR_TRACE), trace);
-		const zval *previous = zend_read_property_ex(base, exception, ZSTR_KNOWN(ZEND_STR_PREVIOUS), 1, &rv);
-		exception = Z_TYPE_P(previous) == IS_OBJECT ? Z_OBJ_P(previous) : NULL;
-	} ZEND_HASH_FOREACH_END();
+	while (exception != NULL && (trace = zend_hash_index_find(saved, exception->handle)) != NULL) {
+		zend_update_property_ex(
+			zend_get_exception_base(exception), exception, ZSTR_KNOWN(ZEND_STR_TRACE), trace);
+		zend_hash_index_del(saved, exception->handle);
+		exception = thread_exception_previous(exception);
+	}
 
 	zend_array_destroy(saved);
 }
@@ -2122,6 +2135,41 @@ static zend_object *thread_wrap_remote_exception(
 		"remoteClass", sizeof("remoteClass") - 1, remote_class_name);
 
 	return wrapper;
+}
+
+zend_object *async_thread_load_exception(zval *src)
+{
+	zval loaded;
+	async_thread_load_zval(&loaded, src);
+
+	if (EXPECTED(EG(exception) == NULL)) {
+		return Z_OBJ(loaded);
+	}
+
+	/* Something in it, such as an argument in the trace, is of a class unknown here and was
+	 * replaced: the exception itself matters more. */
+	if (instanceof_function(Z_OBJCE(loaded), zend_ce_throwable)) {
+		zend_clear_exception();
+		return Z_OBJ(loaded);
+	}
+
+	zval_ptr_dtor(&loaded);
+
+	return async_thread_take_load_error("Failed to load the exception of another thread");
+}
+
+zend_object *async_thread_take_load_error(const char *message)
+{
+	zend_object *error = EG(exception);
+
+	if (EXPECTED(error == NULL)) {
+		return NULL;
+	}
+
+	GC_ADDREF(error);
+	zend_clear_exception();
+
+	return thread_create_transfer_exception(message, error);
 }
 
 /**
@@ -3778,7 +3826,10 @@ static zend_object *closure_transfer_obj(
 		if (UNEXPECTED(EG(exception) != NULL)) {
 			/* Scope class missing here or a bound value failed to load.
 			 * Follow the default-loader convention: throw + stdClass fallback. */
-			zval_ptr_dtor(&closure_zv);
+			/* What it captured may be known to the load table, so it lives until the load is over */
+			if (!Z_ISUNDEF(closure_zv)) {
+				async_thread_defer_release_ctx(ctx, &closure_zv);
+			}
 
 			zend_object *fallback = zend_objects_new(zend_standard_class_def);
 			object_properties_init(fallback, zend_standard_class_def);

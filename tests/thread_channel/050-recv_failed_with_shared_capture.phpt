@@ -19,21 +19,40 @@ class OnlyInParent
     }
 }
 
+class Box
+{
+    public $a = 1, $b = 2, $c = 3;
+}
+
 $rows = [str_repeat('a', 5), [1, 2, $argc]];
 $channel = new ThreadChannel(2);
 
 $thread = spawn_thread(static function () use ($channel): array {
-    try {
-        $channel->recv();
-        $error = 'none';
-    } catch (Throwable $e) {
-        $error = $e->getMessage();
+    eval('class Box { public $a = 1, $b = 2, $c = 3; }');
+    $errors = [];
+
+    for ($i = 0; $i < 2; $i++) {
+        try {
+            $channel->recv();
+            $errors[] = 'none';
+        } catch (Throwable $e) {
+            $errors[] = $e->getMessage();
+        }
     }
 
-    return [$error, count($channel->recv())];
+    return [...$errors, count($channel->recv())];
 });
 
 $channel->send([$rows, OnlyInParent::make($rows), $rows]);
+
+// This closure fails after the box it captured was loaded.
+$box = new Box;
+$missing = new OnlyInParent;
+$message = [static fn() => [$box, $missing], $box];
+for ($i = 0; $i < 20; $i++) {
+    $message[] = new Box;
+}
+$channel->send($message);
 
 // Each empty array is one of its own and must not count towards the nesting limit.
 $empty = [];
@@ -42,9 +61,9 @@ for ($i = 0; $i < 600; $i++) {
 }
 $channel->send($empty);
 
-[$error, $count] = await($thread);
-echo $error, "\n", $count, "\n";
+echo implode("\n", await($thread)), "\n";
 ?>
 --EXPECTF--
 Cannot restore closure scope: class "OnlyInParent" not found%S
+Cannot load transferred object: class "OnlyInParent" not found
 600

@@ -1952,6 +1952,10 @@ METHOD(submit)
 	/* channel.send may suspend on a full buffer — needs a live coroutine. */
 	ZEND_ASYNC_SCHEDULER_INIT();
 
+	if (UNEXPECTED(EG(exception) != NULL)) {
+		RETURN_THROWS();
+	}
+
 	/* 1. Create snapshot — deep-copies closure op_array + bound vars */
 	const zend_fcall_t fcall = { .fci = fci, .fci_cache = fcc };
 	async_thread_snapshot_t *snapshot = async_thread_snapshot_create(&fcall, NULL, false);
@@ -2050,6 +2054,10 @@ METHOD(map)
 
 	/* See submit() — channel.send may suspend on backpressure. */
 	ZEND_ASYNC_SCHEDULER_INIT();
+
+	if (UNEXPECTED(EG(exception) != NULL)) {
+		RETURN_THROWS();
+	}
 
 	HashTable *ht = Z_ARRVAL_P(items);
 	uint32_t count = zend_hash_num_elements(ht);

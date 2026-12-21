@@ -42,6 +42,17 @@ $tasks = [
         eval('function fail_resource($r) { throw new RuntimeException("task failed", 8, new LogicException("cause")); }');
         fail_resource(fopen('php://memory', 'r'));
     },
+    'an exception that is its own previous' => static function () {
+        eval('function fail_circle($r) { $e = new Exception("circle"); $e->__construct("circle", 0, $e); throw $e; }');
+        fail_circle(fopen('php://memory', 'r'));
+    },
+    'class unknown here in the trace' => static function () {
+        eval('class Job {} function run(Job $job) { throw new RuntimeException("task failed", 9); }');
+        run(new Job);
+    },
+    'class unknown here in the result' => static function () {
+        return new Job;
+    },
     'resource in the exception' => static function () {
         eval('class ErrorWithStream extends Exception { public $stream; }');
         $e = new ErrorWithStream('with a stream');
@@ -50,8 +61,16 @@ $tasks = [
     },
     'resource in the result' => static fn() => ['data' => 1, 'stream' => fopen('php://memory', 'r')],
     'class unknown to the worker' => static fn() => $onlyInParent->value,
+    'built-in function' => 'strtoupper',
     'null' => static fn() => null,
 ];
+
+// A failed load must not shut the other coroutines down.
+$other = Async\spawn(static function (): string {
+    Async\delay(50);
+
+    return 'other coroutine finished';
+});
 
 $pool = new ThreadPool(1, 0, $bootloader);
 
@@ -60,17 +79,26 @@ foreach ($tasks as $name => $task) {
         $result = json_encode(await($pool->submit($task)));
     } catch (Throwable $e) {
         $result = $e::class.": {$e->getMessage()}, code {$e->getCode()}";
-        if ($e->getPrevious() !== null) {
+        if ($e->getPrevious() === $e) {
+            $result .= ', its own previous';
+        } elseif ($e->getPrevious() !== null) {
             $result .= ', previous '.$e->getPrevious()->getMessage();
         }
     }
     echo "$name: $result\n";
 }
+
+echo await($other), "\n";
 ?>
 --EXPECT--
 closure in the trace: RuntimeException: task failed, code 7
 resource in the trace: RuntimeException: task failed, code 8, previous cause
+an exception that is its own previous: Exception: circle, code 0, its own previous
+class unknown here in the trace: RuntimeException: task failed, code 9
+class unknown here in the result: Async\ThreadTransferException: Failed to load the result of another thread, code 0, previous Cannot load transferred object: class "Job" not found
 resource in the exception: Async\ThreadTransferException: ErrorWithStream: with a stream, code 0
 resource in the result: Error: Cannot transfer a resource between threads, code 0
 class unknown to the worker: LogicException: no OnlyInParent in src, code 0
+built-in function: Async\ThreadPoolException: Failed to create task snapshot, code 0, previous Cannot transfer closure to another thread: strtoupper() is a built-in function, wrap it in a closure
 null: null
+other coroutine finished
