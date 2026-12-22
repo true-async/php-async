@@ -53,6 +53,7 @@ static void thread_pool_drain_channel(
 	async_thread_pool_t *pool, async_thread_channel_t *ch, bool reject, zend_object *reject_with);
 
 typedef struct _pool_worker_cancel_s pool_worker_cancel_t;
+typedef struct _pool_task_ctx_s pool_task_ctx_t;
 
 /* What became of a task the worker took off the channel. CANCELLED means the
  * consumer asked for it before the coroutine existed: nothing ran, and the
@@ -73,6 +74,8 @@ static pool_task_spawn_t thread_pool_spawn_task_coroutine(
 	pool_worker_cancel_t *cancel);
 static pool_worker_cancel_t *pool_worker_cancel_create(void);
 static void pool_worker_cancel_destroy(pool_worker_cancel_t *cancel);
+static pool_task_ctx_t *pool_worker_detach_tasks(pool_worker_cancel_t *cancel);
+static void pool_worker_fail_tasks(pool_task_ctx_t *tasks, zend_object *reason);
 /* `entry` is the coroutine serving the state, or POOL_TASK_PREPARING while it
  * does not exist yet. Tracking and binding go together, so that "listed here"
  * and "bound to this worker" stay the same statement. */
@@ -1017,8 +1020,15 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 		 * allocates and is not guarded — take every state off this worker's
 		 * trigger. A state left pointing at it becomes a cross-thread
 		 * use-after-free as soon as its consumer cancels. */
+		pool_task_ctx_t *tasks = pool_worker_detach_tasks(worker_cancel);
 		pool_worker_cancel_destroy(worker_cancel);
 		worker_cancel = NULL;
+
+		if (tasks != NULL) {
+			zend_object *reason = thread_pool_bailout_exception();
+			pool_worker_fail_tasks(tasks, reason);
+			OBJ_RELEASE(reason);
+		}
 
 		/* A bailout escaped the per-task/bootloader guards (e.g. during the
 		 * scheduler drain). Re-raising zend_bailout() inside the worker fiber
@@ -1090,7 +1100,7 @@ struct _pool_worker_cancel_s {
 	HashTable inflight;
 };
 
-typedef struct {
+struct _pool_task_ctx_s {
 	async_thread_pool_t *pool;
 	/* The task's own scope, borrowed: the coroutine owns it and dispose runs
 	 * while the coroutine is still in it. */
@@ -1102,7 +1112,9 @@ typedef struct {
 	int32_t *active_count;
 	zend_async_trigger_event_t *slot_event;
 	pool_worker_cancel_t *cancel;
-} pool_task_ctx_t;
+	/* Chain of pool_worker_detach_tasks() */
+	pool_task_ctx_t *next;
+};
 
 /* Runs in the worker's loop while the worker itself sleeps in receive(). Cancels
  * every task whose consumer has asked for it. Exceptions are swallowed on
@@ -1246,9 +1258,16 @@ static void pool_snapshot_guard_dispose(zend_async_event_callback_t *callback, z
 static void pool_task_dispose(zend_coroutine_t *coroutine)
 {
 	pool_task_ctx_t *ctx = coroutine->extended_data;
-	if (ctx == NULL) {
+
+	if (UNEXPECTED(ctx == NULL)) {
+		/* Settled by pool_worker_fail_tasks(): how it ends concerns nobody any more */
+		if (coroutine->exception != NULL) {
+			ZEND_COROUTINE_SET_EXCEPTION_HANDLED(coroutine);
+		}
+
 		return;
 	}
+
 	coroutine->extended_data = NULL;
 
 	zend_atomic_int_dec(&ctx->pool->base.running_count);
@@ -1290,6 +1309,54 @@ static void pool_task_dispose(zend_coroutine_t *coroutine)
 	}
 
 	efree(ctx);
+}
+
+/* Takes the running tasks from a worker that ends in a bailout. Their coroutines are disposed only
+ * after the worker, whose counters, trigger and pool they must not touch then. Allocates nothing.
+ * Returns a chain for pool_worker_fail_tasks(). */
+static pool_task_ctx_t *pool_worker_detach_tasks(pool_worker_cancel_t *cancel)
+{
+	pool_task_ctx_t *tasks = NULL;
+
+	if (cancel == NULL) {
+		return NULL;
+	}
+
+	void *entry;
+
+	ZEND_HASH_FOREACH_PTR(&cancel->inflight, entry) {
+		zend_coroutine_t *coroutine = entry;
+
+		/* The body of a task outside coroutine mode is the worker's own business */
+		if (entry == POOL_TASK_PREPARING || coroutine->extended_dispose != pool_task_dispose) {
+			continue;
+		}
+
+		pool_task_ctx_t *ctx = coroutine->extended_data;
+
+		if (ctx != NULL) {
+			coroutine->extended_data = NULL;
+			ctx->next = tasks;
+			tasks = ctx;
+		}
+	} ZEND_HASH_FOREACH_END();
+
+	return tasks;
+}
+
+/* Settles the tasks of a worker that ended in a bailout with its reason. */
+static void pool_worker_fail_tasks(pool_task_ctx_t *tasks, zend_object *reason)
+{
+	while (tasks != NULL) {
+		pool_task_ctx_t *const ctx = tasks;
+		tasks = ctx->next;
+
+		zend_atomic_int_dec(&ctx->pool->base.running_count);
+		zend_atomic_int_inc(&ctx->pool->base.completed_count);
+		async_future_shared_state_reject(ctx->state, reason);
+		async_future_shared_state_delref(ctx->state);
+		efree(ctx);
+	}
 }
 
 /* Build fcall, spawn a coroutine in the worker's scheduler, attach the
