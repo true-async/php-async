@@ -48,7 +48,6 @@ typedef enum
 {
 	COROUTINE_NOT_EXISTS,
 	COROUTINE_SWITCHED,
-	COROUTINE_IGNORED,
 	COROUTINE_FINISHED,
 	COROUTINE_BAILOUT,
 	SHOULD_BE_EXIT
@@ -57,10 +56,14 @@ typedef enum
 static ZEND_STACK_ALIGNED void fiber_entry(zend_fiber_transfer *transfer);
 static void fiber_context_cleanup(zend_fiber_context *context);
 
+/* Used in the loop of fiber_entry(): the scheduler goes on while coroutines are left, which may still
+ * wait in their finally blocks; any other fiber leaves to it. */
 #define TRY_HANDLE_EXCEPTION() \
 	if (UNEXPECTED(EG(exception) != NULL)) { \
 		if (ZEND_ASYNC_GRACEFUL_SHUTDOWN) { \
-			finally_shutdown(); \
+			if (finally_shutdown() && is_scheduler) { \
+				continue; \
+			} \
 			break; \
 		} \
 		start_graceful_shutdown(); \
@@ -81,7 +84,9 @@ static void fiber_context_cleanup(zend_fiber_context *context);
 	if (UNEXPECTED(EG(exception) != NULL)) { \
 		if (ZEND_ASYNC_GRACEFUL_SHUTDOWN) { \
 			finally_shutdown(); \
-			switch_to_scheduler(transfer); \
+			if (UNEXPECTED(switch_to_scheduler(transfer))) { \
+				return true; \
+			} \
 			zend_exception_restore_fast(exception_ptr, prev_exception_ptr); \
 			return false; \
 		} \
@@ -487,6 +492,13 @@ static zend_always_inline bool return_fiber_to_pool(async_fiber_context_t *fiber
 	return false;
 }
 
+static zend_always_inline bool is_scheduler_fiber(void)
+{
+	const async_coroutine_t *scheduler = (async_coroutine_t *) ZEND_ASYNC_SCHEDULER;
+
+	return EG(current_fiber_context) == &scheduler->fiber_context->context;
+}
+
 /**
  * Executes the next coroutine in the queue.
  *
@@ -511,13 +523,9 @@ static zend_always_inline switch_status execute_next_coroutine(void)
 		return COROUTINE_SWITCHED;
 	}
 
-	if (async_coroutine->waker.status == ZEND_ASYNC_WAKER_IGNORED) {
-		ZEND_ASYNC_CURRENT_COROUTINE = coroutine;
-		FIBER_DEBUG("Execute coroutine %p in Fiber %p\n", coroutine, EG(current_fiber_context));
-		async_coroutine_execute(async_coroutine);
-		ZEND_ASYNC_CURRENT_COROUTINE = NULL;
-		return COROUTINE_IGNORED;
-	} else if (async_coroutine->fiber_context != NULL) {
+	/* A coroutine cancelled before it started takes a fiber like any other: its callbacks and the
+	 * destructors of its arguments may suspend, throw or end in a fatal error. */
+	if (async_coroutine->fiber_context != NULL) {
 		fiber_context_update_before_suspend();
 		ZEND_ASYNC_CURRENT_COROUTINE = coroutine;
 
@@ -575,17 +583,6 @@ static zend_always_inline switch_status execute_next_coroutine_from_fiber(zend_f
 
 next_coroutine:
 
-	if (async_coroutine->waker.status == ZEND_ASYNC_WAKER_IGNORED) {
-		// Case: the coroutine in queue was cancelled.
-		// In this case, only the coroutine finalization process needs to be executed,
-		// and it can be done immediately.
-		ZEND_ASYNC_CURRENT_COROUTINE = coroutine;
-		FIBER_DEBUG("Execute coroutine %p in Fiber %p\n", coroutine, EG(current_fiber_context));
-		async_coroutine_execute(async_coroutine);
-		ZEND_ASYNC_CURRENT_COROUTINE = NULL;
-		return COROUTINE_IGNORED;
-	}
-
 	if (AVAILABLE_FOR_COROUTINE && async_coroutine->fiber_context == fiber_context) {
 
 		// Case: The current coroutine is assigned to this fiber.
@@ -633,9 +630,6 @@ next_coroutine:
 
 		return COROUTINE_SWITCHED;
 	} else if (AVAILABLE_FOR_COROUTINE && async_coroutine->fiber_context == NULL) {
-		// Note that async_coroutine_execute is also called in cases
-		// where the coroutine was never executed and was canceled.
-		// In this case, no context switch occurs, so this code executes regardless of which fiber it's running in.
 		async_coroutine->fiber_context = fiber_context;
 		ZEND_ASYNC_CURRENT_COROUTINE = coroutine;
 		FIBER_DEBUG("Execute coroutine %p in Fiber %p\n", coroutine, EG(current_fiber_context));
@@ -663,12 +657,23 @@ next_coroutine:
 	}
 }
 
-zend_always_inline static void execute_queued_coroutines(void)
+/* Only the scheduler empties the queue; whoever else gets here hands over to it next.
+ * Returns false when a bailout has ended all coroutines. */
+zend_always_inline static bool execute_queued_coroutines(void)
 {
 	zend_object *saved_exception = NULL;
+	bool completed = true;
+
+	if (false == is_scheduler_fiber()) {
+		return true;
+	}
 
 	while (false == circular_buffer_is_empty(&ASYNC_G(coroutine_queue))) {
-		execute_next_coroutine();
+		if (UNEXPECTED(execute_next_coroutine() == COROUTINE_BAILOUT)) {
+			bailout_all_coroutines();
+			completed = false;
+			break;
+		}
 
 		if (UNEXPECTED(EG(exception))) {
 			if (saved_exception) {
@@ -686,6 +691,8 @@ zend_always_inline static void execute_queued_coroutines(void)
 			EG(exception) = saved_exception;
 		}
 	}
+
+	return completed;
 }
 
 ///////////////////////////////////////////////////////////
@@ -1169,8 +1176,35 @@ void async_shutdown_timer_stop(void)
 	timer->base.dispose(&timer->base);
 }
 
-/* cancellation: the exception handed to every coroutine, or NULL for the default one. */
-static void cancel_queued_coroutines(zend_object *cancellation)
+/* A cancellation for one coroutine, as if thrown at the given place. No backtrace: the shutdown makes
+ * one per coroutine, and there may be thousands. */
+static zend_object *new_shutdown_cancellation(zend_string *filename, const zend_long lineno)
+{
+	zend_execute_data *execute_data = EG(current_execute_data);
+
+	EG(current_execute_data) = NULL;
+	zend_object *cancellation = async_new_exception(async_ce_cancellation_exception, "Graceful shutdown");
+	EG(current_execute_data) = execute_data;
+
+	if (EXPECTED(cancellation != NULL && filename != NULL)) {
+		/* The class that declares the properties: \Cancellation */
+		zend_class_entry *base = cancellation->ce;
+
+		while (base->parent != NULL) {
+			base = base->parent;
+		}
+
+		zend_update_property_str(base, cancellation, "file", sizeof("file") - 1, filename);
+		zend_update_property_long(base, cancellation, "line", sizeof("line") - 1, lineno);
+	}
+
+	return cancellation;
+}
+
+/* With only_new, coroutines that already got a cancellation are left to finish their cleanup.
+ * Without a cancellation of the caller each coroutine gets one of its own: an exception that replaces
+ * it has it as previous, and a shared one would break the chain when two of them are reported. */
+static void cancel_queued_coroutines(zend_object *cancellation, const bool only_new)
 {
 	zend_object **exception = &EG(exception);
 	zend_object *prev_exception_storage = NULL;
@@ -1180,14 +1214,8 @@ static void cancel_queued_coroutines(zend_object *cancellation)
 
 	// 1. Walk through all coroutines and cancel them if they are suspended.
 	zval *current;
-
-	zend_object *cancellation_exception = cancellation;
-
-	if (cancellation_exception != NULL) {
-		GC_ADDREF(cancellation_exception);
-	} else {
-		cancellation_exception = async_new_exception(async_ce_cancellation_exception, "Graceful shutdown");
-	}
+	zend_string *const filename = zend_get_executed_filename_ex();
+	const zend_long lineno = zend_get_executed_lineno();
 
 	ZEND_ASYNC_SCHEDULER_CONTEXT = true;
 
@@ -1195,19 +1223,40 @@ static void cancel_queued_coroutines(zend_object *cancellation)
 	{
 		zend_coroutine_t *coroutine = Z_PTR_P(current);
 
+		/* Its exception handler runs while it is finalized, and may ask for this shutdown. */
+		if (ZEND_COROUTINE_IS_FINISHED(coroutine)) {
+			continue;
+		}
+
+		if (only_new && ((async_coroutine_t *) coroutine)->cancellation_thrown) {
+			continue;
+		}
+
+		zend_object *cancellation_exception = cancellation;
+
+		if (cancellation_exception != NULL) {
+			GC_ADDREF(cancellation_exception);
+		} else {
+			cancellation_exception = new_shutdown_cancellation(filename, lineno);
+		}
+
 		if (false == ZEND_COROUTINE_IS_STARTED(coroutine)) {
 			// No need to cancel the fiber if it has not been started.
 			coroutine->waker->status = ZEND_ASYNC_WAKER_IGNORED;
 			ZEND_COROUTINE_SET_CANCELLED(coroutine);
-			coroutine->exception = cancellation_exception;
-			GC_ADDREF(cancellation_exception);
+
+			if (coroutine->exception == NULL) {
+				coroutine->exception = cancellation_exception;
+			} else {
+				OBJ_RELEASE(cancellation_exception);
+			}
 		} else {
 			// In case a deadlock condition is detected, cancellation protection flags no longer apply.
 			if (ZEND_COROUTINE_IS_PROTECTED(coroutine)) {
 				ZEND_COROUTINE_CLR_PROTECTED(coroutine);
 			}
 
-			ZEND_ASYNC_CANCEL(coroutine, cancellation_exception, false);
+			ZEND_ASYNC_CANCEL(coroutine, cancellation_exception, true);
 		}
 
 		if (*exception) {
@@ -1217,7 +1266,6 @@ static void cancel_queued_coroutines(zend_object *cancellation)
 	ZEND_HASH_FOREACH_END();
 
 	ZEND_ASYNC_SCHEDULER_CONTEXT = false;
-	OBJ_RELEASE(cancellation_exception);
 	process_resumed_coroutines();
 
 	zend_exception_restore_fast(exception, prev_exception);
@@ -1310,7 +1358,7 @@ bool start_graceful_shutdown_with(zend_object *cancellation)
 		zend_clear_exception();
 	}
 
-	cancel_queued_coroutines(cancellation);
+	cancel_queued_coroutines(cancellation, false);
 
 	if (UNEXPECTED(EG(exception) != NULL)) {
 		zend_exception_set_previous(EG(exception), ZEND_ASYNC_EXIT_EXCEPTION);
@@ -1350,17 +1398,29 @@ static void start_bailout_shutdown(void)
 	}
 }
 
-static void finally_shutdown(void)
+/* Moves the pending exception, if any, to the front of the chain that ends the script. */
+static void exception_to_exit_exception(void)
 {
-	if (ZEND_ASYNC_EXIT_EXCEPTION != NULL && EG(exception) != NULL) {
-		zend_exception_set_previous(EG(exception), ZEND_ASYNC_EXIT_EXCEPTION);
-		ZEND_ASYNC_EXIT_EXCEPTION = EG(exception);
-		GC_ADDREF(EG(exception));
-		zend_clear_exception();
+	if (EG(exception) == NULL) {
+		return;
 	}
 
-	cancel_queued_coroutines(NULL);
-	execute_queued_coroutines();
+	if (ZEND_ASYNC_EXIT_EXCEPTION != NULL) {
+		zend_exception_set_previous(EG(exception), ZEND_ASYNC_EXIT_EXCEPTION);
+	}
+
+	ZEND_ASYNC_EXIT_EXCEPTION = EG(exception);
+	GC_ADDREF(EG(exception));
+	zend_clear_exception();
+}
+
+/* Returns false when a bailout has ended all coroutines. */
+static bool finally_shutdown(void)
+{
+	exception_to_exit_exception();
+
+	cancel_queued_coroutines(NULL, true);
+	const bool completed = execute_queued_coroutines();
 
 	ZEND_ASYNC_SCHEDULER_CONTEXT = true;
 	execute_microtasks();
@@ -1371,13 +1431,9 @@ static void finally_shutdown(void)
 
 	ZEND_ASYNC_SCHEDULER_CONTEXT = false;
 
-	if (UNEXPECTED(EG(exception))) {
-		if (ZEND_ASYNC_EXIT_EXCEPTION != NULL) {
-			zend_exception_set_previous(EG(exception), ZEND_ASYNC_EXIT_EXCEPTION);
-			ZEND_ASYNC_EXIT_EXCEPTION = EG(exception);
-			GC_ADDREF(EG(exception));
-		}
-	}
+	exception_to_exit_exception();
+
+	return completed;
 }
 
 static void async_scheduler_dtor(void)
