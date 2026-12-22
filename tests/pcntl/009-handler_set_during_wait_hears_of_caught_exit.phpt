@@ -19,7 +19,7 @@ pcntl_async_signals(true);
 [$other, $other_pid] = start_child(['sleep', '60']);
 $calls = 0;
 
-$waiter = spawn(fn () => proc_close($waited));
+$waiter = spawn(fn () => pcntl_waitpid($waited_pid, $status));
 delay(20);
 pcntl_signal(SIGCHLD, function () use (&$calls) {
     $calls++;
@@ -39,7 +39,18 @@ try {
 delay(200);
 echo $calls > 0 ? "handler called\n" : "handler not called\n";
 
+// The reactor had to keep the signal for that. A new pcntl_signal() takes it back, with its siginfo.
+$from = null;
+pcntl_signal(SIGCHLD, function ($signo, $info) use (&$from) {
+    $from = $info['pid'];
+});
+[$next, $next_pid] = start_child(['true']);
+delay(200);
+echo $from === $next_pid ? "handler got the pid\n" : "handler got " . var_export($from, true) . "\n";
+pcntl_signal(SIGCHLD, SIG_DFL);
+
 posix_kill($waited_pid, SIGKILL);
 ?>
 --EXPECT--
 handler called
+handler got the pid

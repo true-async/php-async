@@ -1552,26 +1552,25 @@ static void libuv_add_signal_event(int signum, zend_async_event_t *event)
 
 /* }}} */
 
+#ifdef ZEND_SIGNALS
 /* {{{ libuv_signal_is_blocked */
 static bool libuv_signal_is_blocked(int signum)
 {
-#ifdef PHP_WIN32
-	return false;
-#else
 	sigset_t mask;
 
 	return sigprocmask(SIG_SETMASK, NULL, &mask) != 0 || sigismember(&mask, signum) == 1;
-#endif
 }
 
 /* }}} */
+#endif
 
 /* {{{ libuv_release_signal
  * Nothing in the reactor waits for the signal any more. A Zend-chain subscriber (pcntl_signal() was
  * called during the wait) gets the signal back, with its siginfo. The handler stays armed and
  * forwards the signal, but stops pinning the loop, when letting it go would lose something:
- * - the signal is blocked: the change of its action drops a pending one that pcntl_sigwaitinfo()
- *   may wait for, and zend_sigaction() would unblock it;
+ * - SIGCHLD is blocked: the change of its action drops a pending one that pcntl_sigwaitinfo() may
+ *   wait for. Any other signal is let go: kept without a subscriber, it would be swallowed;
+ * - the subscriber's signal is blocked: zend_sigaction() would unblock it;
  * - the subscriber has not seen a signal that libuv has already caught;
  * - exec() still watches the signal in libuv. */
 static void libuv_release_signal(uv_signal_t *handler, int signum)
@@ -1579,16 +1578,12 @@ static void libuv_release_signal(uv_signal_t *handler, int signum)
 #ifdef ZEND_SIGNALS
 	const bool subscribed = (bool) (uintptr_t) handler->data;
 
-	if (subscribed && handler->caught_signals != handler->dispatched_signals) {
+	if ((subscribed && handler->caught_signals != handler->dispatched_signals) ||
+		((subscribed || signum == SIGCHLD) && libuv_signal_is_blocked(signum))) {
 		uv_unref((uv_handle_t *) handler);
 		return;
 	}
 #endif
-
-	if (libuv_signal_is_blocked(signum)) {
-		uv_unref((uv_handle_t *) handler);
-		return;
-	}
 
 	uv_signal_stop(handler);
 

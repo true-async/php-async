@@ -4,7 +4,11 @@ A suspended wait does not drop a blocked SIGCHLD that is pending
 <?php
 if (!function_exists("pcntl_sigtimedwait")) die("skip pcntl_sigtimedwait() required");
 // Elsewhere waitpid() may take the pending SIGCHLD of its child away.
-if (PHP_OS_FAMILY !== "Linux") echo "skip Linux only";
+if (PHP_OS_FAMILY !== "Linux") die("skip Linux only");
+ob_start();
+phpinfo(INFO_GENERAL);
+// Without them the reactor cannot keep a signal: it would not see a later pcntl_signal().
+if (!str_contains(ob_get_clean(), "Zend Signal Handling => enabled")) echo "skip Zend signals required";
 ?>
 --FILE--
 <?php
