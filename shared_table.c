@@ -1106,7 +1106,12 @@ static bool table_write(shared_table_t *table, zend_string *key, const table_val
 		table_row_t *row = table_find(table, bucket, key, hash, &vacant, &last);
 
 		if (row != NULL) {
-			table_mark_recent(table, row);
+			/* Not for cmpset(): it also ends a write in two steps, and that would make every row
+			 * written so look used although nobody asked for it yet. */
+			if (expected == NULL) {
+				table_mark_recent(table, row);
+			}
+
 			written = mode != TABLE_ADD && (expected == NULL || table_values_match(expected, row));
 		} else if (mode != TABLE_UPDATE) {
 			row = table_insert(table, key, hash, vacant, last);

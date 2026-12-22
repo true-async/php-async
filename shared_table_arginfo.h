@@ -1,5 +1,5 @@
 /* This is a generated file, edit shared_table.stub.php instead.
- * Stub hash: c09d7b11f514360166a6df6af123b427e053c521 */
+ * Stub hash: 94d6e8ba7556246f681a00f3abc030a121c18a0a */
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Async_SharedTable___construct, 0, 0, 1)
 	ZEND_ARG_TYPE_INFO(0, size, IS_LONG, 0)
