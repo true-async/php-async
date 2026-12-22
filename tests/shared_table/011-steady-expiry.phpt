@@ -33,7 +33,7 @@ function insert(SharedTable $table, int $pause): array
 
     $start = hrtime(true);
     for ($i = 0; $i < 20; $i++) {
-        $table->purge();
+        iterator_count($table);
     }
     $walk = (hrtime(true) - $start) / 20;
 
@@ -42,12 +42,12 @@ function insert(SharedTable $table, int $pause): array
 
 echo "-- when an insert comes, the time of some row is over\n";
 [$stored, $walks] = insert(fill(static fn (int $i): float => 0.1 + 100 * $i / ROWS), 1000);
-var_dump($stored > 0, $walks < 0.04);
+var_dump($stored > 0, $walks < 0.02);
 
 echo "-- the largest time to live\n";
 $table = fill(static fn (int $i): float => $i === 7 ? 9999999999 : 0);
 [$stored, $walks] = insert($table, 0);
-var_dump($stored, $walks < 0.2, $table->ttl('k7'), $table->expire('k7', 8.9e9), $table->ttl('k7') > 8.8e9);
+var_dump($stored, $walks < 0.05, $table->ttl('k7'), $table->expire('k7', 8.9e9), $table->ttl('k7') > 8.8e9);
 ?>
 --EXPECT--
 -- when an insert comes, the time of some row is over

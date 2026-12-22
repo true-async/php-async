@@ -74,23 +74,28 @@ struct _async_thread_pool_s {
 	 * generic closed-pool error. Guarded by task_channel->mutex. */
 	char *bootloader_error;
 
-	/* Active-rotation pair, read cross-thread by exiting workers: notify is the
-	 * exit-token channel, reload_old the cohort channel that rotation retired.
-	 * A worker sends a token only when its captured channel == reload_old
-	 * (identity gate), so replacements and stragglers never miscount. */
-	zend_atomic_ptr reload_notify;
-	zend_atomic_ptr reload_old;
+	/* Guards the pair below, replacing task_channel, and leaving live_workers.
+	 * Nothing that can throw or suspend runs under it: a bailout would leave it locked. */
+#ifdef ZTS
+	MUTEX_T rotation_mutex;
+#endif
+
+	/* Active-rotation pair, NULL outside a rotation, read by exiting workers:
+	 * notify is the exit-token channel, reload_old the cohort channel that
+	 * rotation retired. A worker sends a token only when its captured channel ==
+	 * reload_old (identity gate), so replacements and stragglers never miscount.
+	 * They hold the references of reload(), for the pool to release when a fatal
+	 * error cuts reload() off. */
+	async_thread_channel_t *reload_notify;
+	async_thread_channel_t *reload_old;
 
 	/* Owner-thread-only rotation bookkeeping: overlapping reload() calls queue
 	 * on reload_waiters and coalesce via the counters (one follow-up rotation
-	 * satisfies every caller that entered during the active one). orphan_* park
-	 * the channels of an aborted rotation until the next one / destroy. */
+	 * satisfies every caller that entered during the active one). */
 	bool reload_in_progress;
 	uint64_t rotations_started;
 	uint64_t rotations_completed;
 	HashTable reload_waiters;
-	async_thread_channel_t *orphan_notify;
-	async_thread_channel_t *orphan_old;
 };
 
 ///////////////////////////////////////////////////////////

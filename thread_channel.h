@@ -26,6 +26,9 @@
 
 typedef struct _async_thread_channel_s async_thread_channel_t;
 
+/* See thread_channel_registry_add() */
+#define THREAD_CHANNELS_SWEEP_MIN 64
+
 struct _async_thread_channel_s {
 	/* ABI base (must be first) — provides event + send/receive pointers */
 	zend_async_channel_t channel;
@@ -51,6 +54,9 @@ struct _async_thread_channel_s {
 
 	/* Reference count for cross-thread sharing */
 	zend_atomic_int ref_count;
+
+	/* At zero references: the next channel this thread has to destroy */
+	async_thread_channel_t *next_dead;
 };
 
 ///////////////////////////////////////////////////////////
@@ -80,6 +86,10 @@ async_thread_channel_t *async_thread_channel_create(int32_t capacity);
 
 /* Close channel — wakes all waiters, rejects new send/recv */
 void async_thread_channel_close(async_thread_channel_t *ch);
+
+/* Put a value that needs no transfer, such as a bool, without waiting. Throws nothing, so it also
+ * serves a thread that is past its last PHP frame. False when the channel is closed or full. */
+bool async_thread_channel_post(async_thread_channel_t *channel, zval *value);
 
 /* Close channels created on this thread (releasing the registry ref each).
  * Called at this thread's shutdown so parked workers wake and exit. */
