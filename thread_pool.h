@@ -71,10 +71,15 @@ struct _async_thread_pool_s {
 	/* Bootloader-failure message (persistent), set once by the first worker
 	 * whose bootloader fails, before it closes the channel. A submit() that
 	 * loses the race against the close reports THIS real reason instead of a
-	 * generic closed-pool error. Guarded by task_channel->mutex. */
+	 * generic closed-pool error. Set under rotation_mutex. */
 	char *bootloader_error;
 
-	/* Guards the pair below, replacing task_channel, and leaving live_workers.
+	/* Those of live_workers that receive from task_channel, the only ones a new
+	 * task can reach: not the workers a reload() is retiring. */
+	zend_atomic_int cohort_workers;
+
+	/* Guards the fields below up to next_workers, replacing task_channel, and
+	 * changes of live_workers and cohort_workers.
 	 * Nothing that can throw or suspend runs under it: a bailout would leave it locked. */
 #ifdef ZTS
 	MUTEX_T rotation_mutex;
@@ -88,6 +93,15 @@ struct _async_thread_pool_s {
 	 * error cuts reload() off. */
 	async_thread_channel_t *reload_notify;
 	async_thread_channel_t *reload_old;
+
+	/* A reload() is at work: workers are to come, so none that leaves is the last. */
+	bool rotating;
+
+	/* While reload() tries the bootloader: the channel that is to replace
+	 * task_channel, and the live workers bound to it. The pool releases it like
+	 * the pair above. */
+	async_thread_channel_t *next_channel;
+	int32_t next_workers;
 
 	/* Owner-thread-only rotation bookkeeping: overlapping reload() calls queue
 	 * on reload_waiters and coalesce via the counters (one follow-up rotation

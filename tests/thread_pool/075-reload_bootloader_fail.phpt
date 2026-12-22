@@ -1,5 +1,5 @@
 --TEST--
-ThreadPool - reload() returns even when every replacement dies in its bootloader
+ThreadPool - reload() returns when replacements die in their bootloader, and the pool goes on
 --SKIPIF--
 <?php
 if (!PHP_ZTS) die('skip ZTS required');
@@ -8,57 +8,82 @@ if (!class_exists('Async\ThreadPool')) die('skip ThreadPool not available');
 --FILE--
 <?php
 
+use Async\ThreadChannel;
 use Async\ThreadPool;
+use function Async\await;
 use function Async\delay;
 
 $file = sys_get_temp_dir() . '/tp_reload_bf_' . getmypid();
-$flag = $file . '.flag';
 @unlink($file);
-@unlink($flag);
 
-// Marks the boot, then dies iff the flag file exists (i.e. only replacements die).
-$boot = function () use ($file, $flag) {
-    file_put_contents($file, 'x', FILE_APPEND | LOCK_EX);
-    if (file_exists($flag)) {
+// Marks the boot, then dies if it is the third or the fifth one, the fifth not before it is told to.
+$gate = new ThreadChannel(1);
+$boot = static function () use ($file, $gate): void {
+    $handle = fopen($file, 'a');
+    flock($handle, LOCK_EX);
+    fwrite($handle, 'x');
+    fflush($handle);
+    $number = fstat($handle)['size'];
+    fclose($handle);
+
+    if ($number === 5) {
+        $gate->recv();
+    }
+
+    if ($number === 3 || $number === 5) {
         exit(1);
     }
 };
 
-// Workers boot on their own OS threads, so the marks appear asynchronously.
-// Wait for the expected count rather than a fixed delay — a loaded CI box can
-// lag well past any constant, but the count only ever grows toward the target.
-$marks     = static fn (): int => strlen(@file_get_contents($file) ?: '');
-$waitMarks = static function (int $want) use ($marks): int {
-    // Wall-clock bound, not an iteration count: under a saturated scheduler
-    // delay() advances little real time, and the worker threads need real
-    // time to be scheduled. Well within run-tests' own timeout.
+// Workers boot and leave on their own OS threads: wait for the number, not for a time.
+$until = static function (callable $value, int $expected): int {
     $deadline = microtime(true) + 30.0;
-    while ($marks() < $want && microtime(true) < $deadline) {
+
+    while ($value() !== $expected && microtime(true) < $deadline) {
         delay(10);
     }
-    return $marks();
+
+    return $value();
+};
+$marks = static function () use ($file): int {
+    clearstatcache();
+
+    return is_file($file) ? filesize($file) : 0;
 };
 
-$pool = new ThreadPool(2, 0, $boot);
-$before = $waitMarks(2);   // both original workers booted
+$pool = new ThreadPool(2, 4, $boot);
+echo $until($marks, 2), " boots\n";
 
-touch($flag);
-$pool->reload();   // liveness: tokens come from the OLD cohort, not the dying replacements
+// The first replacement dies: the old workers stay.
+try {
+    $pool->reload();
+} catch (Async\ThreadTransferException $e) {
+    echo $e->getMessage(), "\n";
+}
+
+echo $marks(), " boots, ", $until($pool->getWorkerCount(...), 2), " workers\n";
+echo await($pool->submit(static fn() => 'served')), "\n";
+
+// The second one dies: the pool has a worker less, until the next reload().
+$pool->reload();
 echo "reload returned\n";
+$gate->send(true);
+$workers = $until($pool->getWorkerCount(...), 1);
+echo $marks(), " boots, $workers workers\n";
+echo await($pool->submit(static fn() => 'served')), "\n";
 
-$after = $waitMarks(4);    // both replacements attempted their boot before dying
-
-var_dump($before === 2);
-var_dump($after === 4);
-
+$pool->reload();
+echo $until($marks, 7), " boots, ", $until($pool->getWorkerCount(...), 2), " workers\n";
 $pool->close();
-@unlink($file);
-@unlink($flag);
-
-echo "done\n";
+unlink($file);
 ?>
---EXPECT--
+--EXPECTF--
+2 boots
+ThreadPool worker terminated via exit()
+3 boots, 2 workers
+served
 reload returned
-bool(true)
-bool(true)
-done
+%AWarning: %SThreadPool::reload(): a new worker ended in its bootloader by exit() in %a
+5 boots, 1 workers
+served
+7 boots, 2 workers

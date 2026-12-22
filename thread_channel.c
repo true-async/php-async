@@ -410,6 +410,35 @@ void async_thread_channel_close(async_thread_channel_t *ch)
 	ASYNC_MUTEX_UNLOCK(ch->mutex);
 }
 
+bool async_thread_channel_has_messages(async_thread_channel_t *ch)
+{
+	ASYNC_MUTEX_LOCK(ch->mutex);
+	const bool has_messages = circular_buffer_is_not_empty(&ch->buffer);
+	ASYNC_MUTEX_UNLOCK(ch->mutex);
+
+	return has_messages;
+}
+
+void async_thread_channel_move(
+	async_thread_channel_t *from, async_thread_channel_t *to, bool (*wanted)(const zval *message))
+{
+	ASYNC_MUTEX_LOCK(from->mutex);
+	ASYNC_MUTEX_LOCK(to->mutex);
+
+	/* Once around the buffer: what stays goes back to its end, so the order is kept. */
+	for (size_t left = circular_buffer_count(&from->buffer); left > 0; left--) {
+		zval message;
+		circular_buffer_pop(&from->buffer, &message);
+
+		const bool moves = circular_buffer_count(&to->buffer) < (size_t) to->capacity && wanted(&message);
+		circular_buffer_push(moves ? &to->buffer : &from->buffer, &message, false);
+	}
+
+	fire_all_triggers(&to->receiver_triggers);
+	ASYNC_MUTEX_UNLOCK(to->mutex);
+	ASYNC_MUTEX_UNLOCK(from->mutex);
+}
+
 static void thread_channel_close(zend_async_channel_t *channel)
 {
 	async_thread_channel_close((async_thread_channel_t *) channel);
