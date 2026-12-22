@@ -2327,14 +2327,33 @@ void async_thread_tsrm_init(void)
 /* The descriptors of the process that all threads use: 0, 1 and 2 */
 #define THREAD_LAST_SHARED_FD 2
 
-/* PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE keeps request shutdown from closing fd 0/1/2: other threads and
- * the parent still need them. A duplicate belongs to this thread and is closed with its stream. */
-static void async_thread_keep_shared_descriptor(php_stream *stream)
+/* Whether the descriptor of a STDIN, STDOUT or STDERR just opened is a duplicate that nothing but the
+ * stream closes. A duplicate that took the place of a closed 0, 1 or 2 counts as the process's own. */
+static bool async_thread_owns_descriptor(php_stream *stream)
 {
+#ifdef PHP_WIN32
+	zend_async_io_t *io = NULL;
+
+	/* There the reactor works on the descriptor of a pipe or a console itself, and closes it. */
+	if (php_stream_set_option(stream, PHP_STREAM_OPTION_ASYNC_IO, 0, &io) == PHP_STREAM_OPTION_RETURN_OK
+		&& ZEND_ASYNC_IO_IS_STREAM(io->type)) {
+		return false;
+	}
+#endif
+
 	php_socket_t fd;
 
-	if (php_stream_cast(stream, PHP_STREAM_AS_FD | PHP_STREAM_CAST_INTERNAL, (void *) &fd, 0) != SUCCESS
-		|| fd <= THREAD_LAST_SHARED_FD) {
+	/* Not PHP_STREAM_AS_FD: that cast seeks to the position known to the stream, and the offset is
+	 * shared with every other thread that reads or writes the same file. */
+	return php_stream_cast(stream, PHP_STREAM_AS_FD_FOR_SELECT | PHP_STREAM_CAST_INTERNAL, (void *) &fd, 0) == SUCCESS
+		&& fd > THREAD_LAST_SHARED_FD;
+}
+
+/* PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE keeps request shutdown from closing fd 0/1/2: other threads and
+ * the parent still need them. */
+static void async_thread_keep_shared_descriptor(php_stream *stream)
+{
+	if (!async_thread_owns_descriptor(stream)) {
 		stream->flags |= PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE;
 	}
 }

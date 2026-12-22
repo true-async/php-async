@@ -9,37 +9,41 @@ if (!is_dir('/proc/self/fd')) die('skip needs /proc/self/fd');
 <?php
 
 use function Async\await;
-use function Async\delay;
 use function Async\spawn_thread;
 
 $run = static function (int $threads): int {
     for ($i = 0; $i < $threads; $i++) {
-        await(spawn_thread(static function (): void { fwrite(STDERR, ''); fclose(STDOUT); }));
+        await(spawn_thread(static function () use ($i): void {
+            if ($i % 2) {
+                fclose(STDOUT);
+            }
+        }));
     }
 
-    // The awaiter may be told before the thread has shut down
-    $count = count(scandir('/proc/self/fd'));
-
-    for ($i = 0; $i < 100; $i++) {
-        delay(20);
-        $now = count(scandir('/proc/self/fd'));
-
-        if ($now === $count && $i > 4) {
-            break;
-        }
-
-        $count = $now;
-    }
-
-    return $count;
+    return count(scandir('/proc/self/fd'));
 };
 
+if (($argv[1] ?? '') !== 'child') {
+    // The same with files in place of what the test runs with
+    $files = [tempnam(sys_get_temp_dir(), 't83'), tempnam(sys_get_temp_dir(), 't83')];
+    $child = proc_open(
+        [PHP_BINARY, '-n', __FILE__, 'child'],
+        [['file', '/dev/null', 'r'], ['file', $files[0], 'w'], ['file', $files[1], 'w']],
+        $pipes,
+    );
+    proc_close($child);
+    echo 'child: ', file_get_contents($files[0]), file_get_contents($files[1]);
+    array_map(unlink(...), $files);
+}
+
 $before = $run(3);
-$after = $run(20);
-echo "left: ", $after - $before, "\n";
+echo 'left: ', $run(20) - $before, "\n";
 var_dump(fwrite(STDOUT, "written\n"));
 ?>
 --EXPECT--
+child: left: 0
+written
+int(8)
 left: 0
 written
 int(8)
