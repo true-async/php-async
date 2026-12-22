@@ -955,8 +955,7 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 	 * workers are to come, and reload() settles the queue if they do not.
 	 * Under the mutex reload() counts its cohort in, so a worker is either in
 	 * that count and owes a token, or left before it and owes none. The token
-	 * goes out below without the mutex, hence the reference: a send to a channel
-	 * its owner's end has closed bails out here. */
+	 * goes out below without the mutex, hence the reference. */
 	ASYNC_MUTEX_LOCK(pool->rotation_mutex);
 	zend_atomic_int_dec(&pool->live_workers);
 	const bool in_cohort = channel == POOL_TASK_CHANNEL(pool);
@@ -1049,10 +1048,8 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 		zval token;
 		ZVAL_TRUE(&token);
 
-		if (UNEXPECTED(false == reload_notify->channel.send(&reload_notify->channel, &token))) {
-			zend_clear_exception();
-		}
-
+		/* False when the owner's thread has ended: then nobody waits. */
+		(void) async_thread_channel_post(reload_notify, &token);
 		thread_pool_release_channel(reload_notify);
 	}
 
@@ -2089,6 +2086,12 @@ static void thread_pool_destroy(async_thread_pool_t *pool)
 	if (channel != NULL) {
 		channel->channel.event.dispose(&channel->channel.event);
 		zend_atomic_ptr_store_ex(&pool->task_channel, NULL);
+	}
+
+	/* Left by a reload() that a fatal error cut off */
+	if (UNEXPECTED(pool->reload_notify != NULL)) {
+		thread_pool_release_channel(pool->reload_notify);
+		thread_pool_release_channel(pool->reload_old);
 	}
 
 	zend_hash_destroy(&pool->reload_waiters);
