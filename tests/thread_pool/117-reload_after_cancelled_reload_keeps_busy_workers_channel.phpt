@@ -36,8 +36,9 @@ delay(100);
 $first->cancel();
 delay(50);
 
-$second = spawn($reload);
-delay(100);
+// It does not wait for the workers the first one left busy.
+await(spawn($reload));
+echo "second reload is over\n";
 
 // Enough channels for the thread to drop the ones only it still knows.
 for ($i = 0; $i < 300; $i++) {
@@ -50,14 +51,12 @@ foreach ($tasks as $task) {
 
 // The busy workers now return to their channel.
 delay(300);
-$second->cancel();
-delay(100);
 $pool->close();
 echo "end\n";
 ?>
 --EXPECT--
 reload cancelled
+second reload is over
 task done
 task done
-reload cancelled
 end
