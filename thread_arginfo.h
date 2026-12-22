@@ -1,5 +1,5 @@
 /* This is a generated file, edit thread.stub.php instead.
- * Stub hash: 41d0c15ccc86426976277a135dc8c8e821e6f8ee */
+ * Stub hash: 3d443c317060168dbd17540de2e8fbb77d1a3124 */
 
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Async_RemoteException_getRemoteException, 0, 0, Throwable, 1)
 ZEND_END_ARG_INFO()
@@ -97,7 +97,7 @@ static zend_class_entry *register_class_Async_Thread(zend_class_entry *class_ent
 	zend_class_entry ce, *class_entry;
 
 	INIT_NS_CLASS_ENTRY(ce, "Async", "Thread", class_Async_Thread_methods);
-	class_entry = zend_register_internal_class_with_flags(&ce, NULL, ZEND_ACC_FINAL);
+	class_entry = zend_register_internal_class_with_flags(&ce, NULL, ZEND_ACC_FINAL|ZEND_ACC_NOT_SERIALIZABLE);
 	zend_class_implements(class_entry, 1, class_entry_Async_Completable);
 
 	return class_entry;
