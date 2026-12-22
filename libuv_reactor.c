@@ -2119,11 +2119,13 @@ static void libuv_forget_descriptor(uv_handle_t *handle)
 
 /* }}} */
 
+#if defined(__linux__) && defined(SYS_pidfd_open)
 static void libuv_child_watch_poll_cb(uv_poll_t *handle, int status, int events)
 {
 	libuv_child_watch_check(((uv_handle_t *) handle)->data);
 	IF_EXCEPTION_STOP_REACTOR;
 }
+#endif
 
 static void libuv_child_watch_timer_cb(uv_timer_t *handle)
 {
