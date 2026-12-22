@@ -90,9 +90,16 @@ final class ThreadPool
      * Reload the pool's workers in place (rolling blue-green): fresh worker
      * threads start on a new task channel and re-run the bootloader — so code
      * changes picked up by opcache take effect — while the old workers finish
-     * their in-flight tasks and exit. New submissions go to the fresh workers;
+     * their in-flight tasks and exit. Queued tasks and new submissions go to the fresh workers;
      * the pool never stops accepting. Replacements are spawned one-for-one as
-     * old workers drain, so the worker count stays ~N (no 2N spike).
+     * old workers drain, so there are at most N+1 workers (no 2N spike). Afterwards
+     * the pool has its full size again, also when it had lost workers.
+     *
+     * With a bootloader, one fresh worker runs it first, while the old ones go
+     * on. If it throws, exits or ends in a fatal error, reload() throws that
+     * exception, or an Async\ThreadTransferException, and the old workers stay:
+     * a broken deploy does not stop the pool. If a later one fails, it is reported
+     * to the error log and leaves; the pool has a worker less until the next reload().
      *
      * Must be called from within a coroutine — it suspends until the old
      * cohort has drained.
@@ -100,7 +107,8 @@ final class ThreadPool
      * Overlapping calls serialize and coalesce: a call made while a reload is
      * already in progress waits it out, then a single follow-up reload rotates
      * the whole cohort once more for every caller queued behind it. When your
-     * reload() returns, no live worker predates your call.
+     * reload() returns, no live worker predates your call, except those that a
+     * cancelled reload() left finishing their tasks.
      */
     public function reload(): void {}
 }

@@ -37,7 +37,7 @@ static zend_object_handlers thread_pool_handlers;
 #define METHOD(name) PHP_METHOD(Async_ThreadPool, name)
 #define THIS_POOL() (ASYNC_THREAD_POOL_FROM_OBJ(Z_OBJ_P(ZEND_THIS))->pool)
 
-/* How often a retiring worker that waits for its in-flight tasks checks for cancel(), in ms. */
+/* How often a retiring worker that waits for a task to end checks for cancel(), in ms. */
 #define POOL_RETIRE_CANCEL_CHECK_MS 100
 
 ///////////////////////////////////////////////////////////
@@ -46,7 +46,11 @@ static zend_object_handlers thread_pool_handlers;
 
 static void thread_pool_destroy(async_thread_pool_t *pool);
 static void thread_pool_close(async_thread_pool_t *pool);
+static void thread_pool_close_cohort(
+	async_thread_pool_t *pool, async_thread_channel_t *cohort, zend_object *reason, bool boot_failed);
 static void thread_pool_drain_tasks(async_thread_pool_t *pool, bool reject, zend_object *reject_with);
+static void thread_pool_drain_channel(
+	async_thread_pool_t *pool, async_thread_channel_t *ch, bool reject, zend_object *reject_with);
 
 typedef struct _pool_worker_cancel_s pool_worker_cancel_t;
 
@@ -196,32 +200,6 @@ static bool thread_pool_send_task(async_thread_pool_t *pool, zval *task)
 	return sent;
 }
 
-/* Record (once) the bootloader-failure message on the pool, before its channel
- * is closed, so a submit() that races the close reports the real reason instead
- * of a generic closed-pool error. Guarded by the channel mutex; first failing
- * worker wins. */
-static void thread_pool_record_bootloader_error(async_thread_pool_t *pool, zend_object *ex)
-{
-	async_thread_channel_t *channel = thread_pool_acquire_channel(pool);
-
-	if (channel == NULL) {
-		return;
-	}
-
-	zval rv;
-	const zval *msg = zend_read_property_ex(ex->ce, ex, ZSTR_KNOWN(ZEND_STR_MESSAGE), 1, &rv);
-	const char *text = (msg != NULL && Z_TYPE_P(msg) == IS_STRING)
-		? Z_STRVAL_P(msg) : "ThreadPool bootloader failed";
-
-	ASYNC_MUTEX_LOCK(channel->mutex);
-	if (pool->bootloader_error == NULL) {
-		pool->bootloader_error = pestrdup(text, 1);
-	}
-	ASYNC_MUTEX_UNLOCK(channel->mutex);
-
-	thread_pool_release_channel(channel);
-}
-
 /* Throw the reason a submit failed against a closed pool: the real bootloader
  * error if a worker recorded one before closing the channel, otherwise the
  * given generic message. A pending generic channel-closed exception is replaced
@@ -247,7 +225,8 @@ static void thread_pool_throw_closed(async_thread_pool_t *pool, const char *fall
  * while at least one worker can serve. */
 static bool thread_pool_throw_if_no_workers(async_thread_pool_t *pool)
 {
-	if (EXPECTED(zend_atomic_int_load(&pool->live_workers) > 0)) {
+	/* A reload() brings workers, or settles what is queued at its end */
+	if (EXPECTED(zend_atomic_int_load(&pool->cohort_workers) > 0 || pool->reload_in_progress)) {
 		return false;
 	}
 
@@ -266,6 +245,10 @@ static bool thread_pool_throw_if_no_workers(async_thread_pool_t *pool)
 typedef struct {
 	async_thread_pool_t    *pool;
 	async_thread_channel_t *channel;
+	/* Owned; NULL unless reload() waits for the outcome of this worker's boot */
+	zend_future_shared_state_t *boot;
+	/* Started by reload(): its failed boot costs the pool this worker only */
+	bool replacement;
 } thread_pool_worker_ctx_t;
 
 /* The pending exception becomes the answer of the task. It is taken out first: the transfer may
@@ -339,6 +322,10 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 	 * used by both modes. Volatile for the same reason as slot_event: the
 	 * bailout handler below reads it after a longjmp. */
 	pool_worker_cancel_t * volatile worker_cancel = NULL;
+	zend_future_shared_state_t * volatile boot = wc->boot;
+	/* Why this worker leaves without having served; the pool may end with it. Owned. */
+	zend_object * volatile boot_error = NULL;
+	volatile bool booted = false;
 
 	ZEND_ASSERT(event == NULL);
 
@@ -360,8 +347,9 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 		}
 
 		/* Bootloader — run once per worker before entering the receive loop.
-		 * On failure we fail the entire pool: close the channel and reject all
-		 * pending submissions. Other workers will then exit on next recv(). */
+		 * On failure of one of the first workers we fail the entire pool: close the
+		 * channel and reject all pending submissions. Other workers will then exit
+		 * on next recv(). One started by reload() only leaves. */
 		if (pool->bootloader_snapshot != NULL) {
 			zval boot_callable, boot_retval;
 			ZVAL_UNDEF(&boot_callable);
@@ -377,11 +365,8 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 				zend_object *boot_ex = thread_pool_wrap_transfer_error(EG(exception));
 				thread_pool_report_boot_failure();
 				zval_ptr_dtor(&boot_callable);
-				thread_pool_record_bootloader_error(pool, boot_ex);
-				thread_pool_close(pool);
-				thread_pool_drain_tasks(pool, true, boot_ex);
-				OBJ_RELEASE(boot_ex);
-				goto done;
+				boot_error = boot_ex;
+				goto boot_failed;
 			}
 
 			zend_fcall_info boot_fci;
@@ -415,11 +400,8 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 					zend_clear_exception();
 				}
 				zend_object *boot_ex = thread_pool_bailout_exception();
-				thread_pool_record_bootloader_error(pool, boot_ex);
-				thread_pool_close(pool);
-				thread_pool_drain_tasks(pool, true, boot_ex);
-				OBJ_RELEASE(boot_ex);
-				goto done;
+				boot_error = boot_ex;
+				goto boot_failed;
 			}
 
 			if (UNEXPECTED(EG(exception))) {
@@ -430,12 +412,18 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 				/* Takes over the reference EG(exception) held; ours keeps boot_ex
 				 * alive for the reject below. */
 				thread_pool_report_boot_failure();
-				thread_pool_record_bootloader_error(pool, boot_ex);
-				thread_pool_close(pool);
-				thread_pool_drain_tasks(pool, true, boot_ex);
-				OBJ_RELEASE(boot_ex);
-				goto done;
+				boot_error = boot_ex;
+				goto boot_failed;
 			}
+		}
+
+		booted = true;
+
+		if (boot != NULL) {
+			zval outcome;
+			ZVAL_TRUE(&outcome);
+
+			async_future_shared_state_complete(boot, &outcome);
 		}
 
 		zval task;
@@ -464,10 +452,29 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 				if (slot_event == NULL) {
 					slot_event = ZEND_ASYNC_NEW_TRIGGER_EVENT();
 				}
-				if (!channel->channel.receive(&channel->channel, NULL, &slot_event->base)) {
-					/* Channel closed — bail out. */
-					goto done;
+				if (!channel->channel.receive(&channel->channel, NULL, &slot_event->base)
+					&& EG(exception) == NULL) {
+					/* Channel closed: what is queued is still served, as by a worker that takes
+					 * one task at a time. */
+					if (zend_atomic_int_load(&pool->cancel_requested) || !async_thread_channel_has_messages(channel)) {
+						goto done;
+					}
+
+					/* A task may have ended in the wait above, and slot_event fires once for it. */
+					if (active_count < pool->concurrency) {
+						break;
+					}
+
+					/* cancel() finds the channel closed already and only sets its flag, which this wait
+					 * wakes up to read. */
+					zend_coroutine_t *worker_coro = ZEND_ASYNC_CURRENT_COROUTINE;
+					zend_async_waker_new_with_timeout(worker_coro, POOL_RETIRE_CANCEL_CHECK_MS, NULL);
+					zend_async_resume_when(
+						worker_coro, &slot_event->base, false, zend_async_waker_callback_resolve, NULL);
+					ZEND_ASYNC_SUSPEND();
+					ZEND_ASYNC_WAKER_DESTROY(worker_coro);
 				}
+
 				if (UNEXPECTED(EG(exception))) {
 					zend_clear_exception();
 					goto done;
@@ -775,8 +782,7 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 				zend_async_waker_clean(worker_coro);
 				zend_object *bex = thread_pool_bailout_exception();
 				async_future_shared_state_reject(state, bex);
-				thread_pool_close(pool);
-				thread_pool_drain_tasks(pool, true, bex);
+				thread_pool_close_cohort(pool, channel, bex, false);
 				OBJ_RELEASE(bex);
 				ZEND_ASYNC_SCOPE_CLR_OWNER_PINNED(task_scope);
 				ZEND_ASYNC_SCOPE_RELEASE(task_scope);
@@ -869,6 +875,20 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 			zend_clear_exception();
 		}
 
+	boot_failed:
+		if (UNEXPECTED(boot_error != NULL)) {
+			if (boot != NULL) {
+				async_future_shared_state_reject(boot, boot_error);
+			} else if (!wc->replacement) {
+				/* The first workers: the pool never came up */
+				thread_pool_close_cohort(pool, channel, boot_error, true);
+			} else if (ASYNC_G(exit_called)) {
+				/* An exception or a fatal error has printed itself, an exit() has not. A handler
+				 * of the application would not see a core warning, nor turn it into an exception. */
+				zend_error(E_CORE_WARNING, "ThreadPool::reload(): a new worker ended in its bootloader by exit()");
+			}
+		}
+
 	done:
 		/* Cancel (if requested) and release pool_scope BEFORE AFTER_MAIN:
 		 * unpinning + release lets the cascade disposal complete during
@@ -922,19 +942,31 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 		bailout = 1;
 	} zend_end_try();
 
-	/* Restore execute_data */
-	EG(current_execute_data) = fake_frame.prev_execute_data;
+	/* A bailout may have left another frame. Tasks are still settled below, and an exception thrown
+	 * without a frame is a fatal error. */
+	EG(current_execute_data) = &fake_frame;
 
 	/* Out of the count before the token, not after: reload() sizes its next
 	 * cohort from this number, and a worker that has already answered with a
 	 * token would otherwise be counted into a cohort it cannot answer for
 	 * again, leaving that rotation waiting forever. Before the drains below as
-	 * well: of two workers leaving at once, exactly one sees itself as the last.
+	 * well: of two workers leaving at once, exactly one sees itself as the last
+	 * of the cohort that takes the tasks. During a rotation none does: more
+	 * workers are to come, and reload() settles the queue if they do not.
 	 * Under the mutex reload() counts its cohort in, so a worker is either in
 	 * that count and owes a token, or left before it and owes none. The token
 	 * goes out below without the mutex, hence the reference. */
 	ASYNC_MUTEX_LOCK(pool->rotation_mutex);
-	const bool last_worker = zend_atomic_int_dec(&pool->live_workers) == 1;
+	zend_atomic_int_dec(&pool->live_workers);
+	const bool in_cohort = channel == POOL_TASK_CHANNEL(pool);
+	bool last_worker = false;
+
+	if (in_cohort) {
+		last_worker = zend_atomic_int_dec(&pool->cohort_workers) == 1 && !pool->rotating;
+	} else if (channel == pool->next_channel) {
+		pool->next_workers--;
+	}
+
 	async_thread_channel_t *reload_notify = pool->reload_old == channel ? pool->reload_notify : NULL;
 
 	if (UNEXPECTED(reload_notify != NULL)) {
@@ -943,13 +975,41 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 
 	ASYNC_MUTEX_UNLOCK(pool->rotation_mutex);
 
-	/* The last worker closed by exit() closes the pool: no worker is left to take the queued
-	 * tasks, and they would wait forever. */
-	if (UNEXPECTED(false == bailout && ASYNC_G(exit_called) && last_worker)) {
-		zend_object *exit_ex = thread_pool_bailout_exception();
-		thread_pool_close(pool);
-		thread_pool_drain_tasks(pool, true, exit_ex);
-		OBJ_RELEASE(exit_ex);
+	/* A bailout that came past the guards of the bootloader */
+	if (UNEXPECTED(!booted && boot_error == NULL)) {
+		boot_error = thread_pool_bailout_exception();
+	}
+
+	if (boot != NULL) {
+		if (boot_error != NULL) {
+			async_future_shared_state_reject(boot, boot_error);
+		}
+
+		async_future_shared_state_delref(boot);
+		boot = NULL;
+	}
+
+	/* The last worker, closed by exit() or never booted, closes the pool: no worker is left to take
+	 * the queued tasks, and they would wait forever. */
+	if (UNEXPECTED(false == bailout && last_worker && (boot_error != NULL || ASYNC_G(exit_called)))) {
+		const bool boot_failed = boot_error != NULL;
+		zend_object *reason = boot_failed ? boot_error : thread_pool_bailout_exception();
+
+		thread_pool_close_cohort(pool, channel, reason, boot_failed);
+
+		if (!boot_failed) {
+			OBJ_RELEASE(reason);
+		}
+	}
+
+	/* The last one of a closed pool leaves nothing behind, whatever made it leave early. */
+	if (false == bailout && last_worker && zend_atomic_int_load(&pool->base.closed)) {
+		thread_pool_drain_channel(pool, channel, true, NULL);
+	}
+
+	if (UNEXPECTED(boot_error != NULL)) {
+		OBJ_RELEASE(boot_error);
+		boot_error = NULL;
 	}
 
 	if (bailout) {
@@ -965,11 +1025,11 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 		 * crashes it, so reject any still-pending tasks and exit cleanly. Done
 		 * before DELREF so the pool is still alive for the drain. */
 		/* A worker leaving on memory_limit closes the pool only as its last
-		 * worker: no one else would ever take the queued tasks. */
-		if (!oom_exit || last_worker) {
+		 * worker: no one else would ever take the queued tasks. One that does not
+		 * serve the current channel has nothing to close. */
+		if (in_cohort && ((!oom_exit && (booted || !wc->replacement)) || last_worker)) {
 			zend_object *bex = thread_pool_bailout_exception();
-			thread_pool_close(pool);
-			thread_pool_drain_tasks(pool, true, bex);
+			thread_pool_close_cohort(pool, channel, bex, false);
 			OBJ_RELEASE(bex);
 		}
 
@@ -995,8 +1055,10 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 
 	thread_pool_release_channel(channel);
 
-	/* Release worker's ref on pool */
+	/* Release worker's ref on pool. The last one settles what is still queued. */
 	ZEND_THREAD_POOL_DELREF(&pool->base);
+
+	EG(current_execute_data) = fake_frame.prev_execute_data;
 
 	pefree(wc, 1);
 }
@@ -1332,16 +1394,38 @@ spawn_failed:
 /// Pool lifecycle
 ///////////////////////////////////////////////////////////
 
+/* The ABI that has zend_async_thread_pool_t::reload_ex */
+#define THREAD_POOL_RELOAD_EX_ABI ((0 << 16) | (29 << 8))
+
+typedef void (*thread_pool_retire_t)(zend_async_thread_pool_t *pool, void *arg);
+
 static void thread_pool_close_base(zend_async_thread_pool_t *pool);
 static void thread_pool_dispose_base(zend_async_thread_pool_t *pool);
+
+static void thread_pool_count_worker(async_thread_pool_t *pool, const bool next, const int change)
+{
+	ASYNC_MUTEX_LOCK(pool->rotation_mutex);
+	zend_atomic_int_store(&pool->live_workers, zend_atomic_int_load(&pool->live_workers) + change);
+
+	if (next) {
+		pool->next_workers += change;
+	} else {
+		zend_atomic_int_store(&pool->cohort_workers, zend_atomic_int_load(&pool->cohort_workers) + change);
+	}
+
+	ASYNC_MUTEX_UNLOCK(pool->rotation_mutex);
+}
 
 /**
  * Create and start a single worker thread.
  * On success, stores the thread handle in pool->workers[index] and
  * increments pool refcount (+1 for the worker).
+ * With `boot` the worker belongs to pool->next_channel and settles that state
+ * with the outcome of its bootloader; it takes a reference of its own.
  * Returns true on success, false on failure.
  */
-static bool thread_pool_start_worker(async_thread_pool_t *pool, int32_t index)
+static bool thread_pool_start_worker(
+	async_thread_pool_t *pool, int32_t index, zend_future_shared_state_t *boot)
 {
 	zend_async_thread_internal_entry_t *entry = pecalloc(1, sizeof(zend_async_thread_internal_entry_t), 1);
 	entry->handler = thread_pool_worker_handler;
@@ -1351,8 +1435,17 @@ static bool thread_pool_start_worker(async_thread_pool_t *pool, int32_t index)
 	 * frees this context on exit. */
 	thread_pool_worker_ctx_t *wc = pemalloc(sizeof(*wc), 1);
 	wc->pool = pool;
-	wc->channel = thread_pool_acquire_channel(pool);
+	wc->boot = boot;
+	wc->replacement = pool->reload_in_progress;
 	entry->ctx = wc;
+
+	if (boot != NULL) {
+		wc->channel = pool->next_channel;
+		async_thread_channel_addref(wc->channel);
+		async_future_shared_state_addref(boot);
+	} else {
+		wc->channel = thread_pool_acquire_channel(pool);
+	}
 
 	/* Create thread context (no event for pool workers).
 	 * start_thread will add ref for the runner. */
@@ -1374,12 +1467,17 @@ static bool thread_pool_start_worker(async_thread_pool_t *pool, int32_t index)
 	/* Counted before the spawn for the same reason as the ref above: the worker
 	 * can run to its exit, and to its own decrement, before
 	 * ZEND_ASYNC_START_THREAD returns here. */
-	zend_atomic_int_inc(&pool->live_workers);
+	thread_pool_count_worker(pool, boot != NULL, 1);
 
 	zend_async_thread_handle_t handle = ZEND_ASYNC_START_THREAD(entry, context);
 
 	if (UNEXPECTED(handle == 0)) {
-		zend_atomic_int_dec(&pool->live_workers);
+		thread_pool_count_worker(pool, boot != NULL, -1);
+
+		if (boot != NULL) {
+			async_future_shared_state_delref(boot);
+		}
+
 		thread_pool_release_channel(wc->channel);
 		ZEND_THREAD_POOL_DELREF(&pool->base);
 		pefree(wc, 1);
@@ -1441,20 +1539,103 @@ static bool thread_pool_reload_wait(async_thread_pool_t *pool)
 	return !EG(exception);
 }
 
+/* Starts the first worker of the next cohort and waits until its bootloader is through. Returns
+ * false with an exception pending when it failed or the wait was cancelled. */
+static bool thread_pool_try_bootloader(async_thread_pool_t *pool)
+{
+	zend_future_shared_state_t *boot = async_future_shared_state_create();
+	zend_future_remote_t *outcome = async_new_remote_future(boot);
+	zend_async_event_t *event = &outcome->future.event;
+
+	ZEND_FUTURE_SET_USED(&outcome->future);
+
+	if (UNEXPECTED(false == thread_pool_start_worker(pool, 0, boot))) {
+		ZEND_ASYNC_EVENT_RELEASE(event);
+		zend_throw_exception(async_ce_thread_pool_exception, "Failed to start worker thread", 0);
+		return false;
+	}
+
+	zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
+	ZEND_ASYNC_WAKER_NEW(coroutine);
+	zend_async_resume_when(coroutine, event, false, zend_async_waker_callback_resolve, NULL);
+	const bool bailed = thread_pool_suspend_guarded();
+
+	ZEND_ASYNC_WAKER_DESTROY(coroutine);
+	ZEND_FUTURE_SET_EXCEPTION_CAUGHT(&outcome->future);
+	ZEND_ASYNC_EVENT_RELEASE(event);
+
+	if (UNEXPECTED(bailed)) {
+		zend_bailout();
+	}
+
+	return EG(exception) == NULL;
+}
+
+/* A closure brings all it needs. The context of a C task belongs to its caller, who may count on the
+ * old cohort alone running it. */
+static bool thread_pool_task_is_closure(const zval *task)
+{
+	const zval *kind = zend_hash_index_find(Z_ARRVAL_P(task), TASK_SLOT_KIND);
+
+	return kind != NULL && Z_LVAL_P(kind) == TASK_KIND_CLOSURE;
+}
+
+/* Ends a reload(), whatever came of it. A pool that lost its last worker meanwhile is closed, and
+ * what is queued is rejected: during a rotation no worker does that. */
+static void thread_pool_finish_reload(async_thread_pool_t *pool)
+{
+	/* Once the pair is cleared no worker touches the notify channel. */
+	ASYNC_MUTEX_LOCK(pool->rotation_mutex);
+	pool->reload_notify = NULL;
+	pool->reload_old = NULL;
+	pool->next_channel = NULL;
+	pool->next_workers = 0;
+	pool->rotating = false;
+	const bool deserted = zend_atomic_int_load(&pool->cohort_workers) == 0;
+	const bool closed = zend_atomic_int_load(&pool->base.closed);
+	ASYNC_MUTEX_UNLOCK(pool->rotation_mutex);
+
+	pool->reload_in_progress = false;
+	thread_pool_reload_fire_waiters(pool);
+
+	if (EXPECTED(!deserted)) {
+		return;
+	}
+
+	/* Settling a task looks at EG(exception) for its own errors */
+	zend_object *pending = EG(exception);
+	EG(exception) = NULL;
+
+	thread_pool_close(pool);
+	thread_pool_drain_tasks(pool, true, NULL);
+
+	if (pending != NULL) {
+		EG(exception) = pending;
+	} else if (!closed) {
+		zend_throw_exception(async_ce_thread_pool_exception,
+				"ThreadPool::reload() left the pool without workers", 0);
+	}
+}
+
 /**
- * In-place rolling reload (blue-green). Fresh workers start on a NEW task
+ * In-place rolling reload (blue-green). With a bootloader, one fresh worker
+ * boots first, while the old ones go on; if it fails, reload() throws and
+ * nothing has changed. A later one that fails only leaves. Fresh workers start on a NEW task
  * channel; the old cohort is retired by closing theirs (their receive() returns
  * false and they leave the loop). Replacements spawn 1:1 as old workers drain —
- * ~N workers throughout, no 2N spike. Runs on the calling coroutine: it awaits
+ * at most N+1 workers, no 2N spike. Runs on the calling coroutine: it awaits
  * each old worker's exit token before spawning its replacement.
  *
  * Overlapping calls serialize and coalesce: callers queued behind an active
  * rotation are all satisfied by the single follow-up rotation that starts after
  * their entry ("when my reload() returns, no live worker predates my call").
+ *
+ * `retire`, which may be NULL, is called when the old cohort is to leave; a
+ * caller whose tasks end only on a signal gives it there.
  */
-static void thread_pool_reload(zend_async_thread_pool_t *base)
+static void thread_pool_reload_impl(async_thread_pool_t *pool, thread_pool_retire_t retire, void *arg)
 {
-	async_thread_pool_t *pool = (async_thread_pool_t *) base;
+	zend_async_thread_pool_t *base = &pool->base;
 
 	if (UNEXPECTED(zend_atomic_int_load(&base->closed))) {
 		return;
@@ -1483,73 +1664,72 @@ static void thread_pool_reload(zend_async_thread_pool_t *base)
 		}
 	}
 
-	/* Cohort size comes from the live count, not from the constructed one:
-	 * only a worker that is still running will ever post an exit token, so a
-	 * pool that lost a thread would otherwise wait here forever. Workers may
-	 * leave until the pair is published below, none is added: this is the most
-	 * tokens there can be. */
-	const int32_t max_tokens = zend_atomic_int_load(&pool->live_workers);
-
-	if (UNEXPECTED(max_tokens <= 0)) {
-		return;
-	}
-
 	pool->reload_in_progress = true;
-	pool->rotations_started++;
+	const uint64_t rotation = ++pool->rotations_started;
 
 	async_thread_channel_t *old_channel = POOL_TASK_CHANNEL(pool);
 	async_thread_channel_t *new_channel = async_thread_channel_create(old_channel->capacity);
-	async_thread_channel_t *notify = async_thread_channel_create(max_tokens);
+	const bool try_first = pool->bootloader_snapshot != NULL;
 
-	if (UNEXPECTED(new_channel == NULL || notify == NULL)) {
-		if (new_channel != NULL) {
-			new_channel->channel.event.dispose(&new_channel->channel.event);
-		}
+	ASYNC_MUTEX_LOCK(pool->rotation_mutex);
+	pool->rotating = true;
+	pool->next_channel = try_first ? new_channel : NULL;
+	ASYNC_MUTEX_UNLOCK(pool->rotation_mutex);
 
-		if (notify != NULL) {
-			notify->channel.event.dispose(&notify->channel.event);
-		}
+	if (UNEXPECTED(try_first && !thread_pool_try_bootloader(pool))) {
+		thread_pool_finish_reload(pool);
 
-		pool->rotations_started--;
-		pool->reload_in_progress = false;
-		thread_pool_reload_fire_waiters(pool);
-		zend_throw_exception(async_ce_thread_pool_exception, "Failed to allocate reload channels", 0);
+		/* A worker that boots nevertheless, after a cancelled wait, leaves */
+		async_thread_channel_close(new_channel);
+		thread_pool_release_channel(new_channel);
 		return;
 	}
+
+	/* No worker joins the current cohort until the rotation is over, so this is
+	 * the most tokens there can be. */
+	const int32_t max_tokens = MAX(1, zend_atomic_int_load(&pool->cohort_workers));
+	async_thread_channel_t *notify = async_thread_channel_create(max_tokens);
 
 	/* Count the cohort and publish the pair as one step, or a worker leaving in
 	 * between would be waited for and never answer. Then wake the old cohort by
-	 * closing its channel. */
+	 * closing its channel. A pool closed meanwhile goes through this too, so that
+	 * its workers are gone when reload() returns. */
 	ASYNC_MUTEX_LOCK(pool->rotation_mutex);
-	const int32_t n = zend_atomic_int_load(&pool->live_workers);
+	const int32_t n = zend_atomic_int_load(&pool->cohort_workers);
+	const bool closed = zend_atomic_int_load(&base->closed);
+	int32_t started = pool->next_workers;
 
-	if (EXPECTED(n > 0)) {
-		pool->reload_old = old_channel;
-		pool->reload_notify = notify;
-		zend_atomic_ptr_store_ex(&pool->task_channel, new_channel);
-	}
-
+	pool->reload_old = old_channel;
+	pool->reload_notify = notify;
+	zend_atomic_ptr_store_ex(&pool->task_channel, new_channel);
+	zend_atomic_int_store(&pool->cohort_workers, started);
+	pool->next_channel = NULL;
+	pool->next_workers = 0;
 	ASYNC_MUTEX_UNLOCK(pool->rotation_mutex);
 
-	if (UNEXPECTED(n <= 0)) {
-		thread_pool_release_channel(new_channel);
-		thread_pool_release_channel(notify);
-		pool->rotations_started--;
-		pool->reload_in_progress = false;
-		thread_pool_reload_fire_waiters(pool);
-		return;
+	/* The old workers may be busy for long, or at their limit of coroutines, where they leave without
+	 * another look at the queue. The new channel is empty and as large, so everything fits. */
+	if (EXPECTED(!closed)) {
+		async_thread_channel_move(old_channel, new_channel, thread_pool_task_is_closure);
+	}
+
+	if (retire != NULL) {
+		retire(base, arg);
 	}
 
 	async_thread_channel_close(old_channel);
 
+	if (UNEXPECTED(closed)) {
+		async_thread_channel_close(new_channel);
+	}
+
 	bool aborted = false;
-	int32_t replacements = 0;
 
 	for (int32_t i = 0; i < n; i++) {
 		/* Spawn failure or a pool closed mid-rotation degrade the replacement
 		 * count, never the token accounting — old exits are still collected. */
-		if (!zend_atomic_int_load(&base->closed) && thread_pool_start_worker(pool, i)) {
-			replacements++;
+		if (started <= i && !zend_atomic_int_load(&base->closed) && thread_pool_start_worker(pool, i, NULL)) {
+			started++;
 		}
 
 		zval token;
@@ -1564,35 +1744,48 @@ static void thread_pool_reload(zend_async_thread_pool_t *base)
 		break;
 	}
 
-	/* Once the pair is cleared no worker touches the notify channel. */
-	ASYNC_MUTEX_LOCK(pool->rotation_mutex);
-	pool->reload_notify = NULL;
-	pool->reload_old = NULL;
-	ASYNC_MUTEX_UNLOCK(pool->rotation_mutex);
+	/* Back to the full size, also after workers the pool had lost. One attempt for each. After an
+	 * abort the old cohort still runs, so only as much as keeps the pool alive. */
+	const int32_t serving = zend_atomic_int_load(&pool->cohort_workers);
+	const int32_t missing = aborted ? serving == 0 : base->worker_count - serving;
+
+	for (int32_t i = 0; i < missing && !zend_atomic_int_load(&base->closed); i++) {
+		if (UNEXPECTED(false == thread_pool_start_worker(pool, i, NULL))) {
+			break;
+		}
+	}
 
 	/* After an abort some of the old cohort still run: their own references keep
-	 * the old channel. completed is NOT bumped then: a woken waiter runs the
+	 * the old channel. completed is NOT moved then: a woken waiter runs the
 	 * follow-up rotation and heals the partial cohort. */
+	if (EXPECTED(!aborted)) {
+		/* C tasks the old workers left, when they ended early by exit() for instance. Draining looks
+		 * at EG(exception), where a worker that could not be started may have left one. */
+		zend_object *pending = EG(exception);
+		EG(exception) = NULL;
+		thread_pool_drain_channel(pool, old_channel, true, NULL);
+		EG(exception) = pending;
+		pool->rotations_completed = rotation;
+	}
+
+	thread_pool_finish_reload(pool);
 	thread_pool_release_channel(notify);
 	thread_pool_release_channel(old_channel);
 
-	if (EXPECTED(!aborted)) {
-		pool->rotations_completed++;
-	}
-
-	pool->reload_in_progress = false;
-	thread_pool_reload_fire_waiters(pool);
-
-	/* Every replacement failed while the pool stayed open: the old cohort has
-	 * left and nothing took its place. Report it here rather than let the next
-	 * submit() queue work for threads that no longer exist. */
-	if (UNEXPECTED(replacements == 0 && !aborted && !zend_atomic_int_load(&base->closed))) {
-		zend_throw_exception(async_ce_thread_pool_exception,
-				"ThreadPool::reload() left the pool without workers: no replacement thread started", 0);
-	}
-
 	/* On abort the cancellation exception propagates to the caller. */
 }
+
+static void thread_pool_reload(zend_async_thread_pool_t *base)
+{
+	thread_pool_reload_impl((async_thread_pool_t *) base, NULL, NULL);
+}
+
+#if ZEND_ASYNC_API_VERSION_NUMBER >= THREAD_POOL_RELOAD_EX_ABI
+static void thread_pool_reload_ex(zend_async_thread_pool_t *base, zend_thread_pool_retire_t retire, void *arg)
+{
+	thread_pool_reload_impl((async_thread_pool_t *) base, retire, arg);
+}
+#endif
 
 /**
  * C-level submit. Posts a TASK_KIND_INTERNAL onto the same task_channel
@@ -1664,6 +1857,7 @@ zend_async_thread_pool_t *async_thread_pool_create(
 	pool->concurrency = concurrency;
 	ZEND_ATOMIC_INT_INIT(&pool->cancel_requested, 0);
 	ZEND_ATOMIC_INT_INIT(&pool->live_workers, 0);
+	ZEND_ATOMIC_INT_INIT(&pool->cohort_workers, 0);
 	zend_atomic_ptr_init(&pool->task_channel, NULL);
 	ASYNC_MUTEX_INIT(pool->rotation_mutex);
 	zend_hash_init(&pool->reload_waiters, 0, NULL, NULL, 1);
@@ -1680,6 +1874,9 @@ zend_async_thread_pool_t *async_thread_pool_create(
 	pool->base.dispose = thread_pool_dispose_base;
 	pool->base.submit_internal = thread_pool_submit_internal_impl;
 	pool->base.reload = thread_pool_reload;
+#if ZEND_ASYNC_API_VERSION_NUMBER >= THREAD_POOL_RELOAD_EX_ABI
+	pool->base.reload_ex = thread_pool_reload_ex;
+#endif
 
 	/* Deep-copy bootloader once into a persistent snapshot reused by every
 	 * worker. We stash it in `entry` because pool snapshots have no separate
@@ -1699,7 +1896,7 @@ zend_async_thread_pool_t *async_thread_pool_create(
 	pool->base.workers = pecalloc(worker_count, sizeof(zend_async_thread_handle_t), 1);
 
 	for (int32_t i = 0; i < worker_count; i++) {
-		if (UNEXPECTED(false == thread_pool_start_worker(pool, i))) {
+		if (UNEXPECTED(false == thread_pool_start_worker(pool, i, NULL))) {
 			pool->base.worker_count = i;
 			thread_pool_close(pool);
 			zend_throw_exception(async_ce_thread_pool_exception,"Failed to start worker thread", 0);
@@ -1712,20 +1909,73 @@ zend_async_thread_pool_t *async_thread_pool_create(
 	return &pool->base;
 }
 
-static void thread_pool_close(async_thread_pool_t *pool)
+/* Closes the pool, when `cohort` is given only if that is the channel in use: a worker of an older
+ * cohort has no say over the workers that replaced it. `error` becomes the reason submit() gives, is
+ * taken over, and may be NULL. Returns whether the pool is closed as asked. */
+static bool thread_pool_close_if(async_thread_pool_t *pool, const async_thread_channel_t *cohort, char *error)
 {
-	if (zend_atomic_int_load(&pool->base.closed)) {
-		return;
+	async_thread_channel_t *channels[2] = { NULL, NULL };
+
+	/* In one step with a reload() that replaces the channel, so that none is left open. The next
+	 * one may have a worker already. */
+	ASYNC_MUTEX_LOCK(pool->rotation_mutex);
+	const bool applies = cohort == NULL || cohort == POOL_TASK_CHANNEL(pool);
+
+	if (applies) {
+		if (pool->bootloader_error == NULL) {
+			pool->bootloader_error = error;
+			error = NULL;
+		}
+
+		zend_atomic_int_store(&pool->base.closed, 1);
+		channels[0] = POOL_TASK_CHANNEL(pool);
+		channels[1] = pool->next_channel;
+
+		for (int i = 0; i < 2; i++) {
+			if (channels[i] != NULL) {
+				async_thread_channel_addref(channels[i]);
+			}
+		}
 	}
 
-	zend_atomic_int_store(&pool->base.closed, 1);
+	ASYNC_MUTEX_UNLOCK(pool->rotation_mutex);
 
-	/* Close task channel — workers see closed on next recv and exit */
-	async_thread_channel_t *channel = thread_pool_acquire_channel(pool);
+	if (error != NULL) {
+		pefree(error, 1);
+	}
 
-	if (channel != NULL) {
-		channel->channel.close(&channel->channel);
-		thread_pool_release_channel(channel);
+	/* Workers see closed on next recv and exit */
+	for (int i = 0; i < 2; i++) {
+		if (channels[i] != NULL) {
+			async_thread_channel_close(channels[i]);
+			thread_pool_release_channel(channels[i]);
+		}
+	}
+
+	return applies;
+}
+
+static void thread_pool_close(async_thread_pool_t *pool)
+{
+	thread_pool_close_if(pool, NULL, NULL);
+}
+
+/* A worker of `cohort` ends the pool: its queue is rejected with `reason`. */
+static void thread_pool_close_cohort(
+	async_thread_pool_t *pool, async_thread_channel_t *cohort, zend_object *reason, const bool boot_failed)
+{
+	char *error = NULL;
+
+	if (boot_failed) {
+		zval rv;
+		const zval *message =
+			zend_read_property_ex(reason->ce, reason, ZSTR_KNOWN(ZEND_STR_MESSAGE), 1, &rv);
+
+		error = pestrdup(Z_TYPE_P(message) == IS_STRING ? Z_STRVAL_P(message) : "ThreadPool bootloader failed", 1);
+	}
+
+	if (thread_pool_close_if(pool, cohort, error)) {
+		thread_pool_drain_channel(pool, cohort, true, reason);
 	}
 }
 
@@ -1742,13 +1992,9 @@ static void thread_pool_close_base(zend_async_thread_pool_t *base)
  *                     "cancelled before execution" exception is synthesized per task.
  *                     Used to propagate the real bootloader-transfer error.
  */
-static void thread_pool_drain_tasks(async_thread_pool_t *pool, bool reject, zend_object *reject_with)
+static void thread_pool_drain_channel(
+	async_thread_pool_t *pool, async_thread_channel_t *ch, bool reject, zend_object *reject_with)
 {
-	async_thread_channel_t *ch = thread_pool_acquire_channel(pool);
-	if (ch == NULL) {
-		return;
-	}
-
 	while (true) {
 		/* Pop under the channel mutex: cancel() drains concurrently with
 		 * worker threads still inside recv(), so a raw buffer access races
@@ -1767,6 +2013,11 @@ static void thread_pool_drain_tasks(async_thread_pool_t *pool, bool reject, zend
 		zval task;
 		async_thread_load_zval(&task, &persistent_task);
 		async_thread_release_transferred_zval(&persistent_task);
+
+		/* An argument of a class this thread does not know. The pointers are there all the same. */
+		if (UNEXPECTED(EG(exception) != NULL)) {
+			zend_clear_exception();
+		}
 
 		/* Branch on kind to free the right payload. Both kinds share
 		 * slot[3] = state_ptr. */
@@ -1808,8 +2059,17 @@ static void thread_pool_drain_tasks(async_thread_pool_t *pool, bool reject, zend
 		zend_atomic_int_dec(&pool->base.pending_count);
 		zval_ptr_dtor(&task);
 	}
+}
 
-	thread_pool_release_channel(ch);
+/* The same for the channel new tasks go to */
+static void thread_pool_drain_tasks(async_thread_pool_t *pool, bool reject, zend_object *reject_with)
+{
+	async_thread_channel_t *channel = thread_pool_acquire_channel(pool);
+
+	if (channel != NULL) {
+		thread_pool_drain_channel(pool, channel, reject, reject_with);
+		thread_pool_release_channel(channel);
+	}
 }
 
 /**
@@ -1831,6 +2091,10 @@ static void thread_pool_destroy(async_thread_pool_t *pool)
 	if (UNEXPECTED(pool->reload_notify != NULL)) {
 		thread_pool_release_channel(pool->reload_notify);
 		thread_pool_release_channel(pool->reload_old);
+	}
+
+	if (UNEXPECTED(pool->next_channel != NULL)) {
+		thread_pool_release_channel(pool->next_channel);
 	}
 
 	zend_hash_destroy(&pool->reload_waiters);
