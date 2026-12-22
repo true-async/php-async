@@ -1550,6 +1550,7 @@ static void finally_handlers_iterator_dtor(zend_async_iterator_t *zend_iterator)
 	efree(context);
 	iterator->extended_data = NULL;
 
+	scope->finally_iterators--;
 	ZEND_ASYNC_SCOPE_RELEASE(&scope->scope);
 
 	if (composite_exception != NULL) {
@@ -1600,6 +1601,7 @@ bool async_call_finally_handlers(HashTable *finally_handlers, finally_handlers_c
 	// so it's important that the Scope is not destroyed before that moment.
 	//
 	ZEND_ASYNC_EVENT_ADD_REF(&context->scope->event);
+	((async_scope_t *) context->scope)->finally_iterators++;
 
 	if (UNEXPECTED(EG(exception))) {
 		return false;

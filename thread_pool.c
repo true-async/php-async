@@ -952,8 +952,10 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 			/* close() and reload() let in-flight task coroutines finish. They are
 			 * awaited here, so the graceful shutdown below meets only what is not
 			 * a task: coroutines the bootloader or a task left behind. cancel()
-			 * only sets a flag, so the wait wakes up to read it. */
+			 * only sets a flag, so the wait wakes up to read it. A scope cancelled by an
+			 * error of its own is left to that shutdown, which terminates stragglers. */
 			while (false == zend_atomic_int_load(&pool->cancel_requested)
+				   && false == ZEND_ASYNC_SCOPE_IS_CANCELLED(pool_scope)
 				   && async_scope_await_empty(pool_scope, ZEND_ASYNC_CURRENT_COROUTINE, NULL, NULL, NULL,
 											  POOL_RETIRE_CANCEL_CHECK_MS)) {
 				if (UNEXPECTED(EG(exception))) {

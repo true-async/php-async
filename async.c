@@ -289,6 +289,7 @@ PHP_FUNCTION(Async_protect)
 
 	if (async_coroutine->deferred_cancellation) {
 		ZEND_COROUTINE_SET_CANCELLED(coroutine);
+		async_coroutine->cancellation_thrown = true;
 		async_rethrow_exception(async_coroutine->deferred_cancellation);
 		async_coroutine->deferred_cancellation = NULL;
 	}
@@ -1137,8 +1138,8 @@ PHP_FUNCTION(Async_iterate)
 		}
 	}
 
-	// Dispose the child scope
-	iterator_scope->try_to_dispose(iterator_scope);
+	// Only gives the reference back: the last coroutine disposes the scope, or has done so already
+	ZEND_ASYNC_EVENT_RELEASE(&iterator_scope->event);
 
 	if (async_iter->zend_iterator != NULL) {
 		zend_iterator_dtor(async_iter->zend_iterator);
