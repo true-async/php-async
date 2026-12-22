@@ -1084,9 +1084,14 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 			ZVAL_UNDEF(&wc->task.message);
 		}
 
-		/* The scheduler has done this when the bailout came from a coroutine. When it came from the
-		 * worker itself, the tasks settled above would run on, after their awaiters were told of a
-		 * failure. */
+		/* The scheduler has done this after a fatal error in a coroutine, not after memory_limit there
+		 * nor when the worker itself failed: the tasks settled above would run on, after their awaiters
+		 * were told of a failure. The worker may have been thrown out of a wait: with its waker left it
+		 * would be cancelled, and queued, like the others. */
+		if (EXPECTED(ZEND_ASYNC_CURRENT_COROUTINE != NULL)) {
+			ZEND_ASYNC_WAKER_DESTROY(ZEND_ASYNC_CURRENT_COROUTINE);
+		}
+
 		start_graceful_shutdown();
 
 		/* A bailout escaped the per-task/bootloader guards (e.g. during the
