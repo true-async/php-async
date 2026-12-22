@@ -26,7 +26,8 @@ await(spawn(function () {
     echo hrtime(true) - $start < 5e9 ? "\n" : " late\n";
 
     // Signals 1 to 31: the C library keeps 32 and 33 for itself and may ignore them in a child.
-    exec("grep -E 'Sig(Blk|Ign)' /proc/self/status", $lines);
+    // The shell of busybox ignores SIGQUIT and hands that to a command it runs in its own place, as the last one.
+    exec("grep -E 'Sig(Blk|Ign)' /proc/self/status; true", $lines);
     foreach ($lines as $line) {
         [$name, $mask] = preg_split('/:\s*/', $line);
         echo "$name: ", hexdec(substr($mask, -8)) & 0x7fffffff, "\n";
