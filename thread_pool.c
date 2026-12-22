@@ -37,7 +37,7 @@ static zend_object_handlers thread_pool_handlers;
 #define METHOD(name) PHP_METHOD(Async_ThreadPool, name)
 #define THIS_POOL() (ASYNC_THREAD_POOL_FROM_OBJ(Z_OBJ_P(ZEND_THIS))->pool)
 
-/* How often a retiring worker that waits for its in-flight tasks checks for cancel(), in ms. */
+/* How often a retiring worker that waits for a task to end checks for cancel(), in ms. */
 #define POOL_RETIRE_CANCEL_CHECK_MS 100
 
 ///////////////////////////////////////////////////////////
@@ -465,8 +465,10 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 						break;
 					}
 
+					/* cancel() finds the channel closed already and only sets its flag, which this wait
+					 * wakes up to read. */
 					zend_coroutine_t *worker_coro = ZEND_ASYNC_CURRENT_COROUTINE;
-					ZEND_ASYNC_WAKER_NEW(worker_coro);
+					zend_async_waker_new_with_timeout(worker_coro, POOL_RETIRE_CANCEL_CHECK_MS, NULL);
 					zend_async_resume_when(
 						worker_coro, &slot_event->base, false, zend_async_waker_callback_resolve, NULL);
 					ZEND_ASYNC_SUSPEND();

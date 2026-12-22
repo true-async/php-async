@@ -12,6 +12,7 @@ use Async\ThreadPool;
 use function Async\await;
 use function Async\delay;
 use function Async\spawn;
+use function Async\timeout;
 
 foreach (['finished', 'cancelled'] as $outcome) {
     echo "-- reload() $outcome\n";
@@ -91,6 +92,28 @@ foreach (['alone', 'during reload()'] as $moment) {
         await($reload);
     }
 }
+
+echo "-- close(), then cancel()\n";
+$gate = new ThreadChannel(1);
+$pool = new ThreadPool(1, 8, coroutine: true, concurrency: 1);
+$tasks = [$pool->submit(static fn() => $gate->recv())];
+
+while ($pool->getRunningCount() < 1) {
+    delay(10);
+}
+
+$tasks[] = $pool->submit(static fn() => 'queued');
+$pool->close();
+delay(300);
+$pool->cancel();
+
+foreach ($tasks as $task) {
+    try {
+        echo await($task, timeout(10000)), "\n";
+    } catch (Throwable $e) {
+        echo get_class($e), "\n";
+    }
+}
 ?>
 --EXPECT--
 -- reload() finished
@@ -103,3 +126,6 @@ old task
 0 1 2 3
 -- close() during reload()
 0 1 2 3
+-- close(), then cancel()
+Async\AsyncCancellation
+Async\AsyncCancellation
