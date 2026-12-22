@@ -1,0 +1,89 @@
+--TEST--
+Scope: the finally() handler of a scope cancelled twice runs when a TaskGroup in it still reports the errors of its tasks
+--FILE--
+<?php
+/*
+ * The group holds its scope while its own finally() handler runs, and reports its unread errors when
+ * it goes. That cancels the scopes above, a handler of theirs that waits to run included.
+ */
+use Async\Scope;
+use Async\TaskGroup;
+use function Async\await;
+use function Async\delay;
+use function Async\suspend;
+
+function say(string $line): Closure
+{
+    return static function () use ($line): void {
+        echo $line, "\n";
+    };
+}
+
+$work = static function (): void {
+    $group = new TaskGroup();
+    $group->finally(say('finally of the group'));
+    $group->spawn(static function (): void {
+        try {
+            delay(5000);
+        } finally {
+            delay(2);
+            echo "task is over\n";
+        }
+    });
+    await($group->all());
+};
+
+echo "-- twice\n";
+$scope = new Scope();
+$scope->finally(say('finally of the scope'));
+$scope->spawn($work);
+suspend();
+suspend();
+$scope->cancel();
+$scope->cancel();
+$scope->awaitAfterCancellation();
+delay(5);
+var_dump($scope->isClosed());
+
+echo "-- the child, then the parent, with another child beside\n";
+$parent = new Scope();
+$parent->finally(say('finally of the parent'));
+$idle = Scope::inherit($parent);
+$child = Scope::inherit($parent);
+$child->finally(say('finally of the child'));
+$child->spawn($work);
+suspend();
+suspend();
+$child->cancel();
+$parent->cancel();
+delay(20);
+var_dump($parent->isClosed());
+
+echo "-- the object of the parent goes\n";
+(static function () use ($work): void {
+    $parent = new Scope();
+    $parent->finally(say('finally of the parent'));
+    $child = Scope::inherit($parent);
+    $child->spawn($work);
+    suspend();
+    suspend();
+    $child->cancel();
+})();
+delay(20);
+?>
+--EXPECT--
+-- twice
+task is over
+finally of the group
+finally of the scope
+bool(true)
+-- the child, then the parent, with another child beside
+task is over
+finally of the group
+finally of the child
+finally of the parent
+bool(true)
+-- the object of the parent goes
+task is over
+finally of the group
+finally of the parent
