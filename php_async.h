@@ -138,12 +138,16 @@ uint64_t last_reactor_tick;
 bool debug_deadlock;
 
 /* async.shutdown_grace: milliseconds a coroutine may outlive the cancellation of a
- * graceful shutdown or a scope drain before it is terminated; 0 or less waits without limit. */
+ * graceful shutdown, a scope drain or a process left with only zombies before it is
+ * terminated; 0 or less waits without limit. */
 zend_long shutdown_grace;
 
-/* Periodic timer of the running graceful shutdown that terminates what outlives
- * the grace; NULL while no shutdown waits. Started and stopped by scheduler.c;
- * async_coroutine_finalize() stops it when the last coroutine ends. */
+/* Unfinished coroutines with async_coroutine_t.orphan_cancelled set. */
+uint32_t orphan_cancelled_count;
+
+/* Periodic timer that terminates what outlives the grace of a graceful shutdown or of
+ * cancelled zombies; NULL while neither waits. Started and stopped by scheduler.c;
+ * async_coroutine_finalize() stops it when the last coroutine it waits for ends. */
 zend_async_timer_event_t *shutdown_timer;
 
 /* Soft-timer channels currently in potential-deadlock state.

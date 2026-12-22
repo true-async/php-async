@@ -93,11 +93,9 @@ finish on its own. `asNotSafely()` opts into forced cancellation.
 The chaos scenario now builds the scope with `asNotSafely()` so it exercises
 the real cancel/reap path and the invariant holds.
 
-**Side effect worth noting:** a zombie parked in a long `delay()` keeps its
-libuv timer armed — and therefore the event loop alive — until that timer
-naturally expires. For `disposeAfterTimeout`, whose purpose is *bounded*
-cleanup, this means the loop can still linger for the child's full sleep.
-Tracked as a design question (kill zombies once only zombies remain?).
+A zombie does not keep the process alive: once only zombies of closed scopes
+are left and they wait for events, the scheduler cancels them
+(`scheduler.c`, `cancel_zombies`).
 
 ## Writer hangs when the peer resets the connection (real bug — fixed)
 
