@@ -1777,7 +1777,15 @@ static bool scope_is_held(const async_scope_t *scope)
 	}
 
 	for (uint32_t i = 0; i < scope->scope.scopes.length; i++) {
-		if (scope_is_held((const async_scope_t *) scope->scope.scopes.data[i])) {
+		async_scope_t *child = (async_scope_t *) scope->scope.scopes.data[i];
+
+		// A child that is about to be disposed has yet to start its finally handlers.
+		if (child->finally_handlers != NULL && zend_hash_num_elements(child->finally_handlers) > 0 &&
+			SCOPE_CAN_BE_DISPOSED(child)) {
+			return true;
+		}
+
+		if (scope_is_held(child)) {
 			return true;
 		}
 	}

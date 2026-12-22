@@ -1,5 +1,5 @@
 --TEST--
-Scope: the finally() handler of a scope cancelled twice runs when a TaskGroup in it still reports the errors of its tasks
+Scope: the finally() handler of a scope cancelled twice runs when a TaskGroup or a child scope in it still reports an error
 --FILE--
 <?php
 /*
@@ -116,6 +116,48 @@ echo "-- the object goes before a group with an unread error\n";
     $scope->awaitAfterCancellation();
 })();
 delay(20);
+
+echo "-- the handler of a child throws\n";
+$root = new Scope();
+$root->setChildScopeExceptionHandler(static function (Scope $scope, $coroutine, Throwable $e): void {
+    echo "reported: {$e->getMessage()}\n";
+});
+$parent = Scope::inherit($root);
+$parent->finally(say('finally of the parent'));
+$child = Scope::inherit($parent);
+$child->finally(static fn() => throw new RuntimeException('from the child'));
+$child->spawn(static function (): void {
+    try {
+        delay(5000);
+    } finally {
+        delay(5);
+    }
+});
+suspend();
+$parent->cancel();
+$parent->cancel();
+delay(20);
+var_dump($parent->isClosed());
+
+echo "-- the handler of a child suspends\n";
+$parent = new Scope();
+$parent->finally(say('finally of the parent'));
+$child = Scope::inherit($parent);
+$child->finally(static function (): void {
+    delay(5);
+    echo "finally of the child\n";
+});
+$child->spawn(static function (): void {
+    try {
+        delay(5000);
+    } finally {
+        delay(5);
+    }
+});
+suspend();
+$parent->cancel();
+$parent->cancel();
+delay(30);
 ?>
 --EXPECT--
 -- twice
@@ -139,3 +181,10 @@ finally of the top
 bool(true)
 -- the object goes before a group with an unread error
 finally of the scope
+-- the handler of a child throws
+reported: from the child
+finally of the parent
+bool(true)
+-- the handler of a child suspends
+finally of the child
+finally of the parent
