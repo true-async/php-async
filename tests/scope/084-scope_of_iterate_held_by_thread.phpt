@@ -1,5 +1,5 @@
 --TEST--
-Scope: iterate() leaves its scope to a Thread handle created in the callback
+Scope: a Thread made in the callback of iterate() outlives the scope of it
 --SKIPIF--
 <?php
 if (!PHP_ZTS) die('skip ZTS required');

@@ -33,6 +33,18 @@ typedef struct async_coroutines_vector_t
 	async_coroutine_t **data; /* dynamically allocated array	 */
 } async_coroutines_vector_t;
 
+/* For an object that may outlive a scope and must not keep it, a Thread for one. */
+typedef struct _async_scope_weak_s async_scope_weak_t;
+
+struct _async_scope_weak_s
+{
+	uint32_t ref_count;
+	/* NULL once the scope is freed. */
+	zend_async_scope_t *scope;
+	/* The reference to the parent scope, NULL for a scope without one. */
+	async_scope_weak_t *outer;
+};
+
 struct _async_scope_s
 {
 	zend_async_scope_t scope;
@@ -67,6 +79,13 @@ struct _async_scope_s
 	/* Cancelled again while its coroutines still end: the last one closes it and starts the
 	 * finally handlers. */
 	bool close_when_empty;
+
+	/* The scope gave back the reference it starts with and lives only by those of others: a child scope put
+	 * into it now would dispose it once more when it ends, and take one of them. */
+	bool is_over;
+
+	/* The weak reference to this scope, NULL until somebody asks for one. */
+	async_scope_weak_t *weak;
 };
 
 typedef struct _async_scope_object_s
@@ -126,6 +145,15 @@ void async_scope_drain_after_cancellation(
 		zend_async_event_t *cancellation);
 
 void async_scope_notify_coroutine_finished(async_coroutine_t *coroutine);
+
+/* A weak reference to the scope and to those around it. The caller owns one count of it. */
+async_scope_weak_t *async_scope_weak_get(zend_async_scope_t *scope);
+void async_scope_weak_release(async_scope_weak_t *weak);
+
+/* The scope itself, or, when it is gone or being disposed, a new one in its place: a child of the nearest
+ * scope around it that is left, else of the main scope, else a scope without a parent. A new one goes with
+ * its last coroutine; a caller that puts none there disposes it. NULL if it cannot be created. */
+zend_async_scope_t *async_scope_weak_resolve(const async_scope_weak_t *weak);
 
 /* Record a request to close the scope: every coroutine now in its tree gets scope_closed.
  * ZEND_ASYNC_SCOPE_CLOSE() does it itself. A caller of ZEND_ASYNC_SCOPE_CANCEL() that passes its own

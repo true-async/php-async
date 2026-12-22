@@ -17,6 +17,7 @@
 #include "thread.h"
 #include "thread_arginfo.h"
 #include "coroutine.h"
+#include "scope.h"
 #include "exceptions.h"
 #include "libuv_reactor.h"
 #include "php_async.h"
@@ -3539,37 +3540,52 @@ static void thread_object_dtor(zend_object *object)
 	if (thread->thread_event != NULL) {
 		zend_async_event_t *event = &thread->thread_event->base;
 
-		/* Call finally handlers if the thread completed. The parent scope
-		 * was captured at spawn time and is kept alive by a refcount held
-		 * on thread->parent_scope (released in thread_object_free), so
-		 * async_call_finally_handlers() always has a valid parent to spawn
-		 * the handler-dispatch coroutine under. If the async subsystem is
-		 * already off (late zend_call_destructors path), it is not safe to
-		 * spawn anything — drop the handlers instead. */
+		/* Call finally handlers if the thread completed, in the scope it was
+		 * made in or in one that takes its place. Drop them if the async
+		 * subsystem is already off: it is not safe to spawn anything then. */
 		if (thread->finally_handlers != NULL
 			&& zend_hash_num_elements(thread->finally_handlers) > 0
 			&& ZEND_ASYNC_EVENT_IS_CLOSED(event)) {
 
-			if (thread->parent_scope == NULL || ZEND_ASYNC_IS_OFF) {
-				zend_array_destroy(thread->finally_handlers);
-				thread->finally_handlers = NULL;
+			/* The object may go while an exception unwinds the stack: it is not a failure of the calls below.
+			 * One that a destructor throws and catches there overwrites the opline the first came from. */
+			const zend_op *const opline_before_exception = EG(opline_before_exception);
+			const bool had_exception = EG(exception) != NULL;
+			zend_object *prev_exception = NULL;
+			zend_exception_save_fast(&EG(exception), &prev_exception);
+
+			HashTable *handlers = thread->finally_handlers;
+			thread->finally_handlers = NULL;
+
+			zend_async_scope_t *const scope = thread->parent_scope == NULL || ZEND_ASYNC_IS_OFF
+				? NULL : async_scope_weak_resolve(thread->parent_scope);
+
+			if (scope == NULL) {
+				zend_array_destroy(handlers);
 			} else {
 				finally_handlers_context_t *finally_context = ecalloc(1, sizeof(finally_handlers_context_t));
 				finally_context->target = thread;
-				finally_context->scope = thread->parent_scope;
+				finally_context->scope = scope;
 				finally_context->dtor = thread_finally_handlers_dtor;
 				finally_context->params_count = 1;
 				ZVAL_OBJ(&finally_context->params[0], &thread->std);
-
-				HashTable *handlers = thread->finally_handlers;
-				thread->finally_handlers = NULL;
 
 				if (async_call_finally_handlers(handlers, finally_context, 0)) {
 					GC_ADDREF(&thread->std);
 				} else {
 					efree(finally_context);
 					zend_array_destroy(handlers);
+
+					if (scope != thread->parent_scope->scope) {
+						scope->try_to_dispose(scope);
+					}
 				}
+			}
+
+			zend_exception_restore_fast(&EG(exception), &prev_exception);
+
+			if (had_exception) {
+				EG(opline_before_exception) = opline_before_exception;
 			}
 		}
 
@@ -3608,14 +3624,8 @@ static void thread_object_free(zend_object *object)
 		thread->finally_handlers = NULL;
 	}
 
-	/* Release the scope ref captured at spawn time. This runs after the
-	 * dtor has finished (and after any delayed finally-handlers kept the
-	 * Thread alive via GC_ADDREF), so the scope outlives every handler
-	 * that might reference it. */
-	if (thread->parent_scope != NULL) {
-		ZEND_ASYNC_EVENT_RELEASE(&thread->parent_scope->event);
-		thread->parent_scope = NULL;
-	}
+	async_scope_weak_release(thread->parent_scope);
+	thread->parent_scope = NULL;
 
 	zend_object_std_dtor(object);
 }

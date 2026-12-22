@@ -1368,6 +1368,55 @@ static zend_string *scope_info(zend_async_event_t *event)
 	}
 }
 
+async_scope_weak_t *async_scope_weak_get(zend_async_scope_t *zend_scope)
+{
+	async_scope_t *scope = (async_scope_t *) zend_scope;
+
+	if (scope->weak == NULL) {
+		async_scope_weak_t *weak = emalloc(sizeof(async_scope_weak_t));
+		weak->ref_count = 1; // the scope's own
+		weak->scope = zend_scope;
+		weak->outer = zend_scope->parent_scope != NULL ? async_scope_weak_get(zend_scope->parent_scope) : NULL;
+		scope->weak = weak;
+	}
+
+	scope->weak->ref_count++;
+	return scope->weak;
+}
+
+void async_scope_weak_release(async_scope_weak_t *weak)
+{
+	while (weak != NULL && --weak->ref_count == 0) {
+		async_scope_weak_t *outer = weak->outer;
+		efree(weak);
+		weak = outer;
+	}
+}
+
+static zend_always_inline bool scope_is_usable(const zend_async_scope_t *scope)
+{
+	return scope != NULL && false == ZEND_ASYNC_SCOPE_IS_DISPOSING(scope) &&
+		false == ((const async_scope_t *) scope)->is_over;
+}
+
+zend_async_scope_t *async_scope_weak_resolve(const async_scope_weak_t *weak)
+{
+	if (scope_is_usable(weak->scope)) {
+		return weak->scope;
+	}
+
+	const async_scope_weak_t *outer = weak->outer;
+
+	while (outer != NULL && false == scope_is_usable(outer->scope)) {
+		outer = outer->outer;
+	}
+
+	zend_async_scope_t *parent_scope = outer != NULL ? outer->scope : ZEND_ASYNC_MAIN_SCOPE;
+
+	// The main scope goes with its last coroutine, before the last objects do.
+	return ZEND_ASYNC_NEW_SCOPE(scope_is_usable(parent_scope) ? parent_scope : NULL);
+}
+
 static bool scope_dispose(zend_async_event_t *scope_event)
 {
 	async_scope_t *scope = (async_scope_t *) scope_event;
@@ -1386,6 +1435,7 @@ static bool scope_dispose(zend_async_event_t *scope_event)
 
 		if (EXPECTED(ZEND_ASYNC_EVENT_REFCOUNT(scope_event) > 1)) {
 			ZEND_ASYNC_EVENT_DEL_REF(scope_event);
+			scope->is_over = true;
 		} else {
 			scope->scope.try_to_dispose(&scope->scope);
 		}
@@ -1505,6 +1555,13 @@ static bool scope_dispose(zend_async_event_t *scope_event)
 	// Code that runs after the main scope is gone (a timer, a late spawn) reads this global.
 	if (ZEND_ASYNC_MAIN_SCOPE == &scope->scope) {
 		ZEND_ASYNC_MAIN_SCOPE = NULL;
+	}
+
+	// Last: a destructor that ran above may have asked for the reference.
+	if (scope->weak != NULL) {
+		scope->weak->scope = NULL;
+		async_scope_weak_release(scope->weak);
+		scope->weak = NULL;
 	}
 
 	efree(scope);
