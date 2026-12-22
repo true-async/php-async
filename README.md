@@ -169,7 +169,7 @@ If you find TrueAsync useful, you can support its development:
 
 ## License
 
-[MIT](LICENSE)
+[PHP License, version 3.01](LICENSE)
 
 ---
 
