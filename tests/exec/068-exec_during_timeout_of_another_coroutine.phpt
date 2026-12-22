@@ -24,7 +24,8 @@ $waiter = spawn(function () use (&$kept) {
 });
 $command = spawn(function () {
     // The timeout is due when exec() suspends, and its backtrace holds the arguments of exec().
-    for ($end = hrtime(true) + 100_000_000; hrtime(true) < $end;);
+    // Only a coroutine that ran for more than 100 ms enters the event loop itself.
+    for ($end = hrtime(true) + 150_000_000; hrtime(true) < $end;);
     exec('echo one; echo two', $output, $code);
     return $output;
 });
