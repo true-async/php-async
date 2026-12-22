@@ -37,11 +37,11 @@
 #include <io.h>      /* _get_osfhandle — CRT fd → Win32 HANDLE for the source file */
 #else
 #include <sys/wait.h>
+#include <sys/ioctl.h>
 #include <signal.h>
 #ifdef __linux__
 #include <spawn.h>
 #include <sys/epoll.h>
-#include <sys/ioctl.h>
 #include <sys/syscall.h>
 #endif
 #include <unistd.h>
@@ -1606,6 +1606,10 @@ static bool libuv_zend_sigaction(const int signo)
 	owned->data = NULL;
 
 	if (has_waiters) {
+		/* Takes effect when the reactor lets the signal go. */
+		memset(&async_saved_sigactions[signo], 0, sizeof(struct sigaction));
+		async_saved_sigactions[signo].sa_handler = (void (*)(int)) entry.handler;
+		async_signal_active[signo] = true;
 		return true;
 	}
 
@@ -2217,8 +2221,6 @@ static void libuv_child_watch_check(libuv_child_watch_t *watch)
 		/* The pidfd is readable but the child cannot be reaped yet: a debugger holds it. The
 		 * descriptor would report it without end. */
 		if (watch->pidfd != -1) {
-			const bool has_ref = uv_has_ref(watch->handle);
-
 			libuv_child_watch_stop(watch);
 
 			uv_timer_t *timer = pecalloc(1, sizeof(uv_timer_t), 0);
@@ -2227,10 +2229,6 @@ static void libuv_child_watch_check(libuv_child_watch_t *watch)
 			timer->data = watch;
 			watch->handle = (uv_handle_t *) timer;
 			uv_timer_start(timer, libuv_child_watch_timer_cb, LIBUV_CHILD_POLL_MS, LIBUV_CHILD_POLL_MS);
-
-			if (!has_ref) {
-				uv_unref(watch->handle);
-			}
 		}
 
 		return;
@@ -3933,6 +3931,9 @@ static bool libuv_freeaddrinfo(struct addrinfo *ai)
 
 /* {{{ exec_on_exit */
 static void exec_store_result(async_exec_event_t *exec);
+#ifndef PHP_WIN32
+static void exec_finish_with_output(async_exec_event_t *exec);
+#endif
 
 /* {{{ exec_close_pipe */
 static void exec_close_pipe(uv_pipe_t *pipe)
@@ -3980,7 +3981,11 @@ static void exec_on_exit(uv_process_t *process, const int64_t exit_status, int t
 	exec->process = NULL;
 
 	uv_close((uv_handle_t *) process, libuv_close_handle_cb);
+#ifdef PHP_WIN32
 	exec_finish(exec);
+#else
+	exec_finish_with_output(exec);
+#endif
 }
 
 /* }}} */
@@ -4371,7 +4376,7 @@ static void exec_store_result(async_exec_event_t *exec)
 
 /* }}} */
 
-#ifdef ASYNC_EXEC_POSIX_SPAWN
+#ifndef PHP_WIN32
 /* {{{ exec_drain_pipe
  * Reads what the pipe holds now. The exit of the command may be seen before its last output, and a
  * process that it left in the background may write on without end. */
@@ -4408,15 +4413,9 @@ static void exec_drain_pipe(async_exec_event_t *exec, uv_pipe_t *pipe)
 
 /* }}} */
 
-/* {{{ exec_on_child_exit */
-static void exec_on_child_exit(libuv_child_watch_t *watch, const bool reaped, const int status)
+/* {{{ exec_finish_with_output */
+static void exec_finish_with_output(async_exec_event_t *exec)
 {
-	async_exec_event_t *exec = (async_exec_event_t *) ((char *) watch - offsetof(async_exec_event_t, watch));
-
-	watch->pid = 0;
-	exec->event.exit_code = reaped && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-	exec->event.term_signal = reaped && WIFSIGNALED(status) ? WTERMSIG(status) : 0;
-
 	ZEND_ASYNC_EVENT_ADD_REF(&exec->event.base);
 	exec_drain_pipe(exec, exec->stdout_pipe);
 	exec_drain_pipe(exec, exec->stderr_pipe);
@@ -4426,6 +4425,22 @@ static void exec_on_child_exit(libuv_child_watch_t *watch, const bool reaped, co
 	}
 
 	ZEND_ASYNC_EVENT_RELEASE(&exec->event.base);
+}
+
+/* }}} */
+#endif
+
+#ifdef ASYNC_EXEC_POSIX_SPAWN
+/* {{{ exec_on_child_exit */
+static void exec_on_child_exit(libuv_child_watch_t *watch, const bool reaped, const int status)
+{
+	async_exec_event_t *exec = (async_exec_event_t *) ((char *) watch - offsetof(async_exec_event_t, watch));
+
+	watch->pid = 0;
+	exec->event.exit_code = reaped && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+	exec->event.term_signal = reaped && WIFSIGNALED(status) ? WTERMSIG(status) : 0;
+
+	exec_finish_with_output(exec);
 }
 
 /* }}} */

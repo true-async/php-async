@@ -42,7 +42,7 @@ try {
 delay(200);
 echo $calls > 0 ? "handler called\n" : "handler not called\n";
 
-// The reactor had to keep the signal for that. A new pcntl_signal() takes it back, with its siginfo.
+// The handler gets the siginfo of the kernel.
 $from = null;
 pcntl_signal(SIGCHLD, function ($signo, $info) use (&$from) {
     $from = $info['pid'];
