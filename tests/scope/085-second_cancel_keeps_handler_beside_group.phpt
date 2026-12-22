@@ -70,6 +70,52 @@ echo "-- the object of the parent goes\n";
     $child->cancel();
 })();
 delay(20);
+
+echo "-- a hold under a scope that was not cancelled itself\n";
+$top = new Scope();
+$top->finally(say('finally of the top'));
+$middle = Scope::inherit($top);
+$idle = Scope::inherit($middle);
+$group = await($middle->spawn(static fn() => new TaskGroup()));
+$middle->spawn(static function (): void {
+    try {
+        delay(5000);
+    } finally {
+        delay(5);
+    }
+});
+suspend();
+$top->cancel();
+$top->cancel();
+$top->awaitAfterCancellation();
+var_dump($top->isClosed());
+unset($group);
+delay(5);
+var_dump($top->isClosed());
+
+echo "-- the object goes before a group with an unread error\n";
+(static function (): void {
+    $scope = new Scope();
+    $scope->finally(say('finally of the scope'));
+    $group = await($scope->spawn(static function (): TaskGroup {
+        $group = new TaskGroup();
+        $group->spawn(static fn() => throw new RuntimeException('unread'));
+        delay(1);
+        return $group;
+    }));
+    $scope->spawn(static function (): void {
+        try {
+            delay(5000);
+        } finally {
+            delay(5);
+        }
+    });
+    suspend();
+    $scope->cancel();
+    $scope->cancel();
+    $scope->awaitAfterCancellation();
+})();
+delay(20);
 ?>
 --EXPECT--
 -- twice
@@ -87,3 +133,9 @@ bool(true)
 task is over
 finally of the group
 finally of the parent
+-- a hold under a scope that was not cancelled itself
+bool(false)
+finally of the top
+bool(true)
+-- the object goes before a group with an unread error
+finally of the scope

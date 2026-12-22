@@ -123,7 +123,8 @@ scope_replay(zend_async_event_t *event, zend_async_event_callback_t *callback, z
 static zend_string *scope_info(zend_async_event_t *event);
 static bool scope_dispose(zend_async_event_t *scope_event);
 static void scope_cancel_by_user(zend_async_scope_t *scope, zend_object *cancellation, bool transfer_error);
-static void scope_close_if_over(async_scope_t *scope);
+static bool scope_is_held(const async_scope_t *scope);
+static void scope_close_those_over(async_scope_t *scope);
 
 #define THROW_IF_SCHEDULER_CONTEXT \
 	if (UNEXPECTED(ZEND_ASYNC_IS_SCHEDULER_CONTEXT)) { \
@@ -1143,15 +1144,16 @@ static bool scope_catch_or_cancel(zend_async_scope_t *scope,
 			OBJ_RELEASE(exception);
 		}
 
-		if (scope_is_empty(async_scope)) {
+		if (scope_is_empty(async_scope) &&
+			false == (async_scope->close_when_empty && scope_is_held(async_scope))) {
 			ZEND_ASYNC_SCOPE_SET_CLOSED(&async_scope->scope);
 			async_scope_call_finally_handlers(async_scope);
 			return true;
 		}
 
 		// A cancelled scope counts as done while its coroutines still end, and so does the parent of
-		// one. Nobody can wait for a closed scope, so scope_check_completion_and_notify() closes it
-		// after the last of them.
+		// one. Nobody can wait for a closed scope, so scope_close_if_over() closes it after the last
+		// of them.
 		scope_mark_cancelled(async_scope);
 		async_scope->close_when_empty = true;
 
@@ -1271,11 +1273,8 @@ static bool scope_try_to_dispose(zend_async_scope_t *scope)
 	}
 
 	if (false == SCOPE_CAN_BE_DISPOSED(async_scope)) {
-		// Whoever held the scope and lets it go comes here: the scopes above may have waited for that.
-		for (; async_scope != NULL; async_scope = (async_scope_t *) async_scope->scope.parent_scope) {
-			scope_close_if_over(async_scope);
-		}
-
+		// Whoever held the scope and lets it go comes here.
+		scope_close_those_over(async_scope);
 		return false;
 	}
 
@@ -1459,7 +1458,7 @@ static bool scope_dispose(zend_async_event_t *scope_event)
 		zend_async_scope_remove_child(parent_scope, &scope->scope);
 
 		if (has_other_children) {
-			scope_close_if_over((async_scope_t *) parent_scope);
+			scope_close_those_over((async_scope_t *) parent_scope);
 		}
 	}
 
@@ -1806,6 +1805,14 @@ static void scope_close_if_over(async_scope_t *scope)
 	zend_exception_restore_fast(&EG(exception), &prev_exception);
 }
 
+/* A hold on the scope has ended: the scope and those above it may have waited for that. */
+static void scope_close_those_over(async_scope_t *scope)
+{
+	for (; scope != NULL; scope = (async_scope_t *) scope->scope.parent_scope) {
+		scope_close_if_over(scope);
+	}
+}
+
 /**
  * Checks if scope is completed and notifies waiting callbacks.
  * If scope is completed, also recursively checks parent scopes
@@ -1962,6 +1969,8 @@ static zend_always_inline bool try_to_handle_exception(async_scope_t *current_sc
 static void async_scope_call_finally_handlers_dtor(finally_handlers_context_t *context)
 {
 	context->target = NULL;
+	zval_ptr_dtor(&context->params[0]);
+	ZVAL_UNDEF(&context->params[0]);
 }
 
 static bool async_scope_call_finally_handlers(async_scope_t *scope)
@@ -1986,12 +1995,14 @@ static bool async_scope_call_finally_handlers(async_scope_t *scope)
 	finally_context->params_count = 1;
 
 	if (scope->scope.scope_object != NULL) {
-		ZVAL_OBJ(&finally_context->params[0], scope->scope.scope_object);
+		// The user may drop the object before the handlers run.
+		ZVAL_OBJ_COPY(&finally_context->params[0], scope->scope.scope_object);
 	} else {
 		ZVAL_NULL(&finally_context->params[0]);
 	}
 
 	if (false == async_call_finally_handlers(finally_handlers, finally_context, 1)) {
+		zval_ptr_dtor(&finally_context->params[0]);
 		efree(finally_context);
 		zend_array_destroy(finally_handlers);
 		return false;
