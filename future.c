@@ -2008,20 +2008,28 @@ static void shared_state_trigger_cb(zend_async_event_t *event,
 	zend_future_t *future = state->target_future;
 
 	if (!Z_ISUNDEF(state->transferred_exception)) {
-		zval exc_zval;
-		async_thread_load_zval(&exc_zval, &state->transferred_exception);
+		zend_object *exception = async_thread_load_exception(&state->transferred_exception);
 		async_thread_release_transferred_zval(&state->transferred_exception);
 		ZVAL_UNDEF(&state->transferred_exception);
 
-		ZEND_FUTURE_REJECT(future, Z_OBJ(exc_zval));
-		zval_ptr_dtor(&exc_zval);
+		ZEND_FUTURE_REJECT(future, exception);
+		OBJ_RELEASE(exception);
 	} else {
 		zval loaded;
 		async_thread_load_zval(&loaded, &state->transferred_result);
 		async_thread_release_transferred_zval(&state->transferred_result);
 		ZVAL_UNDEF(&state->transferred_result);
 
-		ZEND_FUTURE_COMPLETE(future, &loaded);
+		/* Left pending, it would shut the whole program down */
+		zend_object *load_error = async_thread_take_load_error("Failed to load the result of another thread");
+
+		if (UNEXPECTED(load_error != NULL)) {
+			ZEND_FUTURE_REJECT(future, load_error);
+			OBJ_RELEASE(load_error);
+		} else {
+			ZEND_FUTURE_COMPLETE(future, &loaded);
+		}
+
 		zval_ptr_dtor(&loaded);
 	}
 
@@ -2138,6 +2146,15 @@ void async_future_shared_state_complete(zend_future_shared_state_t *state, zval 
 	zend_atomic_int_store(&state->completed, 1);
 	async_thread_transfer_zval(&state->transferred_result, result);
 
+	/* A result that cannot be transferred is the awaiter's error, not a null */
+	if (UNEXPECTED(Z_ISUNDEF(state->transferred_result) && !Z_ISUNDEF_P(result) && EG(exception) != NULL)) {
+		zend_object *exception = EG(exception);
+		GC_ADDREF(exception);
+		zend_clear_exception();
+		async_thread_transfer_exception(&state->transferred_exception, exception);
+		OBJ_RELEASE(exception);
+	}
+
 	/* Owner may have already torn down the trigger — nobody to notify. */
 	if (state->trigger != NULL) {
 		state->trigger->trigger(state->trigger);
@@ -2163,10 +2180,7 @@ void async_future_shared_state_reject(zend_future_shared_state_t *state, zend_ob
 
 	zend_atomic_int_store(&state->completed, 1);
 
-	zval exc_zval;
-	ZVAL_OBJ_COPY(&exc_zval, exception);
-	async_thread_transfer_zval(&state->transferred_exception, &exc_zval);
-	zval_ptr_dtor(&exc_zval);
+	async_thread_transfer_exception(&state->transferred_exception, exception);
 
 	/* Owner may have already torn down the trigger — nobody to notify. */
 	if (state->trigger != NULL) {

@@ -711,6 +711,16 @@ static void thread_copy_op_array(thread_copy_ctx_t *ctx, zval *zv)
  */
 #define THREAD_TRANSFER_MAX_DEPTH 512
 
+/*
+ * A failed transfer: whoever finds the failure sets ctx->error, every copy already made stays
+ * attached to its parent, and nothing more is copied. The top level then releases the whole graph
+ * once, with the walk that releases a delivered one. Nothing is freed while the xlat table can
+ * still lead to it.
+ */
+
+/* ctx->error of a transfer whose exception is already thrown */
+static const char thread_transfer_error_thrown[] = "Cannot transfer the value between threads";
+
 #define THREAD_DEPTH_CHECK(ctx, ret) do { \
 	if (UNEXPECTED((ctx)->depth >= THREAD_TRANSFER_MAX_DEPTH)) { \
 		(ctx)->error = "Maximum nesting depth exceeded during thread data transfer"; \
@@ -757,8 +767,6 @@ typedef struct _thread_release_ctx_t thread_release_ctx_t;
 static void thread_release_transferred_zval(thread_release_ctx_t *ctx, zval *z);
 void async_thread_snapshot_destroy_ex(async_thread_snapshot_t *snapshot,
                                       thread_release_ctx_t *parent_ctx);
-/* Refcount-based, for build-error partial releases only; see definition. */
-static void thread_release_subgraph_zval(zval *z);
 
 /* Copy a zend_string into persistent memory */
 static zend_string *thread_transfer_string(thread_transfer_ctx_t *ctx, const zend_string *str)
@@ -807,11 +815,12 @@ static HashTable *thread_transfer_hash_table(thread_transfer_ctx_t *ctx, const H
 		ZEND_HASH_PACKED_FOREACH_KEY_VAL((HashTable *)src, idx, val) {
 			zval copy;
 			thread_transfer_zval_inner(ctx, &copy, val);
+			if (EXPECTED(!Z_ISUNDEF(copy))) {
+				zend_hash_index_add(dst, idx, &copy);
+			}
 			if (UNEXPECTED(ctx->error)) {
-				thread_release_subgraph_zval(&copy);
 				break;
 			}
-			zend_hash_index_add(dst, idx, &copy);
 		} ZEND_HASH_FOREACH_END();
 	} else {
 		zend_string *key;
@@ -820,8 +829,7 @@ static HashTable *thread_transfer_hash_table(thread_transfer_ctx_t *ctx, const H
 		ZEND_HASH_MAP_FOREACH_KEY_VAL((HashTable *)src, idx, key, val) {
 			zval copy;
 			thread_transfer_zval_inner(ctx, &copy, val);
-			if (UNEXPECTED(ctx->error)) {
-				thread_release_subgraph_zval(&copy);
+			if (UNEXPECTED(Z_ISUNDEF(copy))) {
 				break;
 			}
 			if (key) {
@@ -830,6 +838,9 @@ static HashTable *thread_transfer_hash_table(thread_transfer_ctx_t *ctx, const H
 				zend_string_release(pkey);
 			} else {
 				zend_hash_index_add(dst, idx, &copy);
+			}
+			if (UNEXPECTED(ctx->error)) {
+				break;
 			}
 		} ZEND_HASH_FOREACH_END();
 	}
@@ -880,16 +891,9 @@ static zend_object *thread_transfer_object_default(
 	for (uint32_t i = 0; i < prop_count; i++) {
 		zval *prop = &dst->properties_table[i];
 		if (Z_TYPE_P(prop) != IS_UNDEF) {
+			/* After an error this leaves UNDEF: the slot held a value of the source object */
 			zval transferred = {0};
 			thread_transfer_zval_inner(ctx, &transferred, prop);
-			if (UNEXPECTED(ctx->error)) {
-				/* Mark remaining properties as UNDEF so release won't
-				 * try to free uninitialized memory */
-				for (uint32_t j = i; j < prop_count; j++) {
-					ZVAL_UNDEF(&dst->properties_table[j]);
-				}
-				break;
-			}
 			ZVAL_COPY_VALUE(prop, &transferred);
 		}
 	}
@@ -915,6 +919,10 @@ static zend_object *thread_transfer_object(thread_transfer_ctx_t *ctx, const zen
 			(zend_object_transfer_default_fn) thread_transfer_object_default);
 		if (dst) {
 			thread_transfer_xlat_put(ctx, src, dst);
+		} else if (ctx->error == NULL) {
+			/* A handler may refuse by throwing */
+			ctx->error = EG(exception) != NULL
+				? thread_transfer_error_thrown : "Cannot transfer the object between threads";
 		}
 		THREAD_DEPTH_RELEASE(ctx);
 		return dst;
@@ -945,6 +953,12 @@ static zend_object *thread_transfer_object(thread_transfer_ctx_t *ctx, const zen
 /* {{{ thread_transfer_zval_inner — recursive deep copy of a single zval */
 static zend_always_inline void thread_transfer_zval_inner(thread_transfer_ctx_t *ctx, zval *dst, const zval *src)
 {
+	/* Handlers of containers such as WeakMap do not look at the error */
+	if (UNEXPECTED(ctx->error != NULL)) {
+		ZVAL_UNDEF(dst);
+		return;
+	}
+
 	switch (Z_TYPE_P(src)) {
 		case IS_UNDEF:
 			ZVAL_UNDEF(dst);
@@ -979,7 +993,7 @@ static zend_always_inline void thread_transfer_zval_inner(thread_transfer_ctx_t 
 		case IS_ARRAY: {
 			HashTable *copy = thread_transfer_hash_table(ctx, Z_ARRVAL_P(src));
 			if (UNEXPECTED(copy == NULL)) {
-				ZVAL_NULL(dst);
+				ZVAL_UNDEF(dst);
 				return;
 			}
 			ZVAL_ARR(dst, copy);
@@ -989,7 +1003,7 @@ static zend_always_inline void thread_transfer_zval_inner(thread_transfer_ctx_t 
 		case IS_OBJECT: {
 			zend_object *copy = thread_transfer_object(ctx, Z_OBJ_P(src));
 			if (UNEXPECTED(copy == NULL)) {
-				ZVAL_NULL(dst);
+				ZVAL_UNDEF(dst);
 				return;
 			}
 			ZVAL_OBJ(dst, copy);
@@ -998,12 +1012,12 @@ static zend_always_inline void thread_transfer_zval_inner(thread_transfer_ctx_t 
 
 		case IS_RESOURCE:
 			ctx->error = "Cannot transfer a resource between threads";
-			ZVAL_NULL(dst);
+			ZVAL_UNDEF(dst);
 			break;
 
 		case IS_REFERENCE:
 			ctx->error = "Cannot transfer a reference between threads";
-			ZVAL_NULL(dst);
+			ZVAL_UNDEF(dst);
 			break;
 
 		case IS_PTR:
@@ -1017,11 +1031,27 @@ static zend_always_inline void thread_transfer_zval_inner(thread_transfer_ctx_t 
 
 		default:
 			ctx->error = "Cannot transfer zval of unsupported type between threads";
-			ZVAL_NULL(dst);
+			ZVAL_UNDEF(dst);
 			break;
 	}
 }
 /* }}} */
+
+/* NULL, or the error with *dst left UNDEF. */
+static const char *thread_try_transfer_zval(zval *dst, const zval *src)
+{
+	thread_transfer_ctx_t ctx;
+	thread_transfer_ctx_init(&ctx);
+	thread_transfer_zval_inner(&ctx, dst, src);
+	const char *error = ctx.error;
+	thread_transfer_ctx_destroy(&ctx);
+
+	if (UNEXPECTED(error != NULL)) {
+		async_thread_release_transferred_zval(dst);
+	}
+
+	return error;
+}
 
 /**
  * Copy a zval into persistent memory for cross-thread transfer.
@@ -1035,24 +1065,13 @@ static zend_always_inline void thread_transfer_zval_inner(thread_transfer_ctx_t 
  */
 void async_thread_transfer_zval(zval *dst, const zval *src)
 {
-	thread_transfer_ctx_t ctx;
-	thread_transfer_ctx_init(&ctx);
-	thread_transfer_zval_inner(&ctx, dst, src);
+	const char *error = thread_try_transfer_zval(dst, src);
 
-	if (UNEXPECTED(ctx.error)) {
-		/* Transfer failed — free any partially-allocated persistent memory
-		 * before throwing. We must throw AFTER cleanup because
-		 * zend_throw_error triggers zend_bailout() when there is no
-		 * active execute_data (which is the case during thread transfer). */
-		const char *error = ctx.error;
-		thread_release_subgraph_zval(dst);
-		ZVAL_UNDEF(dst);
-		thread_transfer_ctx_destroy(&ctx);
+	/* Thrown after the cleanup: without an active execute_data zend_throw_error()
+	 * ends in zend_bailout(), which is the case during thread transfer. */
+	if (UNEXPECTED(error != NULL && error != thread_transfer_error_thrown)) {
 		zend_throw_error(NULL, "%s", error);
-		return;
 	}
-
-	thread_transfer_ctx_destroy(&ctx);
 }
 
 /**
@@ -1097,6 +1116,7 @@ static HashTable *thread_load_hash_table(thread_transfer_ctx_t *ctx, const HashT
 	zend_hash_init(dst, count, NULL, ZVAL_PTR_DTOR, 0);
 
 	if (count == 0) {
+		THREAD_DEPTH_RELEASE(ctx);
 		return dst;
 	}
 
@@ -1193,6 +1213,18 @@ static zend_object *thread_load_object_default(
 		if (Z_TYPE_P(prop) != IS_UNDEF) {
 			zval copy = {0};
 			thread_load_zval_inner(ctx, &copy, prop);
+
+			/* What stands in for an object of an unknown class does not get past a declared type */
+			if (UNEXPECTED(EG(exception) != NULL)) {
+				const zend_property_info *info = ce->properties_info_table[i];
+
+				if (info != NULL && ZEND_TYPE_IS_SET(info->type)
+					&& false == zend_verify_property_type(info, &copy, true)) {
+					async_thread_defer_release_ctx(ctx, &copy);
+					continue;
+				}
+			}
+
 			zval_ptr_dtor(&dst->properties_table[i]);
 			ZVAL_COPY_VALUE(&dst->properties_table[i], &copy);
 		}
@@ -1443,66 +1475,6 @@ void async_thread_release_transferred_zvals(zval **roots, size_t count)
 	thread_release_ctx_destroy(&ctx);
 }
 
-/* Partial-release for build-error paths: refcount-based so xlat-shared
- * sub-pieces still owned by the half-built snapshot survive; the snapshot's
- * full release frees them shortly afterwards. */
-static void thread_release_subgraph_ht(HashTable *ht);
-static void thread_release_subgraph_obj(zend_object *obj);
-
-static void thread_release_subgraph_zval(zval *z)
-{
-	switch (Z_TYPE_P(z)) {
-		case IS_STRING:
-			zend_string_release(Z_STR_P(z));
-			break;
-		case IS_ARRAY:
-			thread_release_subgraph_ht(Z_ARR_P(z));
-			break;
-		case IS_OBJECT:
-			thread_release_subgraph_obj(Z_OBJ_P(z));
-			break;
-		default:
-			break;
-	}
-}
-
-static void thread_release_subgraph_ht(HashTable *ht)
-{
-	if (ht->nNumUsed == 0 && ht->nNumOfElements == 0 && ht->nTableSize == 0) {
-		return;
-	}
-	if (GC_DELREF(ht) > 0) {
-		return;
-	}
-	zval *val;
-	ZEND_HASH_FOREACH_VAL(ht, val) {
-		thread_release_subgraph_zval(val);
-	} ZEND_HASH_FOREACH_END();
-	zend_hash_destroy(ht);
-	pefree(ht, 1);
-}
-
-static void thread_release_subgraph_obj(zend_object *obj)
-{
-	if (GC_DELREF(obj) > 0) {
-		return;
-	}
-	const uint32_t prop_count = (uint32_t)(uintptr_t) obj->handlers;
-	zend_string * const class_name = (zend_string *) obj->ce;
-
-	/* Refcounted walk — no visited set to share. */
-	if (obj->properties != NULL && zend_string_equals_literal(class_name, "Closure")) {
-		async_thread_snapshot_destroy((async_thread_snapshot_t *) obj->properties);
-		obj->properties = NULL;
-	}
-	for (uint32_t i = 0; i < prop_count; i++) {
-		thread_release_subgraph_zval(&obj->properties_table[i]);
-	}
-	zend_string_release(class_name);
-	const uint32_t offset = obj->extra_flags;
-	pefree((char *)obj - offset, 1);
-}
-
 /* }}} */
 
 /* {{{ Recursion helpers for transfer_obj handlers living in Zend core.
@@ -1673,8 +1645,21 @@ static const char *async_thread_op_array_unshareable_function(const zend_op_arra
  * transfers (ThreadPool resubmits, channel resends) skip the scan. */
 static bool async_thread_check_op_array(zend_op_array *op_array)
 {
-	if (op_array->type != ZEND_USER_FUNCTION
-		|| (op_array->fn_flags2 & ASYNC_FN_FLAG_THREAD_TRANSFER_OK)) {
+	/* Z_PARAM_FUNC releases a trampoline: __call(), __callStatic(), Closure::__invoke() */
+	if (UNEXPECTED(op_array == NULL)) {
+		zend_throw_error(NULL, "Cannot transfer closure to another thread: "
+			"the callable is a magic method, wrap it in a closure");
+		return false;
+	}
+
+	if (UNEXPECTED(op_array->type != ZEND_USER_FUNCTION)) {
+		zend_throw_error(NULL,
+			"Cannot transfer closure to another thread: %s() is a built-in function, wrap it in a closure",
+			op_array->function_name ? ZSTR_VAL(op_array->function_name) : "it");
+		return false;
+	}
+
+	if (op_array->fn_flags2 & ASYNC_FN_FLAG_THREAD_TRANSFER_OK) {
 		return true;
 	}
 
@@ -1733,18 +1718,23 @@ static bool async_thread_check_op_array(zend_op_array *op_array)
  * Deep-copy a callable into persistent memory.
  * Copies op_array via thread_copy_op_array and transfers
  * captured variables via async_thread_transfer_zval.
+ *
+ * False when it was refused: dst then holds what was copied so far, and the
+ * exception is thrown, or left to the owner of parent_transfer in its error.
  */
-static void thread_copy_callable(
+static bool thread_copy_callable(
 	thread_copy_ctx_t *ctx, const zend_fcall_t *fcall, async_thread_closure_copy_t *dst,
 	bool strip_scope, thread_transfer_ctx_t *parent_transfer)
 {
-	zend_op_array *src_op = &fcall->fci_cache.function_handler->op_array;
+	/* NULL for a magic method, which async_thread_check_op_array() refuses */
+	zend_op_array *src_op = (zend_op_array *) fcall->fci_cache.function_handler;
 
-	/* Validate before allocating anything in the arena. On failure
-	 * EG(exception) is set and async_thread_snapshot_create() will tear
-	 * down the half-built snapshot. */
+	/* Validate before allocating anything in the arena. */
 	if (!async_thread_check_op_array(src_op)) {
-		return;
+		if (parent_transfer != NULL) {
+			parent_transfer->error = thread_transfer_error_thrown;
+		}
+		return false;
 	}
 
 	/* CE pointers are thread-local: carry scope/called_scope by name and
@@ -1757,7 +1747,10 @@ static void thread_copy_callable(
 	if ((scope != NULL && (scope->ce_flags & ZEND_ACC_ANON_CLASS) != 0)
 		|| (called_scope != NULL && (called_scope->ce_flags & ZEND_ACC_ANON_CLASS) != 0)) {
 		zend_throw_error(NULL, "Cannot transfer a closure scoped to an anonymous class between threads");
-		return;
+		if (parent_transfer != NULL) {
+			parent_transfer->error = thread_transfer_error_thrown;
+		}
+		return false;
 	}
 
 	/* Deep copy the op_array into arena */
@@ -1789,7 +1782,7 @@ static void thread_copy_callable(
 	zend_object *bound_obj = fcall->fci_cache.object;
 
 	if (!has_vars && bound_obj == NULL) {
-		return;
+		return true;
 	}
 
 	/* One transfer_ctx for both bound vars and $this — xlat preserves identity
@@ -1820,8 +1813,7 @@ static void thread_copy_callable(
 		ZEND_HASH_FOREACH_STR_KEY_VAL(static_vars, key, val) {
 			zval transferred;
 			thread_transfer_zval_inner(transfer, &transferred, val);
-			if (UNEXPECTED(transfer->error)) {
-				thread_release_subgraph_zval(&transferred);
+			if (UNEXPECTED(Z_ISUNDEF(transferred))) {
 				break;
 			}
 			/* Private persistent copy: an interned key aliases the parent's
@@ -1830,6 +1822,9 @@ static void thread_copy_callable(
 			GC_MAKE_PERSISTENT_LOCAL(pkey);
 			zend_hash_add(dst->bound_vars, pkey, &transferred);
 			zend_string_release(pkey);
+			if (UNEXPECTED(transfer->error)) {
+				break;
+			}
 		} ZEND_HASH_FOREACH_END();
 	}
 
@@ -1837,29 +1832,20 @@ static void thread_copy_callable(
 		zval src_this;
 		ZVAL_OBJ(&src_this, bound_obj);
 		thread_transfer_zval_inner(transfer, &dst->bound_this, &src_this);
-		if (UNEXPECTED(transfer->error)) {
-			thread_release_subgraph_zval(&dst->bound_this);
-			ZVAL_UNDEF(&dst->bound_this);
-		}
 	}
 
-	if (UNEXPECTED(transfer->error)) {
-		if (dst->bound_vars) {
-			zval *v;
-			ZEND_HASH_FOREACH_VAL(dst->bound_vars, v) {
-				thread_release_subgraph_zval(v);
-			} ZEND_HASH_FOREACH_END();
-			zend_hash_destroy(dst->bound_vars);
-			pefree(dst->bound_vars, 1);
-			dst->bound_vars = NULL;
-		}
-		zend_throw_error(NULL, "%s", transfer->error);
-	}
+	const char *error = transfer->error;
 
 	/* A borrowed ctx is the caller's to tear down; its error is already there. */
 	if (transfer == &own_ctx) {
 		thread_transfer_ctx_destroy(&own_ctx);
+
+		if (UNEXPECTED(error != NULL && error != thread_transfer_error_thrown)) {
+			zend_throw_error(NULL, "%s", error);
+		}
 	}
+
+	return error == NULL;
 }
 
 /**
@@ -1916,10 +1902,10 @@ async_thread_snapshot_t *async_thread_snapshot_create_ex(
 	thread_copy_ctx_t ctx;
 	thread_copy_ctx_init(&ctx);
 
-	thread_copy_callable(&ctx, entry, &snapshot->entry, entry_is_bootloader, parent_transfer);
+	bool copied = thread_copy_callable(&ctx, entry, &snapshot->entry, entry_is_bootloader, parent_transfer);
 
-	if (bootloader != NULL && !EG(exception)) {
-		thread_copy_callable(&ctx, bootloader, &snapshot->bootloader, true, parent_transfer);
+	if (bootloader != NULL && copied) {
+		copied = thread_copy_callable(&ctx, bootloader, &snapshot->bootloader, true, parent_transfer);
 	}
 
 	/* Store arena block list in snapshot — needed even for the failure path
@@ -1927,10 +1913,9 @@ async_thread_snapshot_t *async_thread_snapshot_create_ex(
 	snapshot->arena_blocks = ctx.current_block;
 	thread_copy_ctx_destroy(&ctx);
 
-	/* Bound-var transfer or op_array copy may have thrown (e.g. a captured
-	 * object's transfer_obj handler refused). In that case the snapshot is
-	 * partially initialized — destroy it and propagate the exception. */
-	if (UNEXPECTED(EG(exception))) {
+	/* Inside another transfer the half-built snapshot shares its copies with the rest of the graph,
+	 * and is released with it. */
+	if (UNEXPECTED(!copied && parent_transfer == NULL)) {
 		async_thread_snapshot_destroy(snapshot);
 		return NULL;
 	}
@@ -2030,6 +2015,108 @@ static zend_object *thread_create_transfer_exception(
 	return Z_OBJ(exception_zv);
 }
 
+/* Previous exceptions may go in a circle; the caller stops at one it has seen. */
+static zend_object *thread_exception_previous(zend_object *exception)
+{
+	zval rv;
+	const zval *previous = zend_read_property_ex(
+		zend_get_exception_base(exception), exception, ZSTR_KNOWN(ZEND_STR_PREVIOUS), 1, &rv);
+
+	return Z_TYPE_P(previous) == IS_OBJECT ? Z_OBJ_P(previous) : NULL;
+}
+
+/* Takes the arguments out of the traces of an exception and its previous ones. Returns the traces
+ * as they were, by object handle, for thread_exception_restore_traces(). */
+static HashTable *thread_exception_strip_traces(zend_object *exception)
+{
+	HashTable *saved = zend_new_array(1);
+
+	while (exception != NULL && !zend_hash_index_exists(saved, exception->handle)) {
+		zend_class_entry *base = zend_get_exception_base(exception);
+		zval rv, stripped;
+		zval *trace = zend_read_property_ex(base, exception, ZSTR_KNOWN(ZEND_STR_TRACE), 1, &rv);
+		zval *frame;
+
+		ZVAL_DEREF(trace);
+		array_init(&stripped);
+
+		if (EXPECTED(Z_TYPE_P(trace) == IS_ARRAY)) {
+			ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(trace), frame) {
+				if (Z_TYPE_P(frame) == IS_ARRAY) {
+					zval copy;
+					ZVAL_ARR(&copy, zend_array_dup(Z_ARRVAL_P(frame)));
+					zend_hash_del(Z_ARRVAL(copy), ZSTR_KNOWN(ZEND_STR_ARGS));
+					zend_hash_next_index_insert(Z_ARRVAL(stripped), &copy);
+				}
+			} ZEND_HASH_FOREACH_END();
+		}
+
+		Z_TRY_ADDREF_P(trace);
+		zend_hash_index_add_new(saved, exception->handle, trace);
+		zend_update_property_ex(base, exception, ZSTR_KNOWN(ZEND_STR_TRACE), &stripped);
+		zval_ptr_dtor(&stripped);
+
+		exception = thread_exception_previous(exception);
+	}
+
+	return saved;
+}
+
+static void thread_exception_restore_traces(zend_object *exception, HashTable *saved)
+{
+	zval *trace;
+
+	while (exception != NULL && (trace = zend_hash_index_find(saved, exception->handle)) != NULL) {
+		zend_update_property_ex(
+			zend_get_exception_base(exception), exception, ZSTR_KNOWN(ZEND_STR_TRACE), trace);
+		zend_hash_index_del(saved, exception->handle);
+		exception = thread_exception_previous(exception);
+	}
+
+	zend_array_destroy(saved);
+}
+
+static bool thread_try_transfer_exception(zval *dst, zend_object *exception)
+{
+	zval exception_zv;
+	ZVAL_OBJ(&exception_zv, exception);
+
+	if (EXPECTED(thread_try_transfer_zval(dst, &exception_zv) == NULL)) {
+		return true;
+	}
+
+	if (EG(exception) != NULL) {
+		zend_clear_exception();
+	}
+
+	return false;
+}
+
+void async_thread_transfer_exception(zval *dst, zend_object *exception)
+{
+	if (EXPECTED(thread_try_transfer_exception(dst, exception))) {
+		return;
+	}
+
+	HashTable *traces = thread_exception_strip_traces(exception);
+	const bool transferred = thread_try_transfer_exception(dst, exception);
+
+	if (!transferred) {
+		zval rv;
+		zend_string *message = zval_get_string(zend_read_property_ex(
+			zend_get_exception_base(exception), exception, ZSTR_KNOWN(ZEND_STR_MESSAGE), 1, &rv));
+		zend_string *text = zend_strpprintf(0, "%s: %s", ZSTR_VAL(exception->ce->name), ZSTR_VAL(message));
+		zend_object *substitute = thread_create_transfer_exception(ZSTR_VAL(text), NULL);
+		zend_array_destroy(thread_exception_strip_traces(substitute));
+		thread_try_transfer_exception(dst, substitute);
+		OBJ_RELEASE(substitute);
+		zend_string_release(text);
+		zend_string_release(message);
+	}
+
+	thread_exception_restore_traces(exception, traces);
+}
+
 static zend_object *thread_wrap_remote_exception(
 	zend_object *remote_obj, const char *remote_class_name)
 {
@@ -2068,6 +2155,41 @@ static zend_object *thread_wrap_remote_exception(
 		"remoteClass", sizeof("remoteClass") - 1, remote_class_name);
 
 	return wrapper;
+}
+
+zend_object *async_thread_load_exception(zval *src)
+{
+	zval loaded;
+	async_thread_load_zval(&loaded, src);
+
+	if (EXPECTED(EG(exception) == NULL)) {
+		return Z_OBJ(loaded);
+	}
+
+	/* Something in it, such as an argument in the trace, is of a class unknown here and was
+	 * replaced: the exception itself matters more. */
+	if (instanceof_function(Z_OBJCE(loaded), zend_ce_throwable)) {
+		zend_clear_exception();
+		return Z_OBJ(loaded);
+	}
+
+	zval_ptr_dtor(&loaded);
+
+	return async_thread_take_load_error("Failed to load the exception of another thread");
+}
+
+zend_object *async_thread_take_load_error(const char *message)
+{
+	zend_object *error = EG(exception);
+
+	if (EXPECTED(error == NULL)) {
+		return NULL;
+	}
+
+	GC_ADDREF(error);
+	zend_clear_exception();
+
+	return thread_create_transfer_exception(message, error);
 }
 
 /**
@@ -2996,7 +3118,7 @@ static bool thread_call_closure(
 		zval exception_zval, transferred_exception;
 		ZVAL_OBJ_COPY(&exception_zval, EG(exception));
 		zend_clear_exception();
-		async_thread_transfer_zval(&transferred_exception, &exception_zval);
+		async_thread_transfer_exception(&transferred_exception, Z_OBJ(exception_zval));
 		*out_exception = Z_OBJ(transferred_exception);
 		zval_ptr_dtor(&exception_zval);
 		zval_ptr_dtor(retval);
@@ -3147,7 +3269,7 @@ void async_thread_run(void *arg)
 					zval exception_zval, transferred_exception;
 					ZVAL_OBJ_COPY(&exception_zval, EG(exception));
 					zend_clear_exception();
-					async_thread_transfer_zval(&transferred_exception, &exception_zval);
+					async_thread_transfer_exception(&transferred_exception, Z_OBJ(exception_zval));
 					thread_exception = Z_OBJ(transferred_exception);
 					zval_ptr_dtor(&exception_zval);
 					ZVAL_UNDEF(&thread_result);
@@ -3698,9 +3820,6 @@ static zend_object *closure_transfer_obj(
 		 * transfer already copied — see thread_copy_callable. */
 		async_thread_snapshot_t *snapshot =
 			async_thread_snapshot_create_ex(&fcall, NULL, false, ctx);
-		if (snapshot == NULL) {
-			return NULL;
-		}
 
 		/* Minimal persistent shell: just a zend_object header. The snapshot
 		 * pointer lives in `properties` (NULL for any other shell, so its
@@ -3727,9 +3846,10 @@ static zend_object *closure_transfer_obj(
 		if (UNEXPECTED(EG(exception) != NULL)) {
 			/* Scope class missing here or a bound value failed to load.
 			 * Follow the default-loader convention: throw + stdClass fallback. */
-			zval_ptr_dtor(&closure_zv);
-			async_thread_snapshot_destroy(snapshot);
-			object->properties = NULL;
+			/* What it captured may be known to the load table, so it lives until the load is over */
+			if (!Z_ISUNDEF(closure_zv)) {
+				async_thread_defer_release_ctx(ctx, &closure_zv);
+			}
 
 			zend_object *fallback = zend_objects_new(zend_standard_class_def);
 			object_properties_init(fallback, zend_standard_class_def);
