@@ -115,7 +115,7 @@ HashTable active_io_handles; /* tracks all IO handles issued by the reactor */
 /* Global signal management for all platforms */
 HashTable *signal_handlers; /* signum -> uv_signal_t* */
 HashTable *signal_events;   /* signum -> HashTable* (signal events) */
-HashTable *process_events;  /* pid -> process event */
+HashTable *process_events;  /* dedicated for SIGCHLD process events */
 
 #ifdef PHP_WIN32
 uv_thread_t *watcherThread;

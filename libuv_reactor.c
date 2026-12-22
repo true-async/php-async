@@ -38,12 +38,6 @@
 #else
 #include <sys/wait.h>
 #include <signal.h>
-#ifdef __linux__
-#include <spawn.h>
-#include <sys/epoll.h>
-#include <sys/ioctl.h>
-#include <sys/syscall.h>
-#endif
 #include <unistd.h>
 #include <fcntl.h> /* F_DUPFD_CLOEXEC */
 #include <errno.h>
@@ -69,9 +63,28 @@
 static struct sigaction async_saved_sigactions[NSIG];
 static bool async_signal_active[NSIG] = { false };
 
+/* The handler that libuv installs for every signal, learned from the first uv_signal_start(). */
+static void (*async_libuv_signal_handler)(int) = NULL;
+
+static bool libuv_signal_is_watched(int signum)
+{
+	struct sigaction current;
+
+	return async_libuv_signal_handler != NULL && sigaction(signum, NULL, &current) == 0 &&
+			current.sa_handler == async_libuv_signal_handler;
+}
+
 static void libuv_restore_signal_handler(int signum)
 {
 	if (signum > 0 && signum < NSIG && async_signal_active[signum]) {
+		/* libuv resets the signal when its last watcher stops. Until then its handler still serves
+		 * another one: uv_spawn() watches SIGCHLD for exec(), and restoring here would leave the
+		 * exit of that child unseen. The saved action stays for the next release, see
+		 * exec_on_exit(). */
+		if (libuv_signal_is_watched(signum)) {
+			return;
+		}
+
 		sigaction(signum, &async_saved_sigactions[signum], NULL);
 		async_signal_active[signum] = false;
 	}
@@ -87,8 +100,9 @@ static void libuv_reactor_stop_with_exception(void);
 // Forward declarations for global signal management
 static void libuv_add_signal_event(int signum, zend_async_event_t *event);
 static void libuv_remove_signal_event(int signum, zend_async_event_t *event);
+static void libuv_add_process_event(zend_async_event_t *event);
 static void libuv_remove_process_event(zend_async_event_t *event);
-zend_async_process_event_t *libuv_new_process_event(zend_process_t process_handle, size_t extra_size);
+static void libuv_handle_process_events(void);
 static void libuv_handle_signal_events(const int signum);
 static void libuv_signal_close_cb(uv_handle_t *handle);
 
@@ -1379,7 +1393,7 @@ zend_async_signal_event_t *libuv_new_signal_event(int signum, size_t extra_size)
  * The Unix signal handling code allows creating multiple wait events for the same signal, but in reality,
  * there will be only one actual handler for the EventLoop.
  *
- * > Processes do not use signals, see libuv_child_watch_start().
+ * > Note that the `SIGCHLD` handler is also used to detect the process-event.
  *
  * **Implementation details of process handling.**
  *
@@ -1427,6 +1441,11 @@ static void libuv_global_signal_callback(uv_signal_t *handle, int signum)
 	// Handle regular signal events for ALL signals (including SIGCHLD)
 	libuv_handle_signal_events(signum);
 
+	// Additionally handle process events if this is SIGCHLD
+	if (signum == SIGCHLD) {
+		libuv_handle_process_events();
+	}
+
 	IF_EXCEPTION_STOP_REACTOR;
 }
 
@@ -1457,9 +1476,12 @@ static uv_signal_t *libuv_get_or_create_signal_handler(int signum)
 #ifdef ZEND_SIGNALS
 	/* Save the current sigaction (zend_signal_handler_defer) before libuv
 	 * overwrites it via uv_signal_start() → sigaction(). */
-	if (signum > 0 && signum < NSIG && !async_signal_active[signum]) {
-		sigaction(signum, NULL, &async_saved_sigactions[signum]);
-		async_signal_active[signum] = true;
+	if (signum > 0 && signum < NSIG) {
+		/* libuv's own handler is not saved: an action saved before it, which waits for its
+		 * release (see libuv_restore_signal_handler()), stays. */
+		if (!libuv_signal_is_watched(signum) && sigaction(signum, NULL, &async_saved_sigactions[signum]) == 0) {
+			async_signal_active[signum] = true;
+		}
 	}
 #endif
 
@@ -1469,6 +1491,16 @@ static uv_signal_t *libuv_get_or_create_signal_handler(int signum)
 		uv_close((uv_handle_t *) handler, libuv_signal_close_cb);
 		return NULL;
 	}
+
+#ifdef ZEND_SIGNALS
+	if (async_libuv_signal_handler == NULL) {
+		struct sigaction installed;
+
+		if (sigaction(signum, NULL, &installed) == 0) {
+			async_libuv_signal_handler = installed.sa_handler;
+		}
+	}
+#endif
 
 	if (UNEXPECTED(zend_hash_index_add_ptr(ASYNC_G(signal_handlers), signum, handler) == NULL)) {
 		async_throw_error("Failed to store signal handler");
@@ -1520,6 +1552,74 @@ static void libuv_add_signal_event(int signum, zend_async_event_t *event)
 
 /* }}} */
 
+#ifdef ZEND_SIGNALS
+/* {{{ libuv_signal_is_blocked */
+static bool libuv_signal_is_blocked(int signum)
+{
+	sigset_t mask;
+
+	return sigprocmask(SIG_SETMASK, NULL, &mask) != 0 || sigismember(&mask, signum) == 1;
+}
+
+/* }}} */
+#endif
+
+/* {{{ libuv_release_signal
+ * Nothing in the reactor waits for the signal any more. A Zend-chain subscriber (pcntl_signal() was
+ * called during the wait) gets the signal back, with its siginfo. The handler stays armed and
+ * forwards the signal, but stops pinning the loop, when letting it go would lose something:
+ * - SIGCHLD is blocked: the change of its action drops a pending one that pcntl_sigwaitinfo() may
+ *   wait for. Any other signal is let go: kept without a subscriber, it would be swallowed;
+ * - the subscriber's signal is blocked: zend_sigaction() would unblock it;
+ * - the subscriber has not seen a signal that libuv has already caught;
+ * - exec() still watches the signal in libuv. */
+static void libuv_release_signal(uv_signal_t *handler, int signum)
+{
+#ifdef ZEND_SIGNALS
+	const bool subscribed = (bool) (uintptr_t) handler->data;
+
+	if ((subscribed && handler->caught_signals != handler->dispatched_signals) ||
+		((subscribed || signum == SIGCHLD) && libuv_signal_is_blocked(signum))) {
+		uv_unref((uv_handle_t *) handler);
+		return;
+	}
+#endif
+
+	uv_signal_stop(handler);
+
+#ifdef ZEND_SIGNALS
+	if (subscribed && libuv_signal_is_watched(signum) &&
+		uv_signal_start(handler, libuv_global_signal_callback, signum) == 0) {
+		uv_unref((uv_handle_t *) handler);
+		return;
+	}
+
+	libuv_restore_signal_handler(signum);
+#endif
+	uv_close((uv_handle_t *) handler, libuv_signal_close_cb);
+	zend_hash_index_del(ASYNC_G(signal_handlers), signum);
+
+#ifdef ZEND_SIGNALS
+	if (subscribed) {
+		const zend_signal_entry_t entry = SIGG(handlers)[signum - 1];
+		struct sigaction action;
+
+		memset(&action, 0, sizeof(action));
+		action.sa_flags = entry.flags;
+
+		if (entry.flags & SA_SIGINFO) {
+			action.sa_sigaction = (void (*)(int, siginfo_t *, void *)) entry.handler;
+		} else {
+			action.sa_handler = (void (*)(int)) entry.handler;
+		}
+
+		zend_sigaction(signum, &action, NULL);
+	}
+#endif
+}
+
+/* }}} */
+
 /* {{{ libuv_remove_signal_event */
 static void libuv_remove_signal_event(int signum, zend_async_event_t *event)
 {
@@ -1534,23 +1634,21 @@ static void libuv_remove_signal_event(int signum, zend_async_event_t *event)
 
 	zend_hash_index_del(events_list, async_ptr_to_index(event));
 
-	// If no more events for this signal, remove the handler
+	// If no more events for this signal, remove the handler (but check for process events if SIGCHLD)
 	if (zend_hash_num_elements(events_list) == 0) {
-		if (ASYNC_G(signal_handlers) != NULL) {
+		bool can_remove_handler = true;
+
+		// For SIGCHLD, check if there are process events still active
+		if (signum == SIGCHLD && ASYNC_G(process_events) != NULL) {
+			if (zend_hash_num_elements(ASYNC_G(process_events)) > 0) {
+				can_remove_handler = false;
+			}
+		}
+
+		if (can_remove_handler && ASYNC_G(signal_handlers) != NULL) {
 			uv_signal_t *handler = zend_hash_index_find_ptr(ASYNC_G(signal_handlers), signum);
 			if (handler != NULL) {
-				if ((bool) (uintptr_t) handler->data) {
-					/* A Zend-chain subscriber (pcntl etc.) still needs delivery —
-					 * keep the handler armed but stop pinning the loop. */
-					uv_unref((uv_handle_t *) handler);
-				} else {
-					uv_signal_stop(handler);
-#ifdef ZEND_SIGNALS
-					libuv_restore_signal_handler(signum);
-#endif
-					uv_close((uv_handle_t *) handler, libuv_signal_close_cb);
-					zend_hash_index_del(ASYNC_G(signal_handlers), signum);
-				}
+				libuv_release_signal(handler, signum);
 			}
 		}
 
@@ -1580,7 +1678,9 @@ static bool libuv_zend_sigaction(const int signo)
 
 	HashTable *events_list =
 			ASYNC_G(signal_events) != NULL ? zend_hash_index_find_ptr(ASYNC_G(signal_events), signo) : NULL;
-	const bool has_waiters = events_list != NULL && zend_hash_num_elements(events_list) > 0;
+	const bool has_waiters = (events_list != NULL && zend_hash_num_elements(events_list) > 0) ||
+			(signo == SIGCHLD && ASYNC_G(process_events) != NULL &&
+			 zend_hash_num_elements(ASYNC_G(process_events)) > 0);
 
 	uv_signal_t *owned = ASYNC_G(signal_handlers) != NULL
 			? zend_hash_index_find_ptr(ASYNC_G(signal_handlers), signo)
@@ -1595,6 +1695,12 @@ static bool libuv_zend_sigaction(const int signo)
 		}
 
 		owned->data = (void *) (uintptr_t) true;
+
+		/* Kept armed after the last wait, see libuv_release_signal(): the reason may be gone. */
+		if (!has_waiters) {
+			libuv_release_signal(owned, signo);
+		}
+
 		return true;
 	}
 
@@ -1606,6 +1712,10 @@ static bool libuv_zend_sigaction(const int signo)
 	owned->data = NULL;
 
 	if (has_waiters) {
+		/* Takes effect when the reactor lets the signal go. */
+		memset(&async_saved_sigactions[signo], 0, sizeof(struct sigaction));
+		async_saved_sigactions[signo].sa_handler = (void (*)(int)) entry.handler;
+		async_signal_active[signo] = true;
 		return true;
 	}
 
@@ -1619,6 +1729,85 @@ static bool libuv_zend_sigaction(const int signo)
 
 /* }}} */
 #endif
+
+/* {{{ libuv_handle_process_events */
+static void libuv_handle_process_events(void)
+{
+	if (ASYNC_G(process_events) == NULL) {
+		return;
+	}
+
+	// Create a copy of events to iterate safely (callbacks may modify the original HashTable)
+	uint32_t num_events = zend_hash_num_elements(ASYNC_G(process_events));
+	if (num_events == 0) {
+		return;
+	}
+
+	zend_async_event_t **events_copy = pecalloc(num_events, sizeof(zend_async_event_t *), 0);
+	if (events_copy == NULL) {
+		return;
+	}
+
+	uint32_t i = 0;
+	zend_async_event_t *event;
+	ZEND_HASH_FOREACH_PTR(ASYNC_G(process_events), event)
+	{
+		events_copy[i++] = event;
+	}
+	ZEND_HASH_FOREACH_END();
+
+	// Process events from the copy
+	for (i = 0; i < num_events; i++) {
+		event = events_copy[i];
+
+		// Get PID to use as key for verification
+		async_process_event_t *process = (async_process_event_t *) event;
+		uintptr_t pid_key = (uintptr_t) process->event.process;
+
+		// Verify event is still in the HashTable (might have been removed)
+		if (ASYNC_G(process_events) == NULL || zend_hash_index_find_ptr(ASYNC_G(process_events), pid_key) == NULL) {
+			continue;
+		}
+
+#ifndef PHP_WIN32
+		// A notified event outlives this sweep; its exit code is final.
+		if (process->exit_recorded) {
+			continue;
+		}
+
+		pid_t pid = (pid_t) process->event.process;
+		int status;
+		pid_t result = waitpid(pid, &status, WNOHANG);
+
+		// ECHILD: pcntl_waitpid() or a library has reaped the child, and its status is lost.
+		if (result == pid || (result == -1 && errno == ECHILD)) {
+			process->exit_recorded = true;
+
+			if (result == -1) {
+				process->event.exit_code = -1;
+			} else if (WIFEXITED(status)) {
+				process->event.exit_code = WEXITSTATUS(status);
+			} else if (WIFSIGNALED(status)) {
+				process->event.exit_code = -WTERMSIG(status);
+			} else {
+				process->event.exit_code = -1;
+			}
+
+			ZEND_ASYNC_CALLBACKS_NOTIFY(event, NULL, NULL);
+			// Process event will be removed when stopped
+
+			// Nobody waits for a detached event: the reference is ours.
+			if (event->flags & ZEND_ASYNC_PROCESS_F_DETACHED) {
+				ZEND_ASYNC_EVENT_RELEASE(event);
+			}
+		}
+#endif
+	}
+
+	pefree(events_copy, 0);
+}
+
+/* }}} */
 
 /* {{{ libuv_handle_signal_events */
 static void libuv_handle_signal_events(const int signum)
@@ -1638,6 +1827,55 @@ static void libuv_handle_signal_events(const int signum)
 		ZEND_ASYNC_CALLBACKS_NOTIFY(event, NULL, NULL);
 	}
 	ZEND_HASH_FOREACH_END();
+}
+
+/* }}} */
+
+/* {{{ libuv_add_process_event */
+static void libuv_add_process_event(zend_async_event_t *event)
+{
+	// Ensure SIGCHLD handler exists
+	uv_signal_t *handler = libuv_get_or_create_signal_handler(SIGCHLD);
+
+	/* A process waiter keeps the loop alive: a handler kept only for a pcntl subscriber is unref'd
+	 * (libuv_release_process_watch), and the counted event would wait on a loop that never runs. */
+	if (handler != NULL) {
+		uv_ref((uv_handle_t *) handler);
+	}
+}
+
+/* }}} */
+
+/* {{{ libuv_release_process_watch
+ * Drops the SIGCHLD handler once the last process event is gone. Call from every
+ * path that empties the table. */
+static void libuv_release_process_watch(void)
+{
+	if (ASYNC_G(process_events) == NULL || zend_hash_num_elements(ASYNC_G(process_events)) > 0) {
+		return;
+	}
+
+	bool has_sigchld_signal_events = false;
+
+	// Check if there are regular signal events for SIGCHLD
+	if (ASYNC_G(signal_events) != NULL) {
+		HashTable *sigchld_events = zend_hash_index_find_ptr(ASYNC_G(signal_events), SIGCHLD);
+		if (sigchld_events != NULL && zend_hash_num_elements(sigchld_events) > 0) {
+			has_sigchld_signal_events = true;
+		}
+	}
+
+	// Only remove handler if no signal events exist for SIGCHLD
+	if (!has_sigchld_signal_events && ASYNC_G(signal_handlers) != NULL) {
+		uv_signal_t *handler = zend_hash_index_find_ptr(ASYNC_G(signal_handlers), SIGCHLD);
+		if (handler != NULL) {
+			libuv_release_signal(handler, SIGCHLD);
+		}
+	}
+
+	zend_hash_destroy(ASYNC_G(process_events));
+	pefree(ASYNC_G(process_events), 0);
+	ASYNC_G(process_events) = NULL;
 }
 
 /* }}} */
@@ -1665,6 +1903,7 @@ static void libuv_remove_process_event(zend_async_event_t *event)
 	}
 
 	libuv_process_events_del(event);
+	libuv_release_process_watch();
 }
 
 /* }}} */
@@ -2089,194 +2328,6 @@ static bool libuv_process_event_stop(zend_async_event_t *event)
 
 #else
 // Unix process handle
-/* The reactor learns of the exit of a child without SIGCHLD: that signal may be blocked, ignored
- * or belong to a PHP handler, and exec(), proc_close() and pcntl must not depend on it. */
-
-/* How often a child is checked when the system has no descriptor for it, in ms */
-#define LIBUV_CHILD_POLL_MS 10
-
-static void libuv_child_watch_check(libuv_child_watch_t *watch);
-
-/* {{{ libuv_forget_descriptor
- * Call before uv_close(). Inside a callback libuv only queues the removal from epoll, and it fails
- * when the descriptor is closed by then. If a child still has a copy, the entry stays and reports
- * events without end, also for the next owner of the number. */
-static void libuv_forget_descriptor(uv_handle_t *handle)
-{
-#ifdef __linux__
-	struct epoll_event event = {0};
-	uv_os_fd_t fd;
-
-	if (uv_fileno(handle, &fd) == 0) {
-		epoll_ctl(uv_backend_fd(handle->loop), EPOLL_CTL_DEL, fd, &event);
-	}
-#endif
-}
-
-/* }}} */
-
-static void libuv_child_watch_poll_cb(uv_poll_t *handle, int status, int events)
-{
-	libuv_child_watch_check(((uv_handle_t *) handle)->data);
-	IF_EXCEPTION_STOP_REACTOR;
-}
-
-static void libuv_child_watch_timer_cb(uv_timer_t *handle)
-{
-	libuv_child_watch_check(((uv_handle_t *) handle)->data);
-	IF_EXCEPTION_STOP_REACTOR;
-}
-
-/* {{{ libuv_child_watch_stop */
-static void libuv_child_watch_stop(libuv_child_watch_t *watch)
-{
-	if (watch->handle == NULL) {
-		return;
-	}
-
-	if (watch->pidfd != -1) {
-		libuv_forget_descriptor(watch->handle);
-	}
-
-	watch->handle->data = watch->handle;
-	uv_close(watch->handle, libuv_close_handle_cb);
-	watch->handle = NULL;
-
-	if (watch->pidfd != -1) {
-		close(watch->pidfd);
-		watch->pidfd = -1;
-	}
-}
-
-/* }}} */
-
-/* {{{ libuv_child_watch_poll
- * Waits for the exit through a pidfd, which becomes readable with it. */
-static bool libuv_child_watch_poll(libuv_child_watch_t *watch)
-{
-#if defined(__linux__) && defined(SYS_pidfd_open)
-	/* Fails before Linux 5.3 and where a container forbids the call. The descriptor is close-on-exec. */
-	const int pidfd = (int) syscall(SYS_pidfd_open, watch->pid, 0);
-
-	if (pidfd < 0) {
-		return false;
-	}
-
-	uv_poll_t *poll = pecalloc(1, sizeof(uv_poll_t), 0);
-
-	if (uv_poll_init(UVLOOP, poll, pidfd) != 0) {
-		pefree(poll, 0);
-		close(pidfd);
-		return false;
-	}
-
-	poll->data = watch;
-	watch->handle = (uv_handle_t *) poll;
-	watch->pidfd = pidfd;
-
-	if (uv_poll_start(poll, UV_READABLE, libuv_child_watch_poll_cb) != 0) {
-		libuv_child_watch_stop(watch);
-		return false;
-	}
-
-	return true;
-#else
-	return false;
-#endif
-}
-
-/* }}} */
-
-/* {{{ libuv_child_watch_start
- * Calls on_exit once, from the loop, after the child has been reaped. */
-static void libuv_child_watch_start(libuv_child_watch_t *watch)
-{
-	watch->pidfd = -1;
-
-	if (libuv_child_watch_poll(watch)) {
-		return;
-	}
-
-	uv_timer_t *timer = pecalloc(1, sizeof(uv_timer_t), 0);
-
-	uv_timer_init(UVLOOP, timer);
-	timer->data = watch;
-	watch->handle = (uv_handle_t *) timer;
-	uv_timer_start(timer, libuv_child_watch_timer_cb, 1, LIBUV_CHILD_POLL_MS);
-}
-
-/* }}} */
-
-/* {{{ libuv_child_watch_check */
-static void libuv_child_watch_check(libuv_child_watch_t *watch)
-{
-	int status = 0;
-	const pid_t result = waitpid(watch->pid, &status, WNOHANG);
-
-	if (result == 0) {
-		/* The pidfd is readable but the child cannot be reaped yet: a debugger holds it. The
-		 * descriptor would report it without end. */
-		if (watch->pidfd != -1) {
-			const bool has_ref = uv_has_ref(watch->handle);
-
-			libuv_child_watch_stop(watch);
-
-			uv_timer_t *timer = pecalloc(1, sizeof(uv_timer_t), 0);
-
-			uv_timer_init(UVLOOP, timer);
-			timer->data = watch;
-			watch->handle = (uv_handle_t *) timer;
-			uv_timer_start(timer, libuv_child_watch_timer_cb, LIBUV_CHILD_POLL_MS, LIBUV_CHILD_POLL_MS);
-
-			if (!has_ref) {
-				uv_unref(watch->handle);
-			}
-		}
-
-		return;
-	}
-
-	libuv_child_watch_stop(watch);
-
-	/* On an error, ECHILD, somebody else has reaped the child or SIGCHLD is ignored. */
-	watch->on_exit(watch, result == watch->pid, status);
-}
-
-/* }}} */
-
-/* {{{ libuv_process_exit_code */
-static zend_long libuv_process_exit_code(const int status)
-{
-	if (WIFEXITED(status)) {
-		return WEXITSTATUS(status);
-	}
-
-	return WIFSIGNALED(status) ? -WTERMSIG(status) : -1;
-}
-
-/* }}} */
-
-/* {{{ libuv_process_on_exit */
-static void libuv_process_on_exit(libuv_child_watch_t *watch, const bool reaped, const int status)
-{
-	async_process_event_t *process =
-			(async_process_event_t *) ((char *) watch - offsetof(async_process_event_t, watch));
-	zend_async_event_t *event = &process->event.base;
-
-	process->event.exit_code = reaped ? libuv_process_exit_code(status) : -1;
-
-	/* The pid is free from now on. */
-	libuv_remove_process_event(event);
-	ZEND_ASYNC_CALLBACKS_NOTIFY(event, NULL, NULL);
-
-	// Nobody waits for a detached event: the reference is ours.
-	if (event->flags & ZEND_ASYNC_PROCESS_F_DETACHED) {
-		ZEND_ASYNC_EVENT_RELEASE(event);
-	}
-}
-
-/* }}} */
-
 /* Closes a process event whose child start() found already exited. The event was never counted,
  * so stop() would return at once and leave it open: a detached event would then stay in the table,
  * watched for a child that is gone, until the request ends. */
@@ -2293,22 +2344,28 @@ static bool libuv_process_event_start(zend_async_event_t *event)
 	async_process_event_t *process = (async_process_event_t *) (event);
 	pid_t pid = (pid_t) process->event.process;
 
+	// Add handler first to guarantee we catch SIGCHLD
+	libuv_add_process_event(event);
+
 	// Check if process already terminated (zombie state)
 	int exit_status;
 	pid_t result = waitpid(pid, &exit_status, WNOHANG);
 
 	if (result == pid) {
 		// Process already terminated, got exit code
-		process->event.exit_code = libuv_process_exit_code(exit_status);
+		if (WIFEXITED(exit_status)) {
+			process->event.exit_code = WEXITSTATUS(exit_status);
+		} else if (WIFSIGNALED(exit_status)) {
+			process->event.exit_code = -WTERMSIG(exit_status);
+		} else {
+			process->event.exit_code = -1;
+		}
+
 		libuv_settle_process_event(event);
 		ZEND_ASYNC_CALLBACKS_NOTIFY(&process->event.base, NULL, NULL);
 		return true;
 	} else if (result == 0) {
-		// Process still running
-		process->watch.pid = pid;
-		process->watch.on_exit = libuv_process_on_exit;
-		libuv_child_watch_start(&process->watch);
-
+		// Process still running, wait for SIGCHLD
 		event->loop_ref_count = 1;
 		ZEND_ASYNC_INCREASE_EVENT_COUNT(event);
 		return true;
@@ -2341,37 +2398,12 @@ static bool libuv_process_event_stop(zend_async_event_t *event)
 	ZEND_ASYNC_EVENT_SET_CLOSED(event);
 
 	// Remove from process monitoring
-	libuv_child_watch_stop(&((async_process_event_t *) event)->watch);
 	libuv_remove_process_event(event);
 
 	event->loop_ref_count = 0;
 	ZEND_ASYNC_DECREASE_EVENT_COUNT(event);
 	return true;
 }
-
-/* {{{ libuv_reap_in_background
- * Nobody waits for the child any more. A detached event reaps it when it exits, without keeping the
- * loop running. */
-static void libuv_reap_in_background(const pid_t pid)
-{
-	if (waitpid(pid, NULL, WNOHANG) != 0 || !ASYNC_G(reactor_started)) {
-		return;
-	}
-
-	zend_async_process_event_t *event = libuv_new_process_event((zend_process_t) pid, 0);
-
-	if (event == NULL) {
-		return;
-	}
-
-	event->base.flags |= ZEND_ASYNC_EVENT_F_HIDDEN | ZEND_ASYNC_PROCESS_F_DETACHED;
-
-	if (!event->base.start(&event->base) || ZEND_ASYNC_EVENT_IS_CLOSED(&event->base)) {
-		ZEND_ASYNC_EVENT_RELEASE(&event->base);
-	}
-}
-
-/* }}} */
 #endif
 
 /* {{{ libuv_process_event_dispose */
@@ -2393,6 +2425,7 @@ static bool libuv_process_event_dispose(zend_async_event_t *event)
 	const zend_process_t proc_handle = ((zend_async_process_event_t *) event)->process;
 	if ((uintptr_t) proc_handle != 0 && ASYNC_G(process_events) != NULL) {
 		libuv_process_events_del(event);
+		libuv_release_process_watch();
 	}
 
 #ifdef PHP_WIN32
@@ -3932,44 +3965,6 @@ static bool libuv_freeaddrinfo(struct addrinfo *ai)
 ///////////////////////////////////////////////////////////////////////////////////
 
 /* {{{ exec_on_exit */
-static void exec_store_result(async_exec_event_t *exec);
-
-/* {{{ exec_close_pipe */
-static void exec_close_pipe(uv_pipe_t *pipe)
-{
-	uv_handle_t *handle = (uv_handle_t *) pipe;
-
-	uv_read_stop((uv_stream_t *) pipe);
-#ifndef PHP_WIN32
-	libuv_forget_descriptor(handle);
-#endif
-	// For libuv_close_handle_cb to work correctly.
-	handle->data = handle;
-	uv_close(handle, libuv_close_handle_cb);
-}
-
-/* }}} */
-
-/* {{{ exec_is_abandoned
- * For a caller that holds a reference of its own: an output callback of PHP code has suspended or
- * ended the coroutine, the call is over and its variables may be gone. */
-static bool exec_is_abandoned(const async_exec_event_t *exec)
-{
-	return ZEND_ASYNC_EVENT_REFCOUNT(&exec->event.base) == 1;
-}
-
-/* }}} */
-
-static void exec_finish(async_exec_event_t *exec)
-{
-	if (exec->event.terminated != true) {
-		exec->event.terminated = true;
-		exec_store_result(exec);
-		ZEND_ASYNC_DECREASE_EVENT_COUNT(&exec->event.base);
-		ZEND_ASYNC_CALLBACKS_NOTIFY(&exec->event.base, NULL, NULL);
-	}
-}
-
 static void exec_on_exit(uv_process_t *process, const int64_t exit_status, int term_signal)
 {
 	async_exec_event_t *exec = process->data;
@@ -3980,10 +3975,20 @@ static void exec_on_exit(uv_process_t *process, const int64_t exit_status, int t
 	exec->process = NULL;
 
 	uv_close((uv_handle_t *) process, libuv_close_handle_cb);
-	exec_finish(exec);
+
+#ifdef ZEND_SIGNALS
+	/* With its last child libuv stops watching SIGCHLD: an action that waits for this takes effect. */
+	libuv_restore_signal_handler(SIGCHLD);
+#endif
+
+	if (exec->event.terminated != true) {
+		exec->event.terminated = true;
+		ZEND_ASYNC_DECREASE_EVENT_COUNT(&exec->event.base);
+		ZEND_ASYNC_CALLBACKS_NOTIFY(&exec->event.base, NULL, NULL);
+	}
 }
 
-/* }}} */
+//* }}} */
 
 static void exec_alloc_cb(uv_handle_t *handle, size_t suggested_size, uv_buf_t *buf)
 {
@@ -4180,65 +4185,57 @@ static void exec_process_chunk(async_exec_event_t *event, const char *data, size
 	}
 }
 
-/* The caller holds a reference: PHPWRITE_CORO() runs the output callbacks of PHP code. */
-static void exec_consume_output(async_exec_event_t *event, char *data, ssize_t nread)
-{
-	zend_async_exec_event_t *exec = &event->event;
-
-#ifdef PHP_WIN32
-	/* shell_exec uses VCWD_POPEN("rt") — text mode — so CRT strips \r\n → \n.
-	 * Replicate that for the async path.
-	 * passthru is raw binary — never modify data.
-	 * exec/system/exec_array use VCWD_POPEN("rb") and strip \r via
-	 * exec_strip_trailing_ws per line, so no pre-conversion needed. */
-	if (exec->exec_mode == ZEND_ASYNC_EXEC_MODE_SHELL_EXEC) {
-		ssize_t j = 0;
-		for (ssize_t i = 0; i < nread; i++) {
-			if (data[i] == '\r' && i + 1 < nread && data[i + 1] == '\n') {
-				continue;
-			}
-			data[j++] = data[i];
-		}
-		nread = j;
-	}
-#endif
-	switch (exec->exec_mode) {
-		case ZEND_ASYNC_EXEC_MODE_EXEC:
-		case ZEND_ASYNC_EXEC_MODE_EXEC_ARRAY:
-			exec_process_chunk(event, data, nread);
-			break;
-
-		case ZEND_ASYNC_EXEC_MODE_SYSTEM:
-			PHPWRITE_CORO(data, nread, event->coroutine);
-
-			if (!exec_is_abandoned(event)) {
-				exec_process_chunk(event, data, nread);
-			}
-			break;
-
-		case ZEND_ASYNC_EXEC_MODE_PASSTHRU:
-			PHPWRITE_CORO(data, nread, event->coroutine);
-			break;
-
-		case ZEND_ASYNC_EXEC_MODE_SHELL_EXEC:
-			exec_accumulate_zval(exec->result_buffer, data, nread);
-			break;
-
-		default:
-			php_error_docref(NULL, E_WARNING, "Unknown exec type: %d", exec->exec_mode);
-	}
-}
-
 static void exec_read_cb(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf)
 {
 	async_exec_event_t *event = stream->data;
 	zend_async_exec_event_t *exec = &event->event;
 
 	if (nread > 0) {
-		ZEND_ASYNC_EVENT_ADD_REF(&exec->base);
-		exec_consume_output(event, buf->base, nread);
-		ZEND_ASYNC_EVENT_RELEASE(&exec->base);
+#ifdef PHP_WIN32
+		/* shell_exec uses VCWD_POPEN("rt") — text mode — so CRT strips \r\n → \n.
+		 * Replicate that for the async path.
+		 * passthru is raw binary — never modify data.
+		 * exec/system/exec_array use VCWD_POPEN("rb") and strip \r via
+		 * exec_strip_trailing_ws per line, so no pre-conversion needed. */
+		if (exec->exec_mode == ZEND_ASYNC_EXEC_MODE_SHELL_EXEC) {
+			ssize_t j = 0;
+			for (ssize_t i = 0; i < nread; i++) {
+				if (buf->base[i] == '\r' && i + 1 < nread && buf->base[i + 1] == '\n') {
+					continue;
+				}
+				buf->base[j++] = buf->base[i];
+			}
+			nread = j;
+		}
+#endif
+		switch (exec->exec_mode) {
+			case ZEND_ASYNC_EXEC_MODE_EXEC:
+			case ZEND_ASYNC_EXEC_MODE_EXEC_ARRAY:
+				exec_process_chunk(event, buf->base, nread);
+				break;
+
+			case ZEND_ASYNC_EXEC_MODE_SYSTEM:
+				PHPWRITE_CORO(buf->base, nread, event->coroutine);
+				exec_process_chunk(event, buf->base, nread);
+				break;
+
+			case ZEND_ASYNC_EXEC_MODE_PASSTHRU:
+				PHPWRITE_CORO(buf->base, nread, event->coroutine);
+				break;
+
+			case ZEND_ASYNC_EXEC_MODE_SHELL_EXEC:
+				exec_accumulate_zval(exec->result_buffer, buf->base, nread);
+				break;
+
+			default:
+				php_error_docref(NULL, E_WARNING, "Unknown exec type: %d", exec->exec_mode);
+		}
 	} else if (nread < 0) {
+		if (nread != UV_EOF) {
+			php_error_docref(NULL, E_WARNING, "Process pipe read error: %s", uv_strerror((int) nread));
+		}
+
+		event->stdout_pipe->data = NULL;
 		event->stdout_pipe = NULL;
 
 		if (exec->output_len > 0) {
@@ -4247,16 +4244,14 @@ static void exec_read_cb(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf
 			exec->output_buffer = NULL;
 		}
 
-		exec_close_pipe((uv_pipe_t *) stream);
+		uv_read_stop(stream);
+		// For libuv_close_handle_cb to work correctly.
+		stream->data = stream;
+		uv_close((uv_handle_t *) stream, libuv_close_handle_cb);
 
 		// Do NOT notify here. Pipe EOF often arrives before exec_on_exit,
 		// so notifying here would wake the coroutine with exit_code still 0.
 		// Let exec_on_exit be the sole notification point.
-
-		/* Last: a PHP error handler may suspend, and the event is gone then. */
-		if (nread != UV_EOF) {
-			php_error_docref(NULL, E_WARNING, "Process pipe read error: %s", uv_strerror((int) nread));
-		}
 	}
 }
 
@@ -4276,303 +4271,15 @@ static void exec_std_err_read_cb(uv_stream_t *stream, ssize_t nread, const uv_bu
 			exec_accumulate_zval(exec->std_error, buf->base, nread);
 		}
 	} else if (nread < 0) {
+		event->stderr_pipe->data = NULL;
 		event->stderr_pipe = NULL;
-		exec_close_pipe((uv_pipe_t *) stream);
+
+		uv_read_stop(stream);
+		stream->data = stream;
+		uv_close((uv_handle_t *) stream, libuv_close_handle_cb);
 	}
 
 	efree(buf->base);
-}
-
-/* }}} */
-
-/* {{{ exec_store_result
- * Finalizes the on-the-fly line parser: flushes the pending (incomplete) line, and hands the outcome
- * to libuv_exec(), which no longer has the event when it goes on.
- *
- * State before the call:
- * - line_buf / line_buf_len: pending data (no '\n' seen yet)
- * - EXEC/SYSTEM: result_buffer = last completed line
- * - EXEC_ARRAY:  result_buffer = array with all completed lines
- */
-static void exec_store_result(async_exec_event_t *exec)
-{
-	zval *return_buffer = exec->event.result_buffer;
-	zval *return_value = exec->event.return_value;
-
-	if (exec->exit_code == NULL) {
-		return;
-	}
-
-	*exec->exit_code = (int) exec->event.exit_code;
-#ifndef PHP_WIN32
-	/* libuv reports exit_status 0 for a child killed by a signal. Without
-	 * TrueAsync exec() and system() return pclose()'s raw wait status, which
-	 * for such a child is the signal number; return the same. */
-	if (exec->event.term_signal != 0) {
-		*exec->exit_code = exec->event.term_signal;
-	}
-#endif
-
-	if (exec->event.exec_mode == ZEND_ASYNC_EXEC_MODE_EXEC || exec->event.exec_mode == ZEND_ASYNC_EXEC_MODE_SYSTEM) {
-		if (return_value != NULL) {
-			if (exec->line_buf_len > 0) {
-				/* Pending is the final line. */
-				const size_t len = exec_strip_trailing_ws(
-					exec->line_buf, exec->line_buf_len);
-				zval_ptr_dtor(return_value);
-				ZVAL_STRINGL(return_value, exec->line_buf, len);
-			} else if (Z_TYPE_P(return_buffer) == IS_STRING) {
-				/* No pending — last completed line is the answer. */
-				zval_ptr_dtor(return_value);
-				ZVAL_COPY_VALUE(return_value, return_buffer);
-				ZVAL_UNDEF(return_buffer);
-			} else {
-				zval_ptr_dtor(return_value);
-				ZVAL_EMPTY_STRING(return_value);
-			}
-		}
-	} else if (exec->event.exec_mode == ZEND_ASYNC_EXEC_MODE_EXEC_ARRAY) {
-		if (exec->line_buf_len > 0) {
-			/* Pending is the final line — add to array and set return_value. */
-			const size_t len = exec_strip_trailing_ws(
-				exec->line_buf, exec->line_buf_len);
-			if (return_buffer != NULL) {
-				add_next_index_stringl(return_buffer, exec->line_buf, len);
-			}
-			if (return_value != NULL) {
-				zval_ptr_dtor(return_value);
-				ZVAL_STRINGL(return_value, exec->line_buf, len);
-			}
-		} else if (return_value != NULL) {
-			/* No pending — return_value = the last line added to the array, or "". It is a copy:
-			 * the optimizer relies on a result that nothing else refers to. */
-			zval_ptr_dtor(return_value);
-			if (Z_TYPE_P(return_buffer) == IS_ARRAY) {
-				const zend_long next_index = Z_ARRVAL_P(return_buffer)->nNextFreeElement;
-				const zval *last = next_index != exec->first_line_index
-						? zend_hash_index_find(Z_ARRVAL_P(return_buffer), next_index - 1)
-						: NULL;
-
-				if (last != NULL && Z_TYPE_P(last) == IS_STRING) {
-					ZVAL_STRINGL(return_value, Z_STRVAL_P(last), Z_STRLEN_P(last));
-				} else {
-					ZVAL_EMPTY_STRING(return_value);
-				}
-			} else {
-				ZVAL_EMPTY_STRING(return_value);
-			}
-		}
-	}
-
-	/* A process left in the background may write on until the event is released. */
-	exec->line_buf_len = 0;
-	exec->exit_code = NULL;
-}
-
-/* }}} */
-
-#ifdef ASYNC_EXEC_POSIX_SPAWN
-/* {{{ exec_drain_pipe
- * Reads what the pipe holds now. The exit of the command may be seen before its last output, and a
- * process that it left in the background may write on without end. */
-static void exec_drain_pipe(async_exec_event_t *exec, uv_pipe_t *pipe)
-{
-	uv_os_fd_t fd;
-	int available = 0;
-	char buf[8192];
-
-	if (pipe == NULL || uv_fileno((uv_handle_t *) pipe, &fd) != 0 || ioctl(fd, FIONREAD, &available) != 0) {
-		return;
-	}
-
-	while (available > 0 && !exec_is_abandoned(exec)) {
-		const ssize_t nread = read(fd, buf, MIN((size_t) available, sizeof(buf)));
-
-		if (nread <= 0) {
-			if (nread < 0 && errno == EINTR) {
-				continue;
-			}
-
-			return;
-		}
-
-		available -= (int) nread;
-
-		if (pipe == exec->stdout_pipe) {
-			exec_consume_output(exec, buf, nread);
-		} else {
-			exec_accumulate_zval(exec->event.std_error, buf, nread);
-		}
-	}
-}
-
-/* }}} */
-
-/* {{{ exec_on_child_exit */
-static void exec_on_child_exit(libuv_child_watch_t *watch, const bool reaped, const int status)
-{
-	async_exec_event_t *exec = (async_exec_event_t *) ((char *) watch - offsetof(async_exec_event_t, watch));
-
-	watch->pid = 0;
-	exec->event.exit_code = reaped && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-	exec->event.term_signal = reaped && WIFSIGNALED(status) ? WTERMSIG(status) : 0;
-
-	ZEND_ASYNC_EVENT_ADD_REF(&exec->event.base);
-	exec_drain_pipe(exec, exec->stdout_pipe);
-	exec_drain_pipe(exec, exec->stderr_pipe);
-
-	if (!exec_is_abandoned(exec)) {
-		exec_finish(exec);
-	}
-
-	ZEND_ASYNC_EVENT_RELEASE(&exec->event.base);
-}
-
-/* }}} */
-
-/* {{{ exec_open_pipe
- * Gives the read end to the loop. Neither end is a standard descriptor, which PHP code can close:
- * the file actions of the spawn would overwrite the write end, and libuv refuses to close the other. */
-static int exec_open_pipe(uv_pipe_t *pipe, int *write_fd)
-{
-	uv_file fds[2];
-	int error = uv_pipe(fds, UV_NONBLOCK_PIPE, 0);
-
-	if (error != 0) {
-		return error;
-	}
-
-	for (int i = 0; i < 2; i++) {
-		if (fds[i] <= STDERR_FILENO) {
-			const int moved = fcntl(fds[i], F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
-
-			if (moved < 0) {
-				error = uv_translate_sys_error(errno);
-				break;
-			}
-
-			close(fds[i]);
-			fds[i] = moved;
-		}
-	}
-
-	if (error == 0) {
-		error = uv_pipe_open(pipe, fds[0]);
-	}
-
-	if (error != 0) {
-		close(fds[0]);
-		close(fds[1]);
-		return error;
-	}
-
-	*write_fd = fds[1];
-	return 0;
-}
-
-/* }}} */
-
-/* {{{ exec_spawn
- * uv_spawn() does the same, but takes SIGCHLD over for the time of the command: it drops the handler
- * of pcntl_signal(), and never reports the exit when the signal is blocked. */
-static int exec_spawn(async_exec_event_t *exec, const uv_process_options_t *options)
-{
-	int stdout_fd = -1, stderr_fd = -1;
-	int error = exec_open_pipe(exec->stdout_pipe, &stdout_fd);
-
-	if (error == 0 && exec->stderr_pipe != NULL) {
-		error = exec_open_pipe(exec->stderr_pipe, &stderr_fd);
-	}
-
-	if (error == 0) {
-		posix_spawn_file_actions_t actions;
-		posix_spawnattr_t attributes;
-		sigset_t signals;
-		pid_t pid;
-
-		posix_spawn_file_actions_init(&actions);
-		posix_spawnattr_init(&attributes);
-
-		error = posix_spawn_file_actions_adddup2(&actions, stdout_fd, STDOUT_FILENO);
-
-		if (error == 0 && stderr_fd != -1) {
-			error = posix_spawn_file_actions_adddup2(&actions, stderr_fd, STDERR_FILENO);
-		}
-
-		if (error == 0) {
-			error = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-		}
-
-		if (error == 0 && options->cwd != NULL) {
-			error = posix_spawn_file_actions_addchdir_np(&actions, options->cwd);
-		}
-
-		/* The command starts with no signal blocked or ignored, SIGPIPE above all. */
-		sigemptyset(&signals);
-		posix_spawnattr_setsigmask(&attributes, &signals);
-		sigfillset(&signals);
-		posix_spawnattr_setsigdefault(&attributes, &signals);
-		posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
-
-		if (error == 0) {
-			php_stream_prepare_stdio_for_child();
-			error = posix_spawn(&pid, options->file, &actions, &attributes, options->args,
-								options->env != NULL ? options->env : environ);
-		}
-
-		posix_spawn_file_actions_destroy(&actions);
-		posix_spawnattr_destroy(&attributes);
-
-		if (error == 0) {
-			exec->watch.pid = pid;
-			exec->watch.on_exit = exec_on_child_exit;
-			libuv_child_watch_start(&exec->watch);
-		} else {
-			error = uv_translate_sys_error(error);
-		}
-	}
-
-	if (stdout_fd != -1) {
-		close(stdout_fd);
-	}
-
-	if (stderr_fd != -1) {
-		close(stderr_fd);
-	}
-
-	return error;
-}
-
-/* }}} */
-#endif
-
-/* {{{ exec_is_running */
-static bool exec_is_running(const async_exec_event_t *exec)
-{
-#ifdef ASYNC_EXEC_POSIX_SPAWN
-	return exec->watch.pid > 0;
-#else
-	return exec->process != NULL;
-#endif
-}
-
-/* }}} */
-
-/* {{{ exec_terminate */
-static void exec_terminate(const async_exec_event_t *exec)
-{
-#ifdef ASYNC_EXEC_POSIX_SPAWN
-#ifdef SYS_pidfd_send_signal
-	/* The pid may belong to another process already when SIGCHLD is ignored. */
-	if (exec->watch.pidfd != -1 &&
-		(syscall(SYS_pidfd_send_signal, exec->watch.pidfd, SIGTERM, NULL, 0) == 0 || errno == ESRCH)) {
-		return;
-	}
-#endif
-	kill(exec->watch.pid, SIGTERM);
-#else
-	uv_process_kill(exec->process, ZEND_ASYNC_SIGTERM);
-#endif
 }
 
 /* }}} */
@@ -4584,7 +4291,7 @@ static bool libuv_exec_start(zend_async_event_t *event)
 
 	async_exec_event_t *exec = (async_exec_event_t *) (event);
 
-	if (!exec_is_running(exec)) {
+	if (exec->process == NULL) {
 		return true;
 	}
 
@@ -4605,8 +4312,8 @@ static bool libuv_exec_stop(zend_async_event_t *event)
 	event->loop_ref_count = 0;
 	ZEND_ASYNC_DECREASE_EVENT_COUNT(event);
 
-	if (exec_is_running(exec)) {
-		exec_terminate(exec);
+	if (exec->process != NULL) {
+		uv_process_kill(exec->process, ZEND_ASYNC_SIGTERM);
 	}
 	return true;
 }
@@ -4643,43 +4350,29 @@ static bool libuv_exec_dispose(zend_async_event_t *event)
 		exec->line_buf_cap = 0;
 	}
 
-	/* The count of the creation, which the exit gives back otherwise */
-	if (!exec->event.terminated) {
-		exec->event.terminated = true;
-		ZEND_ASYNC_DECREASE_EVENT_COUNT(event);
-	}
-
-#ifdef ASYNC_EXEC_POSIX_SPAWN
-	if (exec_is_running(exec)) {
-		exec_terminate(exec);
-		libuv_child_watch_stop(&exec->watch);
-		libuv_reap_in_background(exec->watch.pid);
-		exec->watch.pid = 0;
-	}
-#endif
-
 	if (exec->process != NULL && !uv_is_closing((uv_handle_t *) exec->process)) {
-		exec_terminate(exec);
-#ifndef PHP_WIN32
-		/* libuv does not reap the child of a closed handle. */
-		const pid_t pid = uv_process_get_pid(exec->process);
-#endif
+		uv_process_kill(exec->process, ZEND_ASYNC_SIGTERM);
 		uv_handle_t *handle = (uv_handle_t *) exec->process;
 		exec->process = NULL;
 		// For libuv_close_handle_cb to work correctly.
 		handle->data = handle;
 		uv_close(handle, libuv_close_handle_cb);
-#ifndef PHP_WIN32
-		libuv_reap_in_background(pid);
-#endif
 	}
 
 	if (exec->stdout_pipe != NULL && !uv_is_closing((uv_handle_t *) exec->stdout_pipe)) {
-		exec_close_pipe(exec->stdout_pipe);
+		uv_read_stop((uv_stream_t *) exec->stdout_pipe);
+		uv_handle_t *handle = (uv_handle_t *) exec->stdout_pipe;
+		exec->stdout_pipe->data = NULL;
+		handle->data = handle;
+		uv_close(handle, libuv_close_handle_cb);
 	}
 
 	if (exec->stderr_pipe != NULL && !uv_is_closing((uv_handle_t *) exec->stderr_pipe)) {
-		exec_close_pipe(exec->stderr_pipe);
+		uv_read_stop((uv_stream_t *) exec->stderr_pipe);
+		uv_handle_t *handle = (uv_handle_t *) exec->stderr_pipe;
+		exec->stderr_pipe->data = NULL;
+		handle->data = handle;
+		uv_close(handle, libuv_close_handle_cb);
 	}
 
 	// Free the event itself
@@ -4715,11 +4408,10 @@ static zend_async_exec_event_t *libuv_new_exec_event(zend_async_exec_mode exec_m
 	base->result_buffer = return_buffer;
 	base->std_error = std_error;
 
-#ifndef ASYNC_EXEC_POSIX_SPAWN
 	exec->process = pecalloc(sizeof(uv_process_t), 1, 0);
-	exec->process->data = exec;
-#endif
 	exec->stdout_pipe = pecalloc(sizeof(uv_pipe_t), 1, 0);
+
+	exec->process->data = exec;
 	exec->stdout_pipe->data = exec;
 
 	uv_pipe_init(UVLOOP, exec->stdout_pipe, 0);
@@ -4780,11 +4472,7 @@ static zend_async_exec_event_t *libuv_new_exec_event(zend_async_exec_mode exec_m
 		options->env = (char **) env;
 	}
 
-#ifdef ASYNC_EXEC_POSIX_SPAWN
-	const int result = exec_spawn(exec, options);
-#else
 	const int result = uv_spawn(UVLOOP, exec->process, options);
-#endif
 
 #ifdef PHP_WIN32
 	efree(quoted_cmd);
@@ -4838,7 +4526,7 @@ static int libuv_exec(zend_async_exec_mode exec_mode,
 					  const zend_ulong timeout)
 {
 	zval tmp_return_value, tmp_return_buffer;
-	int exit_code = -1;
+	zend_long first_line_index = 0;
 
 	ZVAL_UNDEF(&tmp_return_value);
 	ZVAL_UNDEF(&tmp_return_buffer);
@@ -4847,15 +4535,14 @@ static int libuv_exec(zend_async_exec_mode exec_mode,
 		ZVAL_BOOL(return_value, false);
 	}
 
+	if (return_buffer != NULL && Z_TYPE_P(return_buffer) == IS_ARRAY) {
+		first_line_index = Z_ARRVAL_P(return_buffer)->nNextFreeElement;
+	}
+
 	zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
 
 	if (UNEXPECTED(coroutine == NULL)) {
 		zend_throw_error(NULL, "Cannot call async_exec() outside of an async context");
-		return -1;
-	}
-
-	ZEND_ASYNC_WAKER_NEW(coroutine);
-	if (UNEXPECTED(EG(exception))) {
 		return -1;
 	}
 
@@ -4869,31 +4556,102 @@ static int libuv_exec(zend_async_exec_mode exec_mode,
 									  env);
 
 	if (UNEXPECTED(exec_event == NULL)) {
-		zend_async_waker_clean(coroutine);
 		return -1;
 	}
 
-	async_exec_event_t *exec = (async_exec_event_t *) exec_event;
-
 	/* Store coroutine for PHPWRITE_CORO in exec_read_cb */
-	exec->coroutine = coroutine;
-	exec->exit_code = &exit_code;
+	((async_exec_event_t *) exec_event)->coroutine = coroutine;
 
-	if (return_buffer != NULL && Z_TYPE_P(return_buffer) == IS_ARRAY) {
-		exec->first_line_index = Z_ARRVAL_P(return_buffer)->nNextFreeElement;
+	ZEND_ASYNC_WAKER_NEW(coroutine);
+	if (UNEXPECTED(EG(exception))) {
+		return -1;
 	}
 
-	/* The waker owns the event: a cancellation or a bailout ends the reading into the variables of
-	 * this call together with the wait. */
-	zend_async_resume_when(coroutine, &exec_event->base, true, zend_async_waker_callback_resolve, NULL);
-
-	if (EXPECTED(EG(exception) == NULL)) {
-		ZEND_ASYNC_SUSPEND();
+	zend_async_resume_when(coroutine, &exec_event->base, false, zend_async_waker_callback_resolve, NULL);
+	if (UNEXPECTED(EG(exception))) {
+		return -1;
 	}
 
+	ZEND_ASYNC_SUSPEND();
 	zend_async_waker_clean(coroutine);
+
+	if (UNEXPECTED(EG(exception))) {
+		return -1;
+	}
+
+	/* Finalize the on-the-fly line parser: flush pending (incomplete) line.
+	 *
+	 * State after the callback:
+	 * - line_buf / line_buf_len: pending data (no '\n' seen yet)
+	 * - EXEC/SYSTEM: result_buffer (tmp_return_buffer) = last completed line
+	 * - EXEC_ARRAY:  result_buffer = array with all completed lines
+	 */
+	const async_exec_event_t *exec_wrapper = (const async_exec_event_t *) exec_event;
+
+	if (exec_mode == ZEND_ASYNC_EXEC_MODE_EXEC || exec_mode == ZEND_ASYNC_EXEC_MODE_SYSTEM) {
+		if (return_value != NULL) {
+			if (exec_wrapper->line_buf_len > 0) {
+				/* Pending is the final line. */
+				const size_t len = exec_strip_trailing_ws(
+					exec_wrapper->line_buf, exec_wrapper->line_buf_len);
+				zval_ptr_dtor(return_value);
+				ZVAL_STRINGL(return_value, exec_wrapper->line_buf, len);
+			} else if (Z_TYPE(tmp_return_buffer) == IS_STRING) {
+				/* No pending — last completed line is the answer. */
+				zval_ptr_dtor(return_value);
+				ZVAL_COPY_VALUE(return_value, &tmp_return_buffer);
+				ZVAL_UNDEF(&tmp_return_buffer);
+			} else {
+				zval_ptr_dtor(return_value);
+				ZVAL_EMPTY_STRING(return_value);
+			}
+		}
+	} else if (exec_mode == ZEND_ASYNC_EXEC_MODE_EXEC_ARRAY) {
+		if (exec_wrapper->line_buf_len > 0) {
+			/* Pending is the final line — add to array and set return_value. */
+			const size_t len = exec_strip_trailing_ws(
+				exec_wrapper->line_buf, exec_wrapper->line_buf_len);
+			if (return_buffer != NULL) {
+				add_next_index_stringl(return_buffer, exec_wrapper->line_buf, len);
+			}
+			if (return_value != NULL) {
+				zval_ptr_dtor(return_value);
+				ZVAL_STRINGL(return_value, exec_wrapper->line_buf, len);
+			}
+		} else if (return_value != NULL) {
+			/* No pending — return_value = the last line added to the array, or "". It is a copy:
+			 * the optimizer relies on a result that nothing else refers to. */
+			zval_ptr_dtor(return_value);
+			if (return_buffer != NULL && Z_TYPE_P(return_buffer) == IS_ARRAY) {
+				const zend_long next_index = Z_ARRVAL_P(return_buffer)->nNextFreeElement;
+				const zval *last = next_index != first_line_index
+						? zend_hash_index_find(Z_ARRVAL_P(return_buffer), next_index - 1)
+						: NULL;
+
+				if (last != NULL && Z_TYPE_P(last) == IS_STRING) {
+					ZVAL_STRINGL(return_value, Z_STRVAL_P(last), Z_STRLEN_P(last));
+				} else {
+					ZVAL_EMPTY_STRING(return_value);
+				}
+			} else {
+				ZVAL_EMPTY_STRING(return_value);
+			}
+		}
+	}
+
 	zval_ptr_dtor(&tmp_return_value);
 	zval_ptr_dtor(&tmp_return_buffer);
+
+	int exit_code = (int) exec_event->exit_code;
+#ifndef PHP_WIN32
+	/* libuv reports exit_status 0 for a child killed by a signal. Without
+	 * TrueAsync exec() and system() return pclose()'s raw wait status, which
+	 * for such a child is the signal number; return the same. */
+	if (exec_event->term_signal != 0) {
+		exit_code = exec_event->term_signal;
+	}
+#endif
+	exec_event->base.dispose(&exec_event->base);
 
 	return exit_code;
 }
