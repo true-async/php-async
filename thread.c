@@ -2175,7 +2175,21 @@ zend_object *async_thread_load_exception(zval *src)
 
 	zval_ptr_dtor(&loaded);
 
-	return async_thread_take_load_error("Failed to load the exception of another thread");
+	/* Its class is unknown here. The transit form still has the name in place of the class, and
+	 * `message` is the first property of every throwable. */
+	const zend_object *shell = Z_OBJ_P(src);
+	const zval *message = &shell->properties_table[0];
+
+	if ((uintptr_t) shell->handlers == 0 || Z_TYPE_P(message) != IS_STRING) {
+		return async_thread_take_load_error("Failed to load the exception of another thread");
+	}
+
+	zend_string *text = zend_strpprintf(
+		0, "%s: %s", ZSTR_VAL((const zend_string *) shell->ce), Z_STRVAL_P(message));
+	zend_object *error = async_thread_take_load_error(ZSTR_VAL(text));
+	zend_string_release(text);
+
+	return error;
 }
 
 zend_object *async_thread_take_load_error(const char *message)

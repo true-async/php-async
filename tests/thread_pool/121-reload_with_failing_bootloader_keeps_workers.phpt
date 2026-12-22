@@ -77,7 +77,7 @@ v1
 exception: RuntimeException, bad code
 v1, closed: false
 %AFatal error: Uncaught ConfigError: DB_HOST is not set in %a
-unknown class: Async\ThreadTransferException, %s
+unknown class: Async\ThreadTransferException, ConfigError: DB_HOST is not set
 v1, closed: false
 exit: Async\ThreadTransferException, ThreadPool worker terminated via exit
 v1, closed: false
@@ -94,7 +94,7 @@ v1
 exception: RuntimeException, bad code
 v1, closed: false
 %AFatal error: Uncaught ConfigError: DB_HOST is not set in %a
-unknown class: Async\ThreadTransferException, %s
+unknown class: Async\ThreadTransferException, ConfigError: DB_HOST is not set
 v1, closed: false
 exit: Async\ThreadTransferException, ThreadPool worker terminated via exit
 v1, closed: false
