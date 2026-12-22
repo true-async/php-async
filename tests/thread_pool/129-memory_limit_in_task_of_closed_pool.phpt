@@ -9,6 +9,7 @@ memory_limit=64M
 --FILE--
 <?php
 
+use Async\ThreadChannel;
 use Async\ThreadPool;
 use function Async\await;
 use function Async\delay;
@@ -52,14 +53,17 @@ echo "-- loading\n";
 $pool = new ThreadPool(1, 16, coroutine: true);
 // Keeps the worker until the queue is filled
 $filled = sys_get_temp_dir() . '/tp129_' . getmypid();
-$pool->submit(static function () use ($filled): void {
+$started = new ThreadChannel(1);
+$pool->submit(static function () use ($started, $filled): void {
+    $started->send(true);
     @trigger_error('unrelated notice');
 
+    // Not usleep(): it would let the worker go on to the queue
     while (!file_exists($filled)) {
-        usleep(1000);
         clearstatcache();
     }
 });
+$started->recv();
 $argument = str_repeat('x', 15 << 20);
 $tasks = [];
 
