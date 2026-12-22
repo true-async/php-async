@@ -45,9 +45,14 @@ final class SharedTable implements \Iterator, \Countable
     /**
      * Allocate the table. The system gives it real memory page by page, as rows are first written.
      *
+     * With $evict an insert into a full table never fails: it deletes an expired row, or else
+     * another one. Rows used lately usually stay, and a new row counts as used from the first
+     * time it is read or written again; still any row may vanish, so what must not, such as a
+     * lock, belongs in a table without it. foreach and cmpset() do not count as use.
+     *
      * @return bool Always true: a failure throws
      */
-    public function create(): bool {}
+    public function create(bool $evict = false): bool {}
 
     /**
      * Write a row. Columns left out keep their value, or are 0, 0.0 and '' in a new row.
@@ -55,7 +60,7 @@ final class SharedTable implements \Iterator, \Countable
      *
      * @param string $key 1 to 63 bytes
      * @param float $ttl Seconds the row lives; 0 for no limit, which also lifts an earlier one
-     * @return bool false when the key is new and the table is full
+     * @return bool false when the key is new and the table is full and does not evict
      * @throws \ValueError when a column does not exist or a string does not fit its column
      */
     public function set(string $key, array $values, float $ttl = 0): bool {}
@@ -63,19 +68,26 @@ final class SharedTable implements \Iterator, \Countable
     /**
      * Write a row only if the key is not there.
      *
-     * @return bool false when the key exists or the table is full
+     * @return bool false when the key exists or the table is full and does not evict
      */
     public function add(string $key, array $values, float $ttl = 0): bool {}
 
     /**
-     * Write columns of an existing row. Its time to live does not change.
+     * Write columns of an existing row.
+     *
+     * @param float|null $ttl Null keeps the time to live, 0 lifts it
      */
-    public function update(string $key, array $values): bool {}
+    public function update(string $key, array $values, ?float $ttl = null): bool {}
 
     /**
      * Write columns of a row only if the expected ones still hold the given values.
+     *
+     * In a table that evicts this does not count as use of the row, nor does renewing its time so;
+     * exists() does.
+     *
+     * @param float|null $ttl Null keeps the time to live, 0 lifts it
      */
-    public function cmpset(string $key, array $expected, array $values): bool {}
+    public function cmpset(string $key, array $expected, array $values, ?float $ttl = null): bool {}
 
     /**
      * The row as an array, or the value of one column. False when the key is not there.
@@ -100,11 +112,12 @@ final class SharedTable implements \Iterator, \Countable
      * Add to a number and return the result. A missing row is created. The time to live of an
      * existing row does not change.
      *
-     * @return int|float|false false when the key is new and the table is full
+     * @param float $ttl Time to live of the row when it is created here; 0 for no limit
+     * @return int|float|false false when the key is new and the table is full and does not evict
      */
-    public function incr(string $key, string $column, int|float $by = 1): int|float|false {}
+    public function incr(string $key, string $column, int|float $by = 1, float $ttl = 0): int|float|false {}
 
-    public function decr(string $key, string $column, int|float $by = 1): int|float|false {}
+    public function decr(string $key, string $column, int|float $by = 1, float $ttl = 0): int|float|false {}
 
     /**
      * Set the time to live of a row, in seconds from now; 0 lifts it.
