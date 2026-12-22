@@ -439,6 +439,32 @@ static zend_object *task_group_create_object(zend_class_entry *ce)
 	return &group->std;
 }
 
+/* Record that the group closes its scope. In a lent scope only the group's own running tasks are
+ * marked: the coroutines of its owner run there too, and the owner did not close it. */
+static void task_group_mark_scope_closed(const async_task_group_t *group, async_scope_t *scope)
+{
+	if (group->scope_object == NULL) {
+		async_scope_mark_closed(&scope->scope);
+		return;
+	}
+
+	zval *zv;
+
+	ZEND_HASH_FOREACH_VAL(&group->tasks, zv)
+	{
+		if (Z_TYPE_P(zv) != IS_PTR) {
+			continue;
+		}
+
+		const task_entry_t *entry = (task_entry_t *) Z_PTR_P(zv);
+
+		if (entry->state == TASK_STATE_RUNNING) {
+			((async_coroutine_t *) ZEND_ASYNC_OBJECT_TO_EVENT(entry->coroutine))->scope_closed = true;
+		}
+	}
+	ZEND_HASH_FOREACH_END();
+}
+
 static void task_group_dtor_object(zend_object *object)
 {
 	async_task_group_t *group = ASYNC_TASK_GROUP_FROM_OBJ(object);
@@ -485,6 +511,9 @@ static void task_group_dtor_object(zend_object *object)
 		// Release the owner pin — from here on, parent-cascade and normal
 		// disposal paths may free the scope.
 		ZEND_ASYNC_SCOPE_CLR_OWNER_PINNED(scope);
+
+		// Also when a failure has cancelled the scope already: its zombies still run.
+		task_group_mark_scope_closed(group, (async_scope_t *) scope);
 
 		// If coroutines are still alive, cancel them.
 		if (false == ZEND_ASYNC_SCOPE_IS_COMPLETELY_DONE(scope)) {
@@ -1740,6 +1769,7 @@ METHOD(cancel)
 			exception = async_new_exception(async_ce_cancellation_exception, "TaskGroup cancelled");
 		}
 
+		task_group_mark_scope_closed(group, group->scope);
 		ZEND_ASYNC_SCOPE_CANCEL(
 				&group->scope->scope, exception, true, ZEND_ASYNC_SCOPE_IS_DISPOSE_SAFELY(&group->scope->scope));
 	}
@@ -1775,6 +1805,7 @@ METHOD(dispose)
 		zend_object *exception = async_new_exception(async_ce_cancellation_exception,
 													 "Scope is being disposed due to TaskGroup disposal");
 
+		task_group_mark_scope_closed(group, group->scope);
 		ZEND_ASYNC_SCOPE_CANCEL(
 				&group->scope->scope, exception, true, ZEND_ASYNC_SCOPE_IS_DISPOSE_SAFELY(&group->scope->scope));
 	}

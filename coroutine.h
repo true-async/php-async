@@ -68,6 +68,19 @@ struct _async_coroutine_s
 	/* Resumed with the exit token by async_coroutine_terminate(): its unwind is not an exit(). */
 	bool terminated;
 
+	/* A cancellation was thrown into the started coroutine. ZEND_COROUTINE_F_CANCELLED does not tell:
+	 * a safe cancellation, which only makes a zombie, sets it too. */
+	bool cancellation_thrown;
+
+	/* Its scope was cancelled or disposed on request while it ran. A zombie without this flag is a
+	 * neighbour of a coroutine that failed: nobody closed its scope, and it still counts as work the
+	 * process waits for. */
+	bool scope_closed;
+
+	/* A zombie the scheduler has told to end because no active coroutine was left: it is told once,
+	 * and terminated if it outlives async.shutdown_grace. */
+	bool orphan_cancelled;
+
 	/* Listed in ASYNC_G(unobserved_exceptions): finished with an exception that waits for await()
 	 * while the handle is kept. */
 	bool exception_unobserved;

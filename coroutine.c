@@ -933,6 +933,16 @@ void async_coroutine_finalize(async_coroutine_t *coroutine)
 			coroutine->background = false;
 			ASYNC_G(background_coroutines)--;
 		}
+
+		if (UNEXPECTED(coroutine->orphan_cancelled)) {
+			coroutine->orphan_cancelled = false;
+			ASYNC_G(orphan_cancelled_count)--;
+
+			// The timer is an event: left armed, it would keep the process waiting for nobody.
+			if (ASYNC_G(orphan_cancelled_count) == 0 && false == ZEND_ASYNC_GRACEFUL_SHUTDOWN) {
+				async_shutdown_timer_stop();
+			}
+		}
 	}
 
 	if (zend_hash_num_elements(&ASYNC_G(coroutines)) == 0) {
@@ -1219,14 +1229,20 @@ bool async_coroutine_cancel(zend_coroutine_t *zend_coroutine,
 	// In safely mode, we don't forcibly terminate the coroutine,
 	// but we do mark it as a Zombie.
 	if (is_safely) {
-		async_scope_mark_coroutine_zombie((async_coroutine_t *) zend_coroutine);
-		ZEND_ASYNC_DECREASE_COROUTINE_COUNT
+		// A zombie has already left the active count: a repeated safe cancellation must not take another one out.
+		if (false == ZEND_COROUTINE_IS_ZOMBIE(zend_coroutine)) {
+			async_scope_mark_coroutine_zombie((async_coroutine_t *) zend_coroutine);
+			ZEND_ASYNC_DECREASE_COROUTINE_COUNT
+		}
+
 		if (transfer_error && error != NULL) {
 			OBJ_RELEASE(error);
 		}
 
 		return true;
 	}
+
+	((async_coroutine_t *) zend_coroutine)->cancellation_thrown = true;
 
 	if (was_cancelled && waker->error != NULL &&
 		instanceof_function(waker->error->ce, ZEND_ASYNC_GET_CE(ZEND_ASYNC_EXCEPTION_CANCELLATION))) {
@@ -1244,7 +1260,8 @@ bool async_coroutine_cancel(zend_coroutine_t *zend_coroutine,
  * Forced termination of coroutines that outlive their cancellation.
  *
  * A coroutine that catches the cancellation in a retry loop never ends, and a
- * graceful shutdown or a scope drain would wait for it forever. Once
+ * graceful shutdown, a scope drain or a process left with only zombies would
+ * wait for it forever. Once
  * async.shutdown_grace runs out, such a coroutine is resumed with the exit
  * token (zend_create_unwind_exit): no catch block can take it, finally blocks
  * are skipped, destructors still run. A cancellation that can be caught cannot
