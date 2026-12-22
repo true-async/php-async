@@ -38,6 +38,7 @@
 #include "zend_map_ptr.h"
 #include "main/SAPI.h"
 #include "main/php_streams.h"
+#include "main/php_network.h"
 #include "zend_constants.h"
 
 ///////////////////////////////////////////////////////////
@@ -2320,10 +2321,24 @@ void async_thread_tsrm_init(void)
  * across threads would be a data race — its buffer/position/refcount are
  * not guarded.
  *
- * PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE keeps request shutdown from closing
- * fd 0/1/2 — other threads/the parent still need them.
+ * php://std* opens a duplicate of fd 0/1/2, except for the first one of a CLI process.
  */
 #ifdef ZTS
+/* The descriptors of the process that all threads use: 0, 1 and 2 */
+#define THREAD_LAST_SHARED_FD 2
+
+/* PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE keeps request shutdown from closing fd 0/1/2: other threads and
+ * the parent still need them. A duplicate belongs to this thread and is closed with its stream. */
+static void async_thread_keep_shared_descriptor(php_stream *stream)
+{
+	php_socket_t fd;
+
+	if (php_stream_cast(stream, PHP_STREAM_AS_FD | PHP_STREAM_CAST_INTERNAL, (void *) &fd, 0) != SUCCESS
+		|| fd <= THREAD_LAST_SHARED_FD) {
+		stream->flags |= PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE;
+	}
+}
+
 static void async_thread_register_file_handles(void)
 {
 	php_stream *s_in  = php_stream_open_wrapper_ex("php://stdin",  "rb", 0, NULL, NULL);
@@ -2337,9 +2352,9 @@ static void async_thread_register_file_handles(void)
 		return;
 	}
 
-	s_in->flags  |= PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE;
-	s_out->flags |= PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE;
-	s_err->flags |= PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE;
+	async_thread_keep_shared_descriptor(s_in);
+	async_thread_keep_shared_descriptor(s_out);
+	async_thread_keep_shared_descriptor(s_err);
 
 	zend_constant ic, oc, ec;
 
