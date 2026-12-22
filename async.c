@@ -1100,6 +1100,7 @@ PHP_FUNCTION(Async_iterate)
 
 		if (cancel_pending) {
 			// Cancel all pending coroutines in the iterator scope
+			async_scope_mark_closed(iterator_scope);
 			ZEND_ASYNC_SCOPE_CANCEL(iterator_scope,
 									async_new_exception(async_ce_cancellation_exception,
 														"Cancellation of pending coroutines after iterator completion"),
@@ -1893,6 +1894,7 @@ PHP_RINIT_FUNCTION(async) /* {{{ */
 	zend_hash_init(&ASYNC_G(coroutines), 128, NULL, NULL, 0);
 	zend_hash_init(&ASYNC_G(unobserved_exceptions), 8, NULL, NULL, 0);
 	ASYNC_G(background_coroutines) = 0;
+	ASYNC_G(orphan_cancelled_count) = 0;
 	ASYNC_G(exit_called) = false;
 	zend_hash_init(&ASYNC_G(deadlock_channels), 8, NULL, NULL, 0);
 	zend_hash_init(&ASYNC_G(thread_channels), 8, NULL, NULL, 0);
