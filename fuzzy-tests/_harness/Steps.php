@@ -1205,14 +1205,14 @@ final class StandardSteps {
 
         // When coroutine "X" disposes a safe scope with a child delaying N ms
         // #132 probe: a safe scope leaves a started child parked in delay() as a
-        // zombie on dispose; its libuv timer keeps the loop alive until it fires.
+        // zombie on dispose. A child that has not started yet is cancelled instead.
         $r->on('/^coroutine "([^"]+)" disposes a safe scope with a child delaying (\S+) ms$/',
             function(Context $ctx, string $coro, string $msExpr) {
                 $ms = (int)$ctx->resolver->resolve($msExpr);
                 $ctx->planAction($coro, function(Context $ctx) use ($coro, $ms) {
                     $ctx->inc("ztimer_attempts_$coro");
                     $scope = \Async\Scope::inherit()->allowZombies();
-                    $scope->spawn(function() use ($ctx, $coro, $ms) {
+                    $child = $scope->spawn(function() use ($ctx, $coro, $ms) {
                         try {
                             \Async\delay($ms);
                             $ctx->inc("ztimer_child_finished_$coro");
@@ -1220,7 +1220,9 @@ final class StandardSteps {
                             $ctx->inc("ztimer_child_cancelled_$coro");
                         }
                     });
-                    \Async\suspend();
+                    while (!$child->isStarted() && !$child->isCompleted()) {
+                        \Async\suspend();
+                    }
                     $scope->dispose();
                     for ($i = 0; $i < 8; $i++) {
                         \Async\delay($ms);
