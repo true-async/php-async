@@ -21,8 +21,14 @@ $zombie = $scope->spawn(function () use ($pair) {
     echo "short write done\n";
 
     try {
-        // Far more than the socket buffers hold. A cancelled write also warns that it is incomplete.
-        @fwrite($pair[0], str_repeat("x", 32 * 1024 * 1024));
+        // Far more than the socket buffers hold, in parts: Windows takes a single send() of any size
+        // while the buffer has room. A cancelled write also warns that it is incomplete.
+        $part = str_repeat("x", 1024 * 1024);
+
+        for ($i = 0; $i < 256; $i++) {
+            @fwrite($pair[0], $part);
+        }
+
         echo "long write done\n";
     } catch (\Async\AsyncCancellation $e) {
         echo $e->getMessage(), "\n";
