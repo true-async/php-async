@@ -53,6 +53,7 @@ static void thread_pool_drain_channel(
 	async_thread_pool_t *pool, async_thread_channel_t *ch, bool reject, zend_object *reject_with);
 
 typedef struct _pool_worker_cancel_s pool_worker_cancel_t;
+typedef struct _pool_task_ctx_s pool_task_ctx_t;
 
 /* What became of a task the worker took off the channel. CANCELLED means the
  * consumer asked for it before the coroutine existed: nothing ran, and the
@@ -73,6 +74,8 @@ static pool_task_spawn_t thread_pool_spawn_task_coroutine(
 	pool_worker_cancel_t *cancel);
 static pool_worker_cancel_t *pool_worker_cancel_create(void);
 static void pool_worker_cancel_destroy(pool_worker_cancel_t *cancel);
+static pool_task_ctx_t *pool_worker_detach_tasks(pool_worker_cancel_t *cancel);
+static void pool_worker_fail_tasks(pool_task_ctx_t *tasks, zend_object *reason);
 /* `entry` is the coroutine serving the state, or POOL_TASK_PREPARING while it
  * does not exist yet. Tracking and binding go together, so that "listed here"
  * and "bound to this worker" stay the same statement. */
@@ -249,7 +252,47 @@ typedef struct {
 	zend_future_shared_state_t *boot;
 	/* Started by reload(): its failed boot costs the pool this worker only */
 	bool replacement;
+
+	/* The task the worker itself is busy with, from the channel until it is settled or handed to a
+	 * coroutine. Kept here for the way out of a bailout. */
+	struct {
+		zend_future_shared_state_t *state;
+		/* NULL for a C task */
+		async_thread_snapshot_t *snapshot;
+		/* The message while it is being loaded, else undefined */
+		zval message;
+		/* Counted in running_count */
+		bool running;
+	} task;
 } thread_pool_worker_ctx_t;
+
+/* The current task no longer runs. Called before it is settled, so an awaiter sees the counters right. */
+static void thread_pool_task_stopped(thread_pool_worker_ctx_t *wc)
+{
+	if (wc->task.running) {
+		wc->task.running = false;
+		zend_atomic_int_dec(&wc->pool->base.running_count);
+		zend_atomic_int_inc(&wc->pool->base.completed_count);
+	}
+}
+
+/* Gives up what the worker holds of the current task. */
+static void thread_pool_task_release(thread_pool_worker_ctx_t *wc)
+{
+	async_thread_snapshot_t *const snapshot = wc->task.snapshot;
+	zend_future_shared_state_t *const state = wc->task.state;
+
+	wc->task.snapshot = NULL;
+	wc->task.state = NULL;
+
+	if (snapshot != NULL) {
+		async_thread_snapshot_destroy(snapshot);
+	}
+
+	if (state != NULL) {
+		async_future_shared_state_delref(state);
+	}
+}
 
 /* The pending exception becomes the answer of the task. It is taken out first: the transfer may
  * have an exception of its own. */
@@ -259,6 +302,13 @@ static void thread_pool_reject_pending(zend_future_shared_state_t *state)
 
 	GC_ADDREF(exception);
 	zend_clear_exception();
+
+	/* The token exit() unwinds with is no exception and cannot be transferred. */
+	if (UNEXPECTED(zend_is_unwind_exit(exception) || zend_is_graceful_exit(exception))) {
+		OBJ_RELEASE(exception);
+		exception = thread_pool_bailout_exception();
+	}
+
 	async_future_shared_state_reject(state, exception);
 	OBJ_RELEASE(exception);
 }
@@ -434,6 +484,9 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 			 * bailout path below is the one built for a dead engine. */
 			if (UNEXPECTED(ZEND_HAS_OOM())) {
 				oom_exit = true;
+				/* Loading a task may have passed the limit, and then nothing has reported it yet. */
+				zend_handle_delayed_oom();
+				zend_clear_exception();
 				zend_bailout();
 			}
 
@@ -481,19 +534,31 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 				}
 			}
 
-			if (!channel->channel.receive(&channel->channel, &task, NULL)) {
+			if (!async_thread_channel_take(channel, &wc->task.message)) {
+				ZVAL_UNDEF(&wc->task.message);
 				break;
 			}
-			ZEND_ASSERT(Z_TYPE(task) == IS_ARRAY);
 
-			const zend_long kind =
-				Z_LVAL_P(zend_hash_index_find(Z_ARRVAL(task), TASK_SLOT_KIND));
-			zend_future_shared_state_t *state =
-				(zend_future_shared_state_t *)(uintptr_t) Z_LVAL_P(
-					zend_hash_index_find(Z_ARRVAL(task), TASK_SLOT_STATE));
+			ZEND_ASSERT(Z_TYPE(wc->task.message) == IS_ARRAY);
+
+			const zend_long kind = Z_LVAL_P(zend_hash_index_find(Z_ARRVAL(wc->task.message), TASK_SLOT_KIND));
+			zend_future_shared_state_t *state = (zend_future_shared_state_t *)(uintptr_t) Z_LVAL_P(
+				zend_hash_index_find(Z_ARRVAL(wc->task.message), TASK_SLOT_STATE));
+
+			wc->task.state = state;
+			wc->task.snapshot = kind == TASK_KIND_CLOSURE
+				? (async_thread_snapshot_t *)(uintptr_t) Z_LVAL_P(
+					zend_hash_index_find(Z_ARRVAL(wc->task.message), TASK_SLOT_PAYLOAD_A))
+				: NULL;
 
 			zend_atomic_int_dec(&pool->base.pending_count);
 			zend_atomic_int_inc(&pool->base.running_count);
+			wc->task.running = true;
+
+			/* The arguments may run an autoloader, and that may end in a fatal error */
+			async_thread_load_zval(&task, &wc->task.message);
+			async_thread_release_transferred_zval(&wc->task.message);
+			ZVAL_UNDEF(&wc->task.message);
 
 			if (kind == TASK_KIND_INTERNAL) {
 				/* C-handler task — payload_a is handler ptr, payload_b is
@@ -517,8 +582,7 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 				 * we pass NULL. Handler completes via return + EG(exception). */
 				handler(NULL, handler_ctx);
 
-				zend_atomic_int_dec(&pool->base.running_count);
-				zend_atomic_int_inc(&pool->base.completed_count);
+				thread_pool_task_stopped(wc);
 
 				if (EG(exception)) {
 					thread_pool_reject_pending(state);
@@ -528,7 +592,7 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 					async_future_shared_state_complete(state, &undef);
 				}
 
-				async_future_shared_state_delref(state);
+				thread_pool_task_release(wc);
 				zval_ptr_dtor(&task);
 				continue;
 			}
@@ -544,15 +608,13 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 			 * task nobody waits for costs a flag read instead of a materialized
 			 * op_array and a copy of every captured value. */
 			if (UNEXPECTED(async_future_shared_state_is_cancel_requested(state))) {
-				zend_atomic_int_dec(&pool->base.running_count);
-				zend_atomic_int_inc(&pool->base.completed_count);
+				thread_pool_task_stopped(wc);
 				/* An argument that failed to load; left pending, it would end the worker */
 				if (UNEXPECTED(EG(exception) != NULL)) {
 					zend_clear_exception();
 				}
 				thread_pool_reject_cancelled(state);
-				async_future_shared_state_delref(state);
-				async_thread_snapshot_destroy(snapshot);
+				thread_pool_task_release(wc);
 				zval_ptr_dtor(&task);
 				continue;
 			}
@@ -566,8 +628,7 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 				worker_cancel = pool_worker_cancel_create();
 
 				if (UNEXPECTED(worker_cancel == NULL)) {
-					zend_atomic_int_dec(&pool->base.running_count);
-					zend_atomic_int_inc(&pool->base.completed_count);
+					thread_pool_task_stopped(wc);
 
 					/* Settled whether or not the reactor left a reason behind:
 					 * a task that leaves here unsettled is an awaiter waiting
@@ -582,8 +643,7 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 						OBJ_RELEASE(failed);
 					}
 
-					async_future_shared_state_delref(state);
-					async_thread_snapshot_destroy(snapshot);
+					thread_pool_task_release(wc);
 					zval_ptr_dtor(&task);
 					continue;
 				}
@@ -601,8 +661,7 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 			async_thread_create_closure(&snapshot->entry, &callable);
 
 			if (UNEXPECTED(EG(exception))) {
-				zend_atomic_int_dec(&pool->base.running_count);
-				zend_atomic_int_inc(&pool->base.completed_count);
+				thread_pool_task_stopped(wc);
 				thread_pool_reject_pending(state);
 				goto task_cleanup;
 			}
@@ -611,8 +670,7 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 			zend_fcall_info_cache fcc;
 
 			if (UNEXPECTED(zend_fcall_info_init(&callable, 0, &fci, &fcc, NULL, NULL) != SUCCESS)) {
-				zend_atomic_int_dec(&pool->base.running_count);
-				zend_atomic_int_inc(&pool->base.completed_count);
+				thread_pool_task_stopped(wc);
 				if (EG(exception)) {
 					thread_pool_reject_pending(state);
 				}
@@ -640,8 +698,7 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 				if (pool_scope == NULL) {
 					pool_scope = ZEND_ASYNC_NEW_SCOPE(ZEND_ASYNC_CURRENT_SCOPE);
 					if (UNEXPECTED(pool_scope == NULL)) {
-						zend_atomic_int_dec(&pool->base.running_count);
-						zend_atomic_int_inc(&pool->base.completed_count);
+						thread_pool_task_stopped(wc);
 						if (EG(exception)) {
 							thread_pool_reject_pending(state);
 						}
@@ -669,6 +726,11 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 						task_active, task_event, worker_cancel);
 
 				if (spawned == POOL_TASK_SPAWNED) {
+					/* The coroutine has them now */
+					wc->task.running = false;
+					wc->task.snapshot = NULL;
+					wc->task.state = NULL;
+
 					if (pool->concurrency > 0) {
 						active_count++;
 					}
@@ -682,8 +744,7 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 					continue;
 				}
 
-				zend_atomic_int_dec(&pool->base.running_count);
-				zend_atomic_int_inc(&pool->base.completed_count);
+				thread_pool_task_stopped(wc);
 
 				if (spawned == POOL_TASK_CANCELLED) {
 					/* Asked for between the read above and the bind: nothing
@@ -708,8 +769,7 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 				worker_coro != NULL ? ZEND_ASYNC_NEW_SCOPE(ZEND_ASYNC_CURRENT_SCOPE) : NULL;
 
 			if (UNEXPECTED(task_scope == NULL)) {
-				zend_atomic_int_dec(&pool->base.running_count);
-				zend_atomic_int_inc(&pool->base.completed_count);
+				thread_pool_task_stopped(wc);
 				if (EG(exception)) {
 					thread_pool_reject_pending(state);
 				}
@@ -725,8 +785,7 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 			if (UNEXPECTED(body == NULL)) {
 				ZEND_ASYNC_SCOPE_CLR_OWNER_PINNED(task_scope);
 				ZEND_ASYNC_SCOPE_RELEASE(task_scope);
-				zend_atomic_int_dec(&pool->base.running_count);
-				zend_atomic_int_inc(&pool->base.completed_count);
+				thread_pool_task_stopped(wc);
 				if (EG(exception)) {
 					thread_pool_reject_pending(state);
 				}
@@ -774,8 +833,7 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 			/* Decrement running and bump completed BEFORE notifying the awaiter
 			 * via complete/reject — otherwise a coroutine waking from await()
 			 * would observe stale running_count and a missing completed bump. */
-			zend_atomic_int_dec(&pool->base.running_count);
-			zend_atomic_int_inc(&pool->base.completed_count);
+			thread_pool_task_stopped(wc);
 
 			if (UNEXPECTED(body_bailed)) {
 				/* Fatal in the body: reject this task and tear the pool down. */
@@ -788,8 +846,7 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 				ZEND_ASYNC_SCOPE_RELEASE(task_scope);
 				zval_ptr_dtor(&callable);
 				zval_ptr_dtor(&retval);
-				async_thread_snapshot_destroy(snapshot);
-				async_future_shared_state_delref(state);
+				thread_pool_task_release(wc);
 				zval_ptr_dtor(&task);
 				break;
 			}
@@ -845,8 +902,7 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 			/* Drop the closure ref and free the snapshot. */
 			zval_ptr_dtor(&callable);
 			zval_ptr_dtor(&retval);
-			async_thread_snapshot_destroy(snapshot);
-			async_future_shared_state_delref(state);
+			thread_pool_task_release(wc);
 			zval_ptr_dtor(&task);
 			continue;
 
@@ -859,8 +915,7 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 			}
 			zval_ptr_dtor(&retval);
 			zval_ptr_dtor(&callable);
-			async_thread_snapshot_destroy(snapshot);
-			async_future_shared_state_delref(state);
+			thread_pool_task_release(wc);
 			zval_ptr_dtor(&task);
 		}
 
@@ -1017,8 +1072,37 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 		 * allocates and is not guarded — take every state off this worker's
 		 * trigger. A state left pointing at it becomes a cross-thread
 		 * use-after-free as soon as its consumer cancels. */
+		pool_task_ctx_t *tasks = pool_worker_detach_tasks(worker_cancel);
 		pool_worker_cancel_destroy(worker_cancel);
 		worker_cancel = NULL;
+
+		if (tasks != NULL || wc->task.state != NULL) {
+			zend_object *reason = thread_pool_bailout_exception();
+			pool_worker_fail_tasks(tasks, reason);
+
+			if (wc->task.state != NULL) {
+				thread_pool_task_stopped(wc);
+				async_future_shared_state_reject(wc->task.state, reason);
+				thread_pool_task_release(wc);
+			}
+
+			OBJ_RELEASE(reason);
+		}
+
+		if (!Z_ISUNDEF(wc->task.message)) {
+			async_thread_release_transferred_zval(&wc->task.message);
+			ZVAL_UNDEF(&wc->task.message);
+		}
+
+		/* The scheduler has done this after a fatal error in a coroutine, not after memory_limit there
+		 * nor when the worker itself failed: the tasks settled above would run on, after their awaiters
+		 * were told of a failure. The worker may have been thrown out of a wait: with its waker left it
+		 * would be cancelled, and queued, like the others. */
+		if (EXPECTED(ZEND_ASYNC_CURRENT_COROUTINE != NULL)) {
+			ZEND_ASYNC_WAKER_DESTROY(ZEND_ASYNC_CURRENT_COROUTINE);
+		}
+
+		start_graceful_shutdown();
 
 		/* A bailout escaped the per-task/bootloader guards (e.g. during the
 		 * scheduler drain). Re-raising zend_bailout() inside the worker fiber
@@ -1090,7 +1174,7 @@ struct _pool_worker_cancel_s {
 	HashTable inflight;
 };
 
-typedef struct {
+struct _pool_task_ctx_s {
 	async_thread_pool_t *pool;
 	/* The task's own scope, borrowed: the coroutine owns it and dispose runs
 	 * while the coroutine is still in it. */
@@ -1102,7 +1186,9 @@ typedef struct {
 	int32_t *active_count;
 	zend_async_trigger_event_t *slot_event;
 	pool_worker_cancel_t *cancel;
-} pool_task_ctx_t;
+	/* Chain of pool_worker_detach_tasks() */
+	pool_task_ctx_t *next;
+};
 
 /* Runs in the worker's loop while the worker itself sleeps in receive(). Cancels
  * every task whose consumer has asked for it. Exceptions are swallowed on
@@ -1246,9 +1332,26 @@ static void pool_snapshot_guard_dispose(zend_async_event_callback_t *callback, z
 static void pool_task_dispose(zend_coroutine_t *coroutine)
 {
 	pool_task_ctx_t *ctx = coroutine->extended_data;
-	if (ctx == NULL) {
+
+	if (UNEXPECTED(ctx == NULL)) {
+		/* Settled by pool_worker_fail_tasks(), so an exception of its own, thrown by a finally block for
+		 * instance, has no awaiter left and is only reported. */
+		zend_object *const exception = coroutine->exception;
+
+		if (exception != NULL) {
+			ZEND_COROUTINE_SET_EXCEPTION_HANDLED(coroutine);
+
+			if (!instanceof_function(exception->ce, async_ce_cancellation_exception)) {
+				GC_ADDREF(exception);
+				zend_exception_error(exception, E_WARNING);
+				/* A __toString() of the user may have thrown. */
+				zend_clear_exception();
+			}
+		}
+
 		return;
 	}
+
 	coroutine->extended_data = NULL;
 
 	zend_atomic_int_dec(&ctx->pool->base.running_count);
@@ -1290,6 +1393,54 @@ static void pool_task_dispose(zend_coroutine_t *coroutine)
 	}
 
 	efree(ctx);
+}
+
+/* Takes the running tasks from a worker that ends in a bailout. Their coroutines are disposed only
+ * after the worker, whose counters, trigger and pool they must not touch then. Allocates nothing.
+ * Returns a chain for pool_worker_fail_tasks(). */
+static pool_task_ctx_t *pool_worker_detach_tasks(pool_worker_cancel_t *cancel)
+{
+	pool_task_ctx_t *tasks = NULL;
+
+	if (cancel == NULL) {
+		return NULL;
+	}
+
+	void *entry;
+
+	ZEND_HASH_FOREACH_PTR(&cancel->inflight, entry) {
+		zend_coroutine_t *coroutine = entry;
+
+		/* The body of a task outside coroutine mode is the worker's own business */
+		if (entry == POOL_TASK_PREPARING || coroutine->extended_dispose != pool_task_dispose) {
+			continue;
+		}
+
+		pool_task_ctx_t *ctx = coroutine->extended_data;
+
+		if (ctx != NULL) {
+			coroutine->extended_data = NULL;
+			ctx->next = tasks;
+			tasks = ctx;
+		}
+	} ZEND_HASH_FOREACH_END();
+
+	return tasks;
+}
+
+/* Settles the tasks of a worker that ended in a bailout with its reason. */
+static void pool_worker_fail_tasks(pool_task_ctx_t *tasks, zend_object *reason)
+{
+	while (tasks != NULL) {
+		pool_task_ctx_t *const ctx = tasks;
+		tasks = ctx->next;
+
+		zend_atomic_int_dec(&ctx->pool->base.running_count);
+		zend_atomic_int_inc(&ctx->pool->base.completed_count);
+		async_future_shared_state_reject(ctx->state, reason);
+		async_future_shared_state_delref(ctx->state);
+		efree(ctx);
+	}
 }
 
 /* Build fcall, spawn a coroutine in the worker's scheduler, attach the
@@ -1433,7 +1584,7 @@ static bool thread_pool_start_worker(
 	/* Capture the cohort channel NOW (on the spawning thread), so the worker
 	 * binds to the current channel even if a later reload swaps it. The worker
 	 * frees this context on exit. */
-	thread_pool_worker_ctx_t *wc = pemalloc(sizeof(*wc), 1);
+	thread_pool_worker_ctx_t *wc = pecalloc(1, sizeof(*wc), 1);
 	wc->pool = pool;
 	wc->boot = boot;
 	wc->replacement = pool->reload_in_progress;
@@ -2009,19 +2160,10 @@ static void thread_pool_drain_channel(
 		}
 		ASYNC_MUTEX_UNLOCK(ch->mutex);
 
-		/* Load task to extract pointers */
-		zval task;
-		async_thread_load_zval(&task, &persistent_task);
-		async_thread_release_transferred_zval(&persistent_task);
-
-		/* An argument of a class this thread does not know. The pointers are there all the same. */
-		if (UNEXPECTED(EG(exception) != NULL)) {
-			zend_clear_exception();
-		}
-
-		/* Branch on kind to free the right payload. Both kinds share
+		/* Read as it lies there: loading the arguments could run an autoloader.
+		 * Branch on kind to free the right payload. Both kinds share
 		 * slot[3] = state_ptr. */
-		const zval *kind_zv = zend_hash_index_find(Z_ARRVAL(task), TASK_SLOT_KIND);
+		const zval *kind_zv = zend_hash_index_find(Z_ARRVAL(persistent_task), TASK_SLOT_KIND);
 		const zend_long kind = (kind_zv != NULL && Z_TYPE_P(kind_zv) == IS_LONG)
 			? Z_LVAL_P(kind_zv) : TASK_KIND_CLOSURE;
 
@@ -2032,7 +2174,7 @@ static void thread_pool_drain_channel(
 		} else {
 			/* Closure task — slot[1] is the snapshot. */
 			const zval *snapshot_zv =
-				zend_hash_index_find(Z_ARRVAL(task), TASK_SLOT_PAYLOAD_A);
+				zend_hash_index_find(Z_ARRVAL(persistent_task), TASK_SLOT_PAYLOAD_A);
 			if (snapshot_zv != NULL && Z_TYPE_P(snapshot_zv) == IS_LONG) {
 				async_thread_snapshot_t *snapshot =
 					(async_thread_snapshot_t *)(uintptr_t) Z_LVAL_P(snapshot_zv);
@@ -2040,7 +2182,7 @@ static void thread_pool_drain_channel(
 			}
 		}
 
-		const zval *state_zv = zend_hash_index_find(Z_ARRVAL(task), TASK_SLOT_STATE);
+		const zval *state_zv = zend_hash_index_find(Z_ARRVAL(persistent_task), TASK_SLOT_STATE);
 		if (state_zv != NULL && Z_TYPE_P(state_zv) == IS_LONG) {
 			zend_future_shared_state_t *state =
 				(zend_future_shared_state_t *)(uintptr_t) Z_LVAL_P(state_zv);
@@ -2057,7 +2199,7 @@ static void thread_pool_drain_channel(
 		}
 
 		zend_atomic_int_dec(&pool->base.pending_count);
-		zval_ptr_dtor(&task);
+		async_thread_release_transferred_zval(&persistent_task);
 	}
 }
 

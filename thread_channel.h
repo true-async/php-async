@@ -91,6 +91,11 @@ void async_thread_channel_close(async_thread_channel_t *ch);
  * serves a thread that is past its last PHP frame. False when the channel is closed or full. */
 bool async_thread_channel_post(async_thread_channel_t *channel, zval *value);
 
+/* Wait for a message and take it unloaded: scalars can be read at once, the rest after
+ * async_thread_load_zval(), which may run an autoloader. The caller owns the message and releases it
+ * with async_thread_release_transferred_zval(). False with an exception when the channel is closed. */
+bool async_thread_channel_take(async_thread_channel_t *channel, zval *message);
+
 /* Close channels created on this thread (releasing the registry ref each).
  * Called at this thread's shutdown so parked workers wake and exit. */
 void async_thread_channel_close_owned(void);
