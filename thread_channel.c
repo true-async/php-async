@@ -72,12 +72,42 @@ static void fire_all_triggers(HashTable *triggers)
 // Per-thread registry of channels created on this thread
 ///////////////////////////////////////////////////////////////////////////////
 
+static zend_always_inline void thread_channel_registry_drop_unused(
+	HashTable *channels, zend_ulong index, async_thread_channel_t *ch)
+{
+	/* Only a holder of a reference can add one, so a count of one stays. */
+	if (zend_atomic_int_load(&ch->ref_count) == 1) {
+		zend_hash_index_del(channels, index);
+		ch->channel.event.dispose(&ch->channel.event);
+	}
+}
+
 /* Channels created on the current thread, holding a ref each. Closed at this
  * thread's shutdown (async_thread_channel_close_owned) so a worker parked on a
  * channel whose owner finished without close() wakes and exits. Thread-local:
  * only the owning thread touches its own ASYNC_G(thread_channels) — no lock. */
 static void thread_channel_registry_add(async_thread_channel_t *ch)
 {
+	HashTable *channels = &ASYNC_G(thread_channels);
+
+	/* The registry alone would keep a channel nobody uses until the thread ends. */
+	if (UNEXPECTED(zend_hash_num_elements(channels) >= ASYNC_G(thread_channels_sweep_at))) {
+		zend_ulong index;
+		async_thread_channel_t *candidate;
+
+		/* A channel in a message of an unused one becomes unused with it. Both directions, so that
+		 * a chain goes in one sweep whether the older channel is inside the newer or around it. */
+		ZEND_HASH_REVERSE_FOREACH_NUM_KEY_PTR(channels, index, candidate) {
+			thread_channel_registry_drop_unused(channels, index, candidate);
+		} ZEND_HASH_FOREACH_END();
+
+		ZEND_HASH_FOREACH_NUM_KEY_PTR(channels, index, candidate) {
+			thread_channel_registry_drop_unused(channels, index, candidate);
+		} ZEND_HASH_FOREACH_END();
+
+		ASYNC_G(thread_channels_sweep_at) = MAX(THREAD_CHANNELS_SWEEP_MIN, 2 * zend_hash_num_elements(channels));
+	}
+
 	async_thread_channel_addref(ch);
 	zend_hash_index_add_ptr(&ASYNC_G(thread_channels), (zend_ulong)(uintptr_t) ch, ch);
 }
@@ -217,6 +247,24 @@ retry:
 	}
 
 	goto retry;
+}
+
+bool async_thread_channel_post(async_thread_channel_t *channel, zval *value)
+{
+	ZEND_ASSERT(!Z_REFCOUNTED_P(value));
+
+	ASYNC_MUTEX_LOCK(channel->mutex);
+	const bool accepted = !ZEND_ASYNC_EVENT_IS_CLOSED(&channel->channel.event)
+		&& circular_buffer_count(&channel->buffer) < (size_t) channel->capacity;
+
+	if (EXPECTED(accepted)) {
+		circular_buffer_push(&channel->buffer, value, false);
+		fire_all_triggers(&channel->receiver_triggers);
+	}
+
+	ASYNC_MUTEX_UNLOCK(channel->mutex);
+
+	return accepted;
 }
 
 static bool thread_channel_send(zend_async_channel_t *channel, zval *value)
@@ -399,7 +447,7 @@ async_thread_channel_t *async_thread_channel_create(int32_t capacity)
 	return ch;
 }
 
-static void thread_channel_destroy(async_thread_channel_t *ch)
+static void thread_channel_free(async_thread_channel_t *ch)
 {
 	/* Close and notify waiters before destroying */
 	if (!ZEND_ASYNC_EVENT_IS_CLOSED(&ch->channel.event)) {
@@ -423,6 +471,27 @@ static void thread_channel_destroy(async_thread_channel_t *ch)
 
 	ASYNC_MUTEX_DESTROY(ch->mutex);
 	pefree(ch, 1);
+}
+
+/* A message in the buffer may hold the last reference to another channel, and so on along a chain of
+ * any length, so they are destroyed one after another, not one inside another. */
+static void thread_channel_destroy(async_thread_channel_t *ch)
+{
+	ch->next_dead = ASYNC_G(dead_channels);
+	ASYNC_G(dead_channels) = ch;
+
+	if (ASYNC_G(destroying_channels)) {
+		return;
+	}
+
+	ASYNC_G(destroying_channels) = true;
+
+	while ((ch = ASYNC_G(dead_channels)) != NULL) {
+		ASYNC_G(dead_channels) = ch->next_dead;
+		thread_channel_free(ch);
+	}
+
+	ASYNC_G(destroying_channels) = false;
 }
 
 void async_thread_channel_addref(async_thread_channel_t *ch)
@@ -488,38 +557,26 @@ static void async_thread_channel_dtor_object(zend_object *object)
 	zend_object_std_dtor(object);
 }
 
+/* The shell in transit and every object loaded from it hold a reference each: one shell, such as a
+ * variable captured by the bootloader of a pool, may be loaded by many threads or by none. */
 static zend_object *async_thread_channel_transfer_obj(
 	zend_object *object, zend_async_thread_transfer_ctx_t *ctx,
 	zend_object_transfer_kind_t kind, zend_object_transfer_default_fn default_fn)
 {
+	async_thread_channel_t *channel = ASYNC_THREAD_CHANNEL_FROM_OBJ(object)->channel;
+
 	if (kind == ZEND_OBJECT_TRANSFER_RELEASE) {
-		/* The shell's channel reference outlives it; dropping one needs the
-		 * channel's event dispose protocol, which is a change of its own. */
+		channel->channel.event.dispose(&channel->channel.event);
 		return NULL;
 	}
 
-	if (kind == ZEND_OBJECT_TRANSFER) {
-		/* Transfer: pemalloc wrapper via default, then copy channel pointer */
-		zend_object *dst = default_fn(object, ctx, sizeof(thread_channel_object_t));
+	/* The size matters to the shell only; a loaded object is made by create_object */
+	zend_object *copy = default_fn(object, ctx, kind == ZEND_OBJECT_TRANSFER ? sizeof(thread_channel_object_t) : 0);
 
-		thread_channel_object_t *src_obj = ASYNC_THREAD_CHANNEL_FROM_OBJ(object);
-		thread_channel_object_t *dst_obj = ASYNC_THREAD_CHANNEL_FROM_OBJ(dst);
+	async_thread_channel_addref(channel);
+	ASYNC_THREAD_CHANNEL_FROM_OBJ(copy)->channel = channel;
 
-		async_thread_channel_addref(src_obj->channel);
-		dst_obj->channel = src_obj->channel;
-
-		return dst;
-	} else {
-		/* Load: create emalloc object via default, then restore channel pointer */
-		zend_object *dst = default_fn(object, ctx, 0);
-
-		thread_channel_object_t *src_obj = ASYNC_THREAD_CHANNEL_FROM_OBJ(object);
-		thread_channel_object_t *dst_obj = ASYNC_THREAD_CHANNEL_FROM_OBJ(dst);
-
-		dst_obj->channel = src_obj->channel;
-
-		return dst;
-	}
+	return copy;
 }
 
 static void async_thread_channel_free_object(zend_object *object)

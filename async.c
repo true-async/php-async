@@ -1765,6 +1765,8 @@ static PHP_GINIT_FUNCTION(async)
 	async_globals->uvloop_wakeup = NULL;
 	async_globals->pid_queue = NULL;
 #endif
+	async_globals->dead_channels = NULL;
+	async_globals->destroying_channels = false;
 }
 
 /* {{{ PHP_GSHUTDOWN_FUNCTION */
@@ -1898,6 +1900,9 @@ PHP_RINIT_FUNCTION(async) /* {{{ */
 	ASYNC_G(exit_called) = false;
 	zend_hash_init(&ASYNC_G(deadlock_channels), 8, NULL, NULL, 0);
 	zend_hash_init(&ASYNC_G(thread_channels), 8, NULL, NULL, 0);
+	ASYNC_G(thread_channels_sweep_at) = THREAD_CHANNELS_SWEEP_MIN;
+	/* A bailout may have left it set */
+	ASYNC_G(destroying_channels) = false;
 
 	ASYNC_G(reactor_started) = false;
 	ASYNC_G(shutdown_timer) = NULL;
