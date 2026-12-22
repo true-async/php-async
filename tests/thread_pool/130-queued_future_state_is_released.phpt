@@ -1,5 +1,5 @@
 --TEST--
-ThreadPool: a FutureState passed to a task that never runs is released with it (LeakSanitizer sees the leak)
+ThreadPool: a FutureState captured by or passed to a task that never runs is released with it (LeakSanitizer sees the leak)
 --SKIPIF--
 <?php
 if (!PHP_ZTS) die('skip ZTS required');
@@ -25,6 +25,10 @@ for ($i = 0; $i < 3; $i++) {
     $tasks[] = $pool->submit(static function (FutureState $state): void { echo "ran\n"; }, new FutureState());
 }
 
+$state = new FutureState();
+$tasks[] = $pool->submit(static function () use ($state): void { echo "ran\n"; });
+unset($state);
+
 $pool->cancel();
 
 foreach ($tasks as $task) {
@@ -36,6 +40,7 @@ foreach ($tasks as $task) {
 }
 ?>
 --EXPECT--
+ThreadPool task was cancelled before execution
 ThreadPool task was cancelled before execution
 ThreadPool task was cancelled before execution
 ThreadPool task was cancelled before execution

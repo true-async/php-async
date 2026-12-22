@@ -302,6 +302,13 @@ static void thread_pool_reject_pending(zend_future_shared_state_t *state)
 
 	GC_ADDREF(exception);
 	zend_clear_exception();
+
+	/* The token exit() unwinds with is no exception and cannot be transferred. */
+	if (UNEXPECTED(zend_is_unwind_exit(exception) || zend_is_graceful_exit(exception))) {
+		OBJ_RELEASE(exception);
+		exception = thread_pool_bailout_exception();
+	}
+
 	async_future_shared_state_reject(state, exception);
 	OBJ_RELEASE(exception);
 }
@@ -477,6 +484,9 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 			 * bailout path below is the one built for a dead engine. */
 			if (UNEXPECTED(ZEND_HAS_OOM())) {
 				oom_exit = true;
+				/* Loading a task may have passed the limit, and then nothing has reported it yet. */
+				zend_handle_delayed_oom();
+				zend_clear_exception();
 				zend_bailout();
 			}
 
@@ -1324,9 +1334,19 @@ static void pool_task_dispose(zend_coroutine_t *coroutine)
 	pool_task_ctx_t *ctx = coroutine->extended_data;
 
 	if (UNEXPECTED(ctx == NULL)) {
-		/* Settled by pool_worker_fail_tasks(): how it ends concerns nobody any more */
-		if (coroutine->exception != NULL) {
+		/* Settled by pool_worker_fail_tasks(), so an exception of its own, thrown by a finally block for
+		 * instance, has no awaiter left and is only reported. */
+		zend_object *const exception = coroutine->exception;
+
+		if (exception != NULL) {
 			ZEND_COROUTINE_SET_EXCEPTION_HANDLED(coroutine);
+
+			if (!instanceof_function(exception->ce, async_ce_cancellation_exception)) {
+				GC_ADDREF(exception);
+				zend_exception_error(exception, E_WARNING);
+				/* An error handler of the user may have thrown */
+				zend_clear_exception();
+			}
 		}
 
 		return;

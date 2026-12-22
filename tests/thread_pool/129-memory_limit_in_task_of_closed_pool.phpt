@@ -1,9 +1,8 @@
 --TEST--
-ThreadPool: a task that exceeds memory_limit while its worker waits for the last tasks of a closed pool
+ThreadPool: memory_limit exceeded by a task of a closed pool, and by a worker that loads a task
 --SKIPIF--
 <?php
 if (!PHP_ZTS) die('skip ZTS required');
-if (getenv('USE_ZEND_ALLOC') === '0') die('skip memory_limit needs the Zend allocator');
 ?>
 --INI--
 memory_limit=64M
@@ -47,6 +46,26 @@ foreach ([0, 2] as $concurrency) {
         delay(5);
     }
 }
+
+echo "-- loading\n";
+$pool = new ThreadPool(1, 16, coroutine: true);
+await($pool->submit(static fn() => @trigger_error('unrelated notice')));
+$argument = str_repeat('x', 15 << 20);
+$tasks = [];
+
+for ($i = 0; $i < 6; $i++) {
+    $tasks[] = $pool->submit(static function (string $argument): void { delay(60000); }, $argument);
+}
+
+foreach ($tasks as $i => $task) {
+    try {
+        $answer = await($task, timeout(10000));
+    } catch (Throwable $e) {
+        $answer = str_contains($e->getMessage(), 'Allowed memory size') ? 'memory_limit' : $e;
+    }
+
+    echo "$i: $answer\n";
+}
 ?>
 --EXPECTREGEX--
-(?!.*(?:Termsig=|still in the queue|deferred coroutines)).*exceeds: memory_limit\nbeside: memory_limit\n-- concurrency 2.*exceeds: memory_limit\nbeside: memory_limit\nqueued: memory_limit
+(?!.*(?:Termsig=|still in the queue|deferred coroutines)).*exceeds: memory_limit\nbeside: memory_limit\n-- concurrency 2.*exceeds: memory_limit\nbeside: memory_limit\nqueued: memory_limit\n.*-- loading\n.*0: memory_limit\n1: memory_limit\n2: memory_limit\n3: memory_limit\n4: memory_limit\n5: memory_limit
