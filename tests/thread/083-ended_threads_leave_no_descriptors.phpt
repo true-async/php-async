@@ -20,7 +20,10 @@ $run = static function (int $threads): int {
         }));
     }
 
-    return count(scandir('/proc/self/fd'));
+    // Only what leads where 0, 1 and 2 lead: libc opens a file of its own while a thread ends
+    $target = static fn(string $fd): string => (string) @readlink("/proc/self/fd/$fd");
+
+    return count(array_intersect(array_map($target, scandir('/proc/self/fd')), array_map($target, ['0', '1', '2'])));
 };
 
 if (($argv[1] ?? '') !== 'child') {
