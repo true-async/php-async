@@ -23,5 +23,5 @@ delay(100);
 
 eval('class Concrete { abstract function missing(); }');
 ?>
---EXPECTF--
-%AFatal error: %sConcrete%smissing%A
+--EXPECTREGEX--
+(?!.*(?:process timed out|Termsig=)).*Fatal error: [^\n]*Concrete[^\n]*missing.*
