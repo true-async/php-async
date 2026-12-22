@@ -1081,11 +1081,8 @@ final class SharedTable implements \Iterator, \Countable
 
     /**
      * @param int $size Rows the table can hold
-     * @param bool $evict An insert into a full table deletes a row that was not read or written
-     *        lately, instead of returning false. Do not keep there what must not vanish, such as a
-     *        lock.
      */
-    public function __construct(int $size, bool $evict = false) {}
+    public function __construct(int $size) {}
 
     /**
      * Declare a column. Only before create().
@@ -1098,9 +1095,14 @@ final class SharedTable implements \Iterator, \Countable
     /**
      * Allocate the table. The system gives it real memory page by page, as rows are first written.
      *
+     * With $evict an insert into a full table never fails: it deletes an expired row, or else
+     * another one. Rows used lately usually stay, and a new row counts as used from its first
+     * read on; still any row may vanish, so what must not, such as a lock, belongs in a table
+     * without it. foreach does not count as use.
+     *
      * @return bool Always true: a failure throws
      */
-    public function create(): bool {}
+    public function create(bool $evict = false): bool {}
 
     /**
      * Write a row. Columns left out keep their value, or are 0, 0.0 and '' in a new row.
@@ -1108,7 +1110,7 @@ final class SharedTable implements \Iterator, \Countable
      *
      * @param string $key 1 to 63 bytes
      * @param float $ttl Seconds the row lives; 0 for no limit, which also lifts an earlier one
-     * @return bool false when the key is new and the table is full
+     * @return bool false when the key is new and the table is full and does not evict
      * @throws \ValueError when a column does not exist or a string does not fit its column
      */
     public function set(string $key, array $values, float $ttl = 0): bool {}
@@ -1116,7 +1118,7 @@ final class SharedTable implements \Iterator, \Countable
     /**
      * Write a row only if the key is not there.
      *
-     * @return bool false when the key exists or the table is full
+     * @return bool false when the key exists or the table is full and does not evict
      */
     public function add(string $key, array $values, float $ttl = 0): bool {}
 
@@ -1158,7 +1160,7 @@ final class SharedTable implements \Iterator, \Countable
      * existing row does not change.
      *
      * @param float $ttl Time to live of the row when it is created here; 0 for no limit
-     * @return int|float|false false when the key is new and the table is full
+     * @return int|float|false false when the key is new and the table is full and does not evict
      */
     public function incr(string $key, string $column, int|float $by = 1, float $ttl = 0): int|float|false {}
 

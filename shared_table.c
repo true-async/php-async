@@ -73,6 +73,8 @@
 #define TABLE_TTL_MAX 9e9
 /* Rows an eviction looks at before it takes one that was read lately */
 #define TABLE_EVICT_TRIES 128
+/* Slices an insert into a table that evicts looks through in vain for expired rows before it evicts */
+#define TABLE_EVICT_SWEEPS 2
 
 typedef struct {
 	/* Of the bucket; used in its first row only */
@@ -271,10 +273,11 @@ static int table_counter_add(zend_atomic_int *counter, int by)
 {
 	int seen = zend_atomic_int_load_ex(counter);
 
-	while (!zend_atomic_int_compare_exchange_ex(counter, &seen, seen + by)) {
+	/* Unsigned: evict_next goes round */
+	while (!zend_atomic_int_compare_exchange_ex(counter, &seen, (int) ((uint32_t) seen + (uint32_t) by))) {
 	}
 
-	return seen + by;
+	return (int) ((uint32_t) seen + (uint32_t) by);
 }
 
 /* False when the counter is at the limit; it never goes past it. */
@@ -439,34 +442,6 @@ static void table_remove(shared_table_t *table, table_row_t *bucket, table_row_t
 	table_counter_add(&table->used_rows, -1);
 }
 
-/* The bounds of the slices stay as they are: too early, which costs one sweep each. */
-static void table_clear(shared_table_t *table)
-{
-	for (uint32_t i = 0; i < table->bucket_count; i++) {
-		table_row_t *bucket = table_row(table, i);
-
-		/* Without the lock, which would take memory for a bucket never used. A row written
-		 * meanwhile is as good as written after. */
-		if (!bucket->used && bucket->next == 0) {
-			continue;
-		}
-
-		table_lock(&bucket->version);
-
-		for (table_row_t *row = bucket; row != NULL;) {
-			table_row_t *next = row->next != 0 ? table_row(table, row->next) : NULL;
-
-			if (row->used) {
-				table_remove(table, bucket, row);
-			}
-
-			row = next;
-		}
-
-		table_unlock(&bucket->version);
-	}
-}
-
 static void table_lower(zend_atomic_int64 *bound, int64_t to)
 {
 	int64_t seen = zend_atomic_int64_load_ex(bound);
@@ -489,8 +464,8 @@ static void table_set_expiry(shared_table_t *table, const table_row_t *bucket, t
 	}
 }
 
-/* Deletes the expired rows of a slice, when it may have any. */
-static uint32_t table_sweep(shared_table_t *table, uint32_t index)
+/* Deletes the expired rows of a slice, when it may have any, or all of its rows. */
+static uint32_t table_sweep(shared_table_t *table, uint32_t index, bool all)
 {
 	table_slice_t *slice = &table->slices[index];
 	const uint32_t begin = index * TABLE_SLICE_BUCKETS;
@@ -500,7 +475,7 @@ static uint32_t table_sweep(shared_table_t *table, uint32_t index)
 
 	table_lock(&slice->version);
 
-	if (zend_atomic_int64_load_ex(&slice->earliest) > (int64_t) zend_hrtime()) {
+	if (!all && zend_atomic_int64_load_ex(&slice->earliest) > (int64_t) zend_hrtime()) {
 		table_unlock(&slice->version);
 		return 0;
 	}
@@ -510,13 +485,18 @@ static uint32_t table_sweep(shared_table_t *table, uint32_t index)
 	for (uint32_t i = begin; i < end; i++) {
 		table_row_t *bucket = table_row(table, i);
 
-		/* Even an empty one: whoever writes to it after this finds `written` reset */
+		/* The lock would take real memory for a bucket nobody ever locked. Whoever locks it after
+		 * this look finds `written` reset, as after the lock below. */
+		if (table_version(&bucket->version) == 0) {
+			continue;
+		}
+
 		table_lock(&bucket->version);
 
 		for (table_row_t *row = bucket; row != NULL;) {
 			table_row_t *next = row->next != 0 ? table_row(table, row->next) : NULL;
 
-			if (row->used && !table_is_alive(row)) {
+			if (row->used && (all || !table_is_alive(row))) {
 				table_remove(table, bucket, row);
 				removed++;
 			} else if (row->used && row->expires != 0) {
@@ -547,8 +527,8 @@ static zend_always_inline void table_mark_recent(const shared_table_t *table, ta
 	}
 }
 
-/* Deletes one row that was not used since the last time this came by. The hand goes round the
- * buckets and is shared by all threads, so each looks at other rows. */
+/* Deletes one row that was not used since the last time this came by, or is expired. The hand goes
+ * round the buckets and is shared by all threads, so each looks at other rows. */
 static bool table_evict(shared_table_t *table)
 {
 	uint32_t tries = 0;
@@ -569,7 +549,7 @@ static bool table_evict(shared_table_t *table)
 				continue;
 			}
 
-			if (!row->recent || ++tries >= TABLE_EVICT_TRIES) {
+			if (!row->recent || !table_is_alive(row) || ++tries >= TABLE_EVICT_TRIES) {
 				table_remove(table, bucket, row);
 				table_unlock(&bucket->version);
 				return true;
@@ -589,14 +569,29 @@ static bool table_make_room(shared_table_t *table)
 {
 	const int64_t now = (int64_t) zend_hrtime();
 	uint32_t index = (uint32_t) zend_atomic_int_load_ex(&table->sweep_start);
+	uint32_t in_vain = 0;
 
 	for (uint32_t i = 0; i < table->slice_count; i++) {
-		if (table_bound(&table->slices[index].earliest) <= now && table_sweep(table, index) > 0) {
-			zend_atomic_int_store_ex(&table->sweep_start, (int) index);
-			return true;
+		if (table_bound(&table->slices[index].earliest) <= now) {
+			/* With a row to evict at hand there is no reason to wait for the sweep of another thread */
+			const bool busy = table->evicts && (table_version(&table->slices[index].version) & 1);
+
+			if (!busy && table_sweep(table, index, false) > 0) {
+				zend_atomic_int_store_ex(&table->sweep_start, (int) index);
+				return true;
+			}
+
+			in_vain++;
 		}
 
 		index = index + 1 < table->slice_count ? index + 1 : 0;
+
+		/* Many bounds may be too early at once, when most rows were renewed. The next inserts go on
+		 * from here. */
+		if (table->evicts && in_vain == TABLE_EVICT_SWEEPS) {
+			zend_atomic_int_store_ex(&table->sweep_start, (int) index);
+			break;
+		}
 	}
 
 	/* Another thread may have made the room */
@@ -1110,10 +1105,8 @@ static bool table_write(shared_table_t *table, zend_string *key, const table_val
 		table_row_t *row = table_find(table, bucket, key, hash, &vacant, &last);
 
 		if (row != NULL) {
+			table_mark_recent(table, row);
 			written = mode != TABLE_ADD && (expected == NULL || table_values_match(expected, row));
-			if (written) {
-				table_mark_recent(table, row);
-			}
 		} else if (mode != TABLE_UPDATE) {
 			row = table_insert(table, key, hash, vacant, last);
 			written = row != NULL;
@@ -1164,12 +1157,9 @@ static bool table_delete(shared_table_t *table, zend_string *key, const table_va
 METHOD(__construct)
 {
 	zend_long size;
-	bool evicts = false;
 
-	ZEND_PARSE_PARAMETERS_START(1, 2)
+	ZEND_PARSE_PARAMETERS_START(1, 1)
 		Z_PARAM_LONG(size)
-		Z_PARAM_OPTIONAL
-		Z_PARAM_BOOL(evicts)
 	ZEND_PARSE_PARAMETERS_END();
 
 	table_object_t *object = TABLE_FROM_OBJ(Z_OBJ_P(ZEND_THIS));
@@ -1201,7 +1191,6 @@ METHOD(__construct)
 	ZEND_ATOMIC_INT_INIT(&table->pool_version, 0);
 	ZEND_ATOMIC_INT_INIT(&table->sweep_start, 0);
 	ZEND_ATOMIC_INT_INIT(&table->evict_next, 0);
-	table->evicts = evicts;
 	memcpy(table->seed, seed, sizeof(seed));
 	table->bucket_count = buckets;
 	table->row_count = buckets * 2;
@@ -1276,7 +1265,12 @@ METHOD(column)
 
 METHOD(create)
 {
-	ZEND_PARSE_PARAMETERS_NONE();
+	bool evicts = false;
+
+	ZEND_PARSE_PARAMETERS_START(0, 1)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_BOOL(evicts)
+	ZEND_PARSE_PARAMETERS_END();
 
 	shared_table_t *table = TABLE_FROM_OBJ(Z_OBJ_P(ZEND_THIS))->table;
 
@@ -1316,6 +1310,7 @@ METHOD(create)
 		ZEND_ATOMIC_INT_INIT(&table->slices[i].version, 0);
 	}
 
+	table->evicts = evicts;
 	table->pool_unused = table->bucket_count;
 	table->memory = memory;
 
@@ -1656,6 +1651,7 @@ METHOD(expire)
 	table_lock(&bucket->version);
 	table_row_t *row = table_find(table, bucket, key, hash, NULL, NULL);
 	if (row != NULL) {
+		table_mark_recent(table, row);
 		table_set_expiry(table, bucket, row, expires);
 	}
 	table_unlock(&bucket->version);
@@ -1700,7 +1696,7 @@ METHOD(purge)
 	zend_long removed = 0;
 
 	for (uint32_t i = 0; i < table->slice_count; i++) {
-		removed += table_sweep(table, i);
+		removed += table_sweep(table, i, false);
 	}
 
 	RETURN_LONG(removed);
@@ -1712,7 +1708,9 @@ METHOD(clear)
 	THIS_CREATED_TABLE(object, table);
 	(void) object;
 
-	table_clear(table);
+	for (uint32_t i = 0; i < table->slice_count; i++) {
+		table_sweep(table, i, true);
+	}
 }
 
 METHOD(count)

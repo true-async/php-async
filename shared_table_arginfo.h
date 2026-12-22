@@ -1,9 +1,8 @@
 /* This is a generated file, edit shared_table.stub.php instead.
- * Stub hash: b978483bdd5b9a908585e21a6c5f6c70b7965f64 */
+ * Stub hash: 32a4daf855e85d338a4e43058d1c1ac401ed332b */
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Async_SharedTable___construct, 0, 0, 1)
 	ZEND_ARG_TYPE_INFO(0, size, IS_LONG, 0)
-	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, evict, _IS_BOOL, 0, "false")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Async_SharedTable_column, 0, 2, _IS_BOOL, 0)
@@ -13,6 +12,7 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Async_SharedTable_column, 
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Async_SharedTable_create, 0, 0, _IS_BOOL, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, evict, _IS_BOOL, 0, "false")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Async_SharedTable_set, 0, 2, _IS_BOOL, 0)
@@ -86,7 +86,8 @@ ZEND_END_ARG_INFO()
 
 #define arginfo_class_Async_SharedTable_rewind arginfo_class_Async_SharedTable_clear
 
-#define arginfo_class_Async_SharedTable_valid arginfo_class_Async_SharedTable_create
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Async_SharedTable_valid, 0, 0, _IS_BOOL, 0)
+ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Async_SharedTable_current, 0, 0, IS_ARRAY, 0)
 ZEND_END_ARG_INFO()

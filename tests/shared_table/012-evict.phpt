@@ -13,9 +13,9 @@ use function Async\await;
 
 function table(int $size): SharedTable
 {
-    $table = new SharedTable($size, evict: true);
+    $table = new SharedTable($size);
     $table->column('n', SharedTable::TYPE_INT);
-    $table->create();
+    $table->create(evict: true);
 
     return $table;
 }
@@ -34,6 +34,19 @@ for ($i = 0; $i < 20000; $i++) {
     $lost += $table->incr('counted'.($i % 100), 'n') !== intdiv($i, 100) + 1;
 }
 var_dump($refused, $lost, count($table), $table->exists('new0'), $table->exists('new19999'));
+
+echo "-- every way to touch a row keeps it\n";
+$table = table(1000);
+$table->set('expire', ['n' => 1], 60);
+$table->set('add', ['n' => 1], 60);
+$table->set('cmpset', ['n' => 1], 60);
+for ($i = 0; $i < 3000; $i++) {
+    $table->set("page$i", [], 60);
+    $table->expire('expire', 60);
+    $table->add('add', ['n' => 2]);
+    $table->cmpset('cmpset', ['n' => 5], ['n' => 2]);
+}
+var_dump($table->get('expire', 'n'), $table->get('add', 'n'), $table->get('cmpset', 'n'));
 
 echo "-- an expired row goes first\n";
 $table = table(64);
@@ -93,6 +106,10 @@ int(0)
 int(1000)
 bool(false)
 bool(true)
+-- every way to touch a row keeps it
+int(1)
+int(1)
+int(1)
 -- an expired row goes first
 int(63)
 -- a table where every row was just read, and one of a single row
