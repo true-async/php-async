@@ -606,7 +606,10 @@ static void coroutine_release_unstarted(async_coroutine_t *coroutine)
 	}
 
 	if (fcall != NULL) {
+		/* A destructor may cancel the coroutine again: an argument that holds the last reference to the
+		 * scope does. What that brings is kept apart from the exception the coroutine has. */
 		zend_object *const exception = coroutine->coroutine.exception;
+		coroutine->coroutine.exception = NULL;
 		coroutine->coroutine.fcall = NULL;
 
 		/* To a cancellation that comes while a destructor waits, the coroutine is a started one. */
@@ -614,10 +617,22 @@ static void coroutine_release_unstarted(async_coroutine_t *coroutine)
 		zend_fcall_release(fcall);
 		coroutine->coroutine.event.flags &= ~ZEND_COROUTINE_F_STARTED;
 
-		/* An argument that held the last reference to the scope has cancelled the coroutine again. */
-		if (UNEXPECTED(error != NULL && coroutine->coroutine.exception != exception)) {
-			OBJ_RELEASE(coroutine->coroutine.exception);
-			coroutine->coroutine.exception = exception;
+		zend_object *const later = coroutine->coroutine.exception;
+		coroutine->coroutine.exception = exception;
+
+		if (UNEXPECTED(later != NULL)) {
+			const bool is_cancellation =
+					instanceof_function(later->ce, ZEND_ASYNC_GET_CE(ZEND_ASYNC_EXCEPTION_CANCELLATION));
+
+			if (is_cancellation && (error != NULL || exception != NULL)) {
+				/* The first cancellation wins. */
+				OBJ_RELEASE(later);
+			} else if (EG(exception) != NULL) {
+				zend_exception_set_previous(EG(exception), later);
+			} else {
+				/* The scope has merged an exception of the destructor into its cancellation. */
+				async_rethrow_exception(later);
+			}
 		}
 	}
 
