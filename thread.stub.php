@@ -40,6 +40,8 @@ namespace Async {
      * Represents a running or completed OS thread.
      * Thread objects are created by spawn_thread() and implement Completable
      * so they can be awaited.
+     *
+     * @not-serializable
      */
     final class Thread implements Completable
     {

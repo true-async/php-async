@@ -1,5 +1,5 @@
 /* This is a generated file, edit async.stub.php instead.
- * Stub hash: 78d8ad6bd782a5a8c973dabea2dc11dd55fcf481 */
+ * Stub hash: b08270be14ab08d4e09cf05811967b1f12e795f9 */
 
 #include "zend_enum.h"
 
@@ -287,7 +287,7 @@ static zend_class_entry *register_class_Async_Timeout(zend_class_entry *class_en
 	zend_class_entry ce, *class_entry;
 
 	INIT_NS_CLASS_ENTRY(ce, "Async", "Timeout", class_Async_Timeout_methods);
-	class_entry = zend_register_internal_class_with_flags(&ce, NULL, ZEND_ACC_FINAL);
+	class_entry = zend_register_internal_class_with_flags(&ce, NULL, ZEND_ACC_FINAL|ZEND_ACC_NOT_SERIALIZABLE);
 	zend_class_implements(class_entry, 1, class_entry_Async_Completable);
 
 	return class_entry;

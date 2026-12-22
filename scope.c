@@ -286,7 +286,7 @@ METHOD(cancel)
 
 	ZEND_PARSE_PARAMETERS_START(0, 1)
 	Z_PARAM_OPTIONAL
-	Z_PARAM_OBJ_OR_NULL(cancellation)
+	Z_PARAM_OBJ_OF_CLASS_OR_NULL(cancellation, async_ce_cancellation_exception)
 	ZEND_PARSE_PARAMETERS_END();
 
 	async_scope_object_t *scope_object = THIS_SCOPE;
@@ -546,7 +546,7 @@ METHOD(awaitAfterCancellation)
 	ZEND_PARSE_PARAMETERS_START(0, 2)
 	Z_PARAM_OPTIONAL
 	Z_PARAM_FUNC_OR_NULL(error_handler_fci, error_handler_fcc)
-	Z_PARAM_OBJ_OR_NULL(cancellation_obj)
+	Z_PARAM_OBJ_OF_CLASS_OR_NULL(cancellation_obj, async_ce_awaitable)
 	ZEND_PARSE_PARAMETERS_END();
 	cancellation_obj = async_armed_cancel_token(cancellation_obj);
 
