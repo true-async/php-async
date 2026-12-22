@@ -1,0 +1,85 @@
+--TEST--
+SharedTable: rows are written, read, changed and deleted
+--FILE--
+<?php
+
+use Async\SharedTable;
+
+$table = new SharedTable(100);
+var_dump($table->column('id', SharedTable::TYPE_INT));
+$table->column('score', SharedTable::TYPE_FLOAT);
+$table->column('name', SharedTable::TYPE_STRING, 8);
+var_dump($table->create());
+
+var_dump($table->getSize(), $table->getMemorySize() >= 100 * 64);
+var_dump($table->set('a', ['id' => 7, 'name' => "x\0y"]));
+var_dump(array_map(static fn ($value) => is_string($value) ? addslashes($value) : $value, $table->get('a')));
+var_dump($table->get('a', 'name') === "x\0y", $table->get('none'), $table->get('none', 'id'));
+
+echo "-- set keeps the columns left out\n";
+$table->set('a', ['score' => 1.5]);
+echo json_encode($table->get('a', 'id')), json_encode($table->get('a', 'score')), "\n";
+
+echo "-- add, update\n";
+var_dump($table->add('a', ['id' => 1]), $table->add('b', ['id' => 2]));
+var_dump($table->update('c', ['id' => 1]), $table->update('b', ['id' => 3]), $table->get('b', 'id'));
+
+echo "-- compare and change\n";
+var_dump($table->cmpset('b', ['id' => 9], ['name' => 'no']), $table->cmpset('b', ['id' => 3, 'name' => ''], ['name' => 'yes']));
+var_dump($table->get('b', 'name'), $table->cmpdel('b', ['name' => 'no']), $table->cmpdel('b', ['name' => 'yes']), $table->exists('b'));
+
+echo "-- numbers\n";
+var_dump($table->incr('n', 'id'), $table->incr('n', 'id', 4), $table->decr('n', 'id', 2));
+var_dump($table->incr('n', 'score', 0.5), $table->decr('n', 'score', 1));
+$table->set('n', ['id' => PHP_INT_MAX]);
+var_dump($table->incr('n', 'id') === PHP_INT_MIN);
+
+echo "-- delete\n";
+var_dump(count($table), $table->getdel('a', 'id'), $table->getdel('a'), $table->del('n'), $table->del('n'), count($table));
+?>
+--EXPECT--
+bool(true)
+bool(true)
+int(100)
+bool(true)
+bool(true)
+array(3) {
+  ["id"]=>
+  int(7)
+  ["score"]=>
+  float(0)
+  ["name"]=>
+  string(4) "x\0y"
+}
+bool(true)
+bool(false)
+bool(false)
+-- set keeps the columns left out
+71.5
+-- add, update
+bool(false)
+bool(true)
+bool(false)
+bool(true)
+int(3)
+-- compare and change
+bool(false)
+bool(true)
+string(3) "yes"
+bool(false)
+bool(true)
+bool(false)
+-- numbers
+int(1)
+int(5)
+int(3)
+float(0.5)
+float(-0.5)
+bool(true)
+-- delete
+int(2)
+int(7)
+bool(false)
+bool(true)
+bool(false)
+int(0)

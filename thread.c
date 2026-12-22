@@ -1376,6 +1376,24 @@ static void thread_release_transferred_hash_table(thread_release_ctx_t *ctx, Has
 	pefree(ht, 1);
 }
 
+/* Whatever TRANSFER put in the C prefix of a shell is reachable only
+ * through the class: free_obj never runs for a shell. Resolved by name
+ * without autoload — a release runs outside a request. */
+static void thread_release_shell_prefix(zend_object *obj, const zend_string *class_name)
+{
+	zend_string *lookup_name = zend_string_init(
+		ZSTR_VAL(class_name), ZSTR_LEN(class_name), 0);
+	zend_class_entry *ce = zend_lookup_class_ex(
+		lookup_name, NULL, ZEND_FETCH_CLASS_NO_AUTOLOAD);
+	zend_string_release(lookup_name);
+
+	if (ce != NULL && ce->default_object_handlers != NULL
+		&& ce->default_object_handlers->transfer_obj != NULL) {
+		ce->default_object_handlers->transfer_obj(
+			obj, NULL, ZEND_OBJECT_TRANSFER_RELEASE, NULL);
+	}
+}
+
 static void thread_release_transferred_object(thread_release_ctx_t *ctx, zend_object *obj)
 {
 	if (!thread_release_first_visit(ctx, obj)) {
@@ -1394,20 +1412,7 @@ static void thread_release_transferred_object(thread_release_ctx_t *ctx, zend_ob
 		obj->properties = NULL;
 	}
 
-	/* Whatever TRANSFER put in the C prefix of this shell is reachable only
-	 * through the class: free_obj never runs for a shell. Resolved by name
-	 * without autoload — a release runs outside a request. */
-	zend_string *lookup_name = zend_string_init(
-		ZSTR_VAL(class_name), ZSTR_LEN(class_name), 0);
-	zend_class_entry *ce = zend_lookup_class_ex(
-		lookup_name, NULL, ZEND_FETCH_CLASS_NO_AUTOLOAD);
-	zend_string_release(lookup_name);
-
-	if (ce != NULL && ce->default_object_handlers != NULL
-		&& ce->default_object_handlers->transfer_obj != NULL) {
-		ce->default_object_handlers->transfer_obj(
-			obj, NULL, ZEND_OBJECT_TRANSFER_RELEASE, NULL);
-	}
+	thread_release_shell_prefix(obj, class_name);
 
 	for (uint32_t i = 0; i < prop_count; i++) {
 		thread_release_transferred_zval(ctx, &obj->properties_table[i]);
@@ -1495,6 +1500,9 @@ static void thread_release_subgraph_obj(zend_object *obj)
 		async_thread_snapshot_destroy((async_thread_snapshot_t *) obj->properties);
 		obj->properties = NULL;
 	}
+
+	thread_release_shell_prefix(obj, class_name);
+
 	for (uint32_t i = 0; i < prop_count; i++) {
 		thread_release_subgraph_zval(&obj->properties_table[i]);
 	}
