@@ -76,21 +76,33 @@ static void fire_all_triggers(HashTable *triggers)
  * thread's shutdown (async_thread_channel_close_owned) so a worker parked on a
  * channel whose owner finished without close() wakes and exits. Thread-local:
  * only the owning thread touches its own ASYNC_G(thread_channels) — no lock. */
+static zend_always_inline void thread_channel_registry_drop_unused(
+	HashTable *channels, zend_ulong index, async_thread_channel_t *ch)
+{
+	/* Only a holder of a reference can add one, so a count of one stays. */
+	if (zend_atomic_int_load(&ch->ref_count) == 1) {
+		zend_hash_index_del(channels, index);
+		ch->channel.event.dispose(&ch->channel.event);
+	}
+}
+
 static void thread_channel_registry_add(async_thread_channel_t *ch)
 {
 	HashTable *channels = &ASYNC_G(thread_channels);
 
-	/* The registry alone would keep a channel nobody uses until the thread ends. Only a holder of a
-	 * reference can add one, so a count of one stays. */
+	/* The registry alone would keep a channel nobody uses until the thread ends. */
 	if (UNEXPECTED(zend_hash_num_elements(channels) >= ASYNC_G(thread_channels_sweep_at))) {
 		zend_ulong index;
-		async_thread_channel_t *unused;
+		async_thread_channel_t *candidate;
 
-		ZEND_HASH_FOREACH_NUM_KEY_PTR(channels, index, unused) {
-			if (zend_atomic_int_load(&unused->ref_count) == 1) {
-				zend_hash_index_del(channels, index);
-				unused->channel.event.dispose(&unused->channel.event);
-			}
+		/* A channel in a message of an unused one becomes unused with it. Both directions, so that
+		 * a chain goes in one sweep whether the older channel is inside the newer or around it. */
+		ZEND_HASH_REVERSE_FOREACH_NUM_KEY_PTR(channels, index, candidate) {
+			thread_channel_registry_drop_unused(channels, index, candidate);
+		} ZEND_HASH_FOREACH_END();
+
+		ZEND_HASH_FOREACH_NUM_KEY_PTR(channels, index, candidate) {
+			thread_channel_registry_drop_unused(channels, index, candidate);
 		} ZEND_HASH_FOREACH_END();
 
 		ASYNC_G(thread_channels_sweep_at) = MAX(THREAD_CHANNELS_SWEEP_MIN, 2 * zend_hash_num_elements(channels));
