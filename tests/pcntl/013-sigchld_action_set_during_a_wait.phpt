@@ -44,8 +44,9 @@ delay(200);
 var_dump(pcntl_waitpid($pid, $status, WNOHANG));
 pcntl_signal(SIGCHLD, SIG_DFL);
 
-// SIG_IGN, set while exec() runs too, waits for the end of exec().
-$exec = spawn(fn () => exec('sleep 0.4'));
+// SIG_IGN, set while exec() runs too, outlives it. Elsewhere exec() uses kqueue, and libuv never
+// reports the exit of a child whose status the kernel threw away.
+$exec = spawn(fn () => PHP_OS_FAMILY === 'Linux' ? exec('sleep 0.4') : null);
 during_a_wait(fn () => pcntl_signal(SIGCHLD, SIG_IGN));
 await($exec);
 [$process, $pid] = start_child(['true']);

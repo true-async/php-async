@@ -13,7 +13,7 @@ use function Async\spawn;
 use function Async\await;
 use function Async\delay;
 
-// The first wait takes SIGCHLD, exec() watches it too, and the first wait then lets it go.
+// One wait begins before exec() and ends during it.
 foreach (['proc_close' => fn ($process, $pid) => proc_close($process), 'pcntl_waitpid' => fn ($process, $pid) => pcntl_waitpid($pid, $status)] as $name => $wait) {
     [$process, $pid] = start_child(['sleep', '0.2']);
     $first = spawn(fn () => $wait($process, $pid));
