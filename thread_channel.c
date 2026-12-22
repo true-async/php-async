@@ -272,25 +272,21 @@ static bool thread_channel_send(zend_async_channel_t *channel, zval *value)
 	return thread_channel_send_ex(channel, value, NULL);
 }
 
-static bool thread_channel_receive(
-	zend_async_channel_t *channel, zval *result, zend_async_event_t *cancellation)
+/* Waits for a message and takes it as it lies in the channel, still in transit form: the caller loads
+ * and releases it. With a NULL `message` only waits. Returns and throws like receive(). */
+static bool thread_channel_take_ex(async_thread_channel_t *ch, zval *message, zend_async_event_t *cancellation)
 {
-	async_thread_channel_t *ch = (async_thread_channel_t *) channel;
 	zend_async_trigger_event_t *trigger = NULL;
-	const bool wait_only = (result == NULL);
+	const bool wait_only = (message == NULL);
 
 retry:
 	ASYNC_MUTEX_LOCK(ch->mutex);
 
 	if (!wait_only && circular_buffer_is_not_empty(&ch->buffer)) {
 		/* Data available — pop and notify waiting senders */
-		zval persistent_zval;
-		circular_buffer_pop(&ch->buffer, &persistent_zval);
+		circular_buffer_pop(&ch->buffer, message);
 		fire_all_triggers(&ch->sender_triggers);
 		ASYNC_MUTEX_UNLOCK(ch->mutex);
-
-		async_thread_load_zval(result, &persistent_zval);
-		async_thread_release_transferred_zval(&persistent_zval);
 
 		if (trigger != NULL) {
 			trigger->base.dispose(&trigger->base);
@@ -392,6 +388,32 @@ retry:
 	}
 
 	goto retry;
+}
+
+bool async_thread_channel_take(async_thread_channel_t *channel, zval *message)
+{
+	return thread_channel_take_ex(channel, message, NULL);
+}
+
+static bool thread_channel_receive(
+	zend_async_channel_t *channel, zval *result, zend_async_event_t *cancellation)
+{
+	async_thread_channel_t *ch = (async_thread_channel_t *) channel;
+
+	if (result == NULL) {
+		return thread_channel_take_ex(ch, NULL, cancellation);
+	}
+
+	zval message;
+
+	if (!thread_channel_take_ex(ch, &message, cancellation)) {
+		return false;
+	}
+
+	async_thread_load_zval(result, &message);
+	async_thread_release_transferred_zval(&message);
+
+	return true;
 }
 
 void async_thread_channel_close(async_thread_channel_t *ch)
