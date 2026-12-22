@@ -71,7 +71,7 @@ struct _async_thread_pool_s {
 	/* Bootloader-failure message (persistent), set once by the first worker
 	 * whose bootloader fails, before it closes the channel. A submit() that
 	 * loses the race against the close reports THIS real reason instead of a
-	 * generic closed-pool error. Guarded by task_channel->mutex. */
+	 * generic closed-pool error. Set under rotation_mutex. */
 	char *bootloader_error;
 
 	/* Those of live_workers that receive from task_channel, the only ones a new

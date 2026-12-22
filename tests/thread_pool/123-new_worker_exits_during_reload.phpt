@@ -12,6 +12,7 @@ use Async\ThreadPool;
 use function Async\await;
 use function Async\delay;
 use function Async\spawn;
+use function Async\timeout;
 
 foreach ([null, static function (): void {}] as $bootloader) {
     $gate = new ThreadChannel(2);
@@ -33,7 +34,16 @@ foreach ([null, static function (): void {}] as $bootloader) {
         delay(10);
     }
 
-    delay(100);
+    // Tasks reach it as soon as the old workers are told to leave.
+    do {
+        $probe = $pool->submit(static fn() => true);
+
+        try {
+            $reached = await($probe, timeout(200));
+        } catch (Throwable) {
+            $reached = false;
+        }
+    } while (!$reached);
 
     try {
         await($pool->submit(static function (): void { exit(0); }));

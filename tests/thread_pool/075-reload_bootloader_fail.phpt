@@ -8,6 +8,7 @@ if (!class_exists('Async\ThreadPool')) die('skip ThreadPool not available');
 --FILE--
 <?php
 
+use Async\ThreadChannel;
 use Async\ThreadPool;
 use function Async\await;
 use function Async\delay;
@@ -15,14 +16,19 @@ use function Async\delay;
 $file = sys_get_temp_dir() . '/tp_reload_bf_' . getmypid();
 @unlink($file);
 
-// Marks the boot, then dies if it is the third or the fifth one.
-$boot = static function () use ($file): void {
+// Marks the boot, then dies if it is the third or the fifth one, the fifth not before it is told to.
+$gate = new ThreadChannel(1);
+$boot = static function () use ($file, $gate): void {
     $handle = fopen($file, 'a');
     flock($handle, LOCK_EX);
     fwrite($handle, 'x');
     fflush($handle);
     $number = fstat($handle)['size'];
     fclose($handle);
+
+    if ($number === 5) {
+        $gate->recv();
+    }
 
     if ($number === 3 || $number === 5) {
         exit(1);
@@ -61,7 +67,9 @@ echo await($pool->submit(static fn() => 'served')), "\n";
 // The second one dies: the pool has a worker less, until the next reload().
 $pool->reload();
 echo "reload returned\n";
-echo $until($marks, 5), " boots, ", $until($pool->getWorkerCount(...), 1), " workers\n";
+$gate->send(true);
+$workers = $until($pool->getWorkerCount(...), 1);
+echo $marks(), " boots, $workers workers\n";
 echo await($pool->submit(static fn() => 'served')), "\n";
 
 $pool->reload();
@@ -69,12 +77,13 @@ echo $until($marks, 7), " boots, ", $until($pool->getWorkerCount(...), 2), " wor
 $pool->close();
 unlink($file);
 ?>
---EXPECT--
+--EXPECTF--
 2 boots
 ThreadPool worker terminated via exit()
 3 boots, 2 workers
 served
 reload returned
+%AWarning: %SThreadPool::reload(): a new worker ended in its bootloader by exit() in %a
 5 boots, 1 workers
 served
 7 boots, 2 workers

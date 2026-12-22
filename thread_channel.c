@@ -392,6 +392,23 @@ void async_thread_channel_close(async_thread_channel_t *ch)
 	ASYNC_MUTEX_UNLOCK(ch->mutex);
 }
 
+void async_thread_channel_move(async_thread_channel_t *from, async_thread_channel_t *to)
+{
+	zval message;
+
+	ASYNC_MUTEX_LOCK(to->mutex);
+
+	while (!ZEND_ASYNC_EVENT_IS_CLOSED(&to->channel.event)
+		&& circular_buffer_count(&to->buffer) < (size_t) to->capacity
+		&& circular_buffer_is_not_empty(&from->buffer)
+		&& circular_buffer_pop(&from->buffer, &message) == SUCCESS) {
+		circular_buffer_push(&to->buffer, &message, false);
+	}
+
+	fire_all_triggers(&to->receiver_triggers);
+	ASYNC_MUTEX_UNLOCK(to->mutex);
+}
+
 static void thread_channel_close(zend_async_channel_t *channel)
 {
 	async_thread_channel_close((async_thread_channel_t *) channel);

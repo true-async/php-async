@@ -120,7 +120,7 @@ reloaded
 Async\ThreadTransferException: ThreadPool worker terminated via exit()
 Async\ThreadTransferException: ThreadPool worker terminated via exit()
 > reloaded
-> Async\AsyncCancellation: ThreadPool task was cancelled before execution
+> v2
 > v2
 > 2 workers, closed: false
 -- every worker exits, then comes bad
