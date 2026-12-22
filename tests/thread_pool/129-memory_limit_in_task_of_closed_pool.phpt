@@ -48,14 +48,26 @@ foreach ([0, 2] as $concurrency) {
 }
 
 echo "-- loading\n";
+// The loaded arguments stay in memory, so a neighbour that is cancelled may exceed the limit once more
 $pool = new ThreadPool(1, 16, coroutine: true);
-await($pool->submit(static fn() => @trigger_error('unrelated notice')));
+// Keeps the worker until the queue is filled
+$filled = sys_get_temp_dir() . '/tp129_' . getmypid();
+$pool->submit(static function () use ($filled): void {
+    @trigger_error('unrelated notice');
+
+    while (!file_exists($filled)) {
+        usleep(1000);
+        clearstatcache();
+    }
+});
 $argument = str_repeat('x', 15 << 20);
 $tasks = [];
 
 for ($i = 0; $i < 6; $i++) {
     $tasks[] = $pool->submit(static function (string $argument): void { delay(60000); }, $argument);
 }
+
+touch($filled);
 
 foreach ($tasks as $i => $task) {
     try {
@@ -66,6 +78,8 @@ foreach ($tasks as $i => $task) {
 
     echo "$i: $answer\n";
 }
+
+unlink($filled);
 ?>
 --EXPECTREGEX--
-(?!.*(?:Termsig=|still in the queue|deferred coroutines)).*exceeds: memory_limit\nbeside: memory_limit\n-- concurrency 2.*exceeds: memory_limit\nbeside: memory_limit\nqueued: memory_limit\n.*-- loading\n.*0: memory_limit\n1: memory_limit\n2: memory_limit\n3: memory_limit\n4: memory_limit\n5: memory_limit
+(?!.*(?:Termsig=|still in the queue|deferred coroutines)).*exceeds: memory_limit\nbeside: memory_limit\n-- concurrency 2.*exceeds: memory_limit\nbeside: memory_limit\nqueued: memory_limit\n.*-- loading\n.*0: memory_limit\n.*1: memory_limit\n.*2: memory_limit\n.*3: memory_limit\n.*4: memory_limit\n.*5: memory_limit.*

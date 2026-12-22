@@ -7,6 +7,7 @@ if (!PHP_ZTS) die('skip ZTS required');
 --FILE--
 <?php
 
+use Async\ThreadChannel;
 use Async\ThreadPool;
 use function Async\await;
 use function Async\delay;
@@ -20,15 +21,20 @@ $pool = new ThreadPool(1, 16, bootloader: static function (): void {
 // A class only this thread knows
 eval('class Unloadable {}');
 
+$started = new ThreadChannel(2);
 $tasks = [
-    'throws' => $pool->submit(static function (): void {
+    'throws' => $pool->submit(static function () use ($started): void {
+        $started->send(true);
+
         try {
             delay(60000);
         } finally {
             throw new RuntimeException('clean-up failed');
         }
     }),
-    'cleans up' => $pool->submit(static function (): void {
+    'cleans up' => $pool->submit(static function () use ($started): void {
+        $started->send(true);
+
         try {
             delay(60000);
         } finally {
@@ -37,9 +43,9 @@ $tasks = [
     }),
 ];
 
-while ($pool->getRunningCount() < 2) {
-    delay(5);
-}
+// Not getRunningCount(): it counts a task before its coroutine has started
+$started->recv();
+$started->recv();
 
 $tasks['loaded'] = $pool->submit(static fn($object) => 'done', new Unloadable());
 

@@ -1344,7 +1344,7 @@ static void pool_task_dispose(zend_coroutine_t *coroutine)
 			if (!instanceof_function(exception->ce, async_ce_cancellation_exception)) {
 				GC_ADDREF(exception);
 				zend_exception_error(exception, E_WARNING);
-				/* An error handler of the user may have thrown */
+				/* A __toString() of the user may have thrown. */
 				zend_clear_exception();
 			}
 		}
