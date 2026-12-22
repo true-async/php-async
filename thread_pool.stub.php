@@ -98,7 +98,8 @@ final class ThreadPool
      * With a bootloader, one fresh worker runs it first, while the old ones go
      * on. If it throws, exits or ends in a fatal error, reload() throws that
      * exception, or an Async\ThreadTransferException, and the old workers stay:
-     * a broken deploy does not stop the pool.
+     * a broken deploy does not stop the pool. If a later one fails, it is reported
+     * to the error log and leaves; the pool has a worker less until the next reload().
      *
      * Must be called from within a coroutine — it suspends until the old
      * cohort has drained.

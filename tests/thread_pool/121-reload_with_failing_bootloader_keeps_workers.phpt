@@ -10,6 +10,7 @@ if (!PHP_ZTS) die('skip ZTS required');
 use Async\ThreadChannel;
 use Async\ThreadPool;
 use function Async\await;
+use function Async\delay;
 
 $file = sys_get_temp_dir() . '/tp_reload_keeps_' . getmypid();
 
@@ -20,6 +21,7 @@ $boot = static function () use ($file, $booted): void {
 
     match ($code) {
         'exception' => throw new RuntimeException('bad code'),
+        'unknown class' => eval('class ConfigError extends Exception {} throw new ConfigError("DB_HOST is not set");'),
         'exit' => exit(1),
         'fatal' => eval('class Broken { abstract function missing(); }'),
         'reference' => (static function (array $argument) {
@@ -40,7 +42,7 @@ foreach ([false, true] as $coroutine) {
     $version = static fn(): string => await($pool->submit(static fn(): string => VERSION));
     echo $version(), "\n";
 
-    foreach (['exception', 'exit', 'fatal', 'reference'] as $code) {
+    foreach (['exception', 'unknown class', 'exit', 'fatal', 'reference'] as $code) {
         file_put_contents($file, $code);
 
         try {
@@ -57,6 +59,11 @@ foreach ([false, true] as $coroutine) {
     $pool->reload();
     $booted->recv();
     $booted->recv();
+
+    for ($i = 0; $i < 500 && $pool->getWorkerCount() !== 2; $i++) {
+        delay(10);
+    }
+
     echo $version(), ', ', $pool->getWorkerCount(), " workers\n";
     $pool->close();
 }
@@ -66,25 +73,35 @@ unlink($file);
 --EXPECTF--
 -- one task at a time
 v1
+%AFatal error: Uncaught RuntimeException: bad code in %a
 exception: RuntimeException, bad code
+v1, closed: false
+%AFatal error: Uncaught ConfigError: DB_HOST is not set in %a
+unknown class: Async\ThreadTransferException, %s
 v1, closed: false
 exit: Async\ThreadTransferException, ThreadPool worker terminated via exit
 v1, closed: false
 %AFatal error: Class Broken %a
-%Afatal: Async\ThreadTransferException, %a
+fatal: Async\ThreadTransferException, %s
 v1, closed: false
+%AFatal error: Uncaught LogicException: bad code with a reference in %a
 reference: LogicException, bad code with a reference
 v1, closed: false
 v2, 2 workers
 -- coroutine mode
 v1
+%AFatal error: Uncaught RuntimeException: bad code in %a
 exception: RuntimeException, bad code
+v1, closed: false
+%AFatal error: Uncaught ConfigError: DB_HOST is not set in %a
+unknown class: Async\ThreadTransferException, %s
 v1, closed: false
 exit: Async\ThreadTransferException, ThreadPool worker terminated via exit
 v1, closed: false
 %AFatal error: Class Broken %a
-%Afatal: Async\ThreadTransferException, %a
+fatal: Async\ThreadTransferException, %s
 v1, closed: false
+%AFatal error: Uncaught LogicException: bad code with a reference in %a
 reference: LogicException, bad code with a reference
 v1, closed: false
 v2, 2 workers

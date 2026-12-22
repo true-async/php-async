@@ -13,47 +13,20 @@ use function Async\await;
 use function Async\delay;
 use function Async\spawn;
 
-// Workers of an earlier pool may still boot, so every pool reads a file of its own.
-$files = [];
-$start = static function (string $code) use (&$files): array {
-    $files[] = $file = sys_get_temp_dir() . '/tp_reload_slow_' . getmypid() . '_' . count($files);
-    $booted = new ThreadChannel(8);
-    $pool = new ThreadPool(2, 4, static function () use ($file, $booted): void {
-        $code = @file_get_contents($file);
+// A pool of two whose workers take their code from the channel: a boot lasts until there is some.
+$start = static function (): array {
+    $code = new ThreadChannel(8);
+    $pool = new ThreadPool(2, 4, static function () use ($code): void {
+        define('VERSION', $code->recv());
 
-        if ($code === false) {
-            $booted->send(true);
-            return;
-        }
-
-        usleep(300_000);
-
-        if ($code === 'bad') {
+        if (VERSION === 'bad') {
             throw new RuntimeException('bad code');
         }
     });
-    $booted->recv();
-    $booted->recv();
-    file_put_contents($file, $code);
+    $code->send('v1');
+    $code->send('v1');
 
-    return [$pool, spawn(static function () use ($pool): string {
-        try {
-            $pool->reload();
-
-            return 'reloaded';
-        } catch (Throwable $e) {
-            return get_class($e) . ': ' . $e->getMessage();
-        }
-    })];
-};
-
-// A thread leaves the count a moment after its last task.
-$workers = static function (ThreadPool $pool, int $expected): int {
-    for ($i = 0; $i < 500 && $pool->getWorkerCount() !== $expected; $i++) {
-        delay(10);
-    }
-
-    return $pool->getWorkerCount();
+    return [$pool, $code];
 };
 
 $answer = static function (callable $wait): string {
@@ -64,77 +37,97 @@ $answer = static function (callable $wait): string {
     }
 };
 
+$until = static function (callable $value, int $expected): int {
+    for ($i = 0; $i < 1000 && $value() !== $expected; $i++) {
+        delay(10);
+    }
+
+    return $value();
+};
+
+$reload = static function (ThreadPool $pool) use ($answer): string {
+    return $answer(static function () use ($pool): string {
+        $pool->reload();
+
+        return 'reloaded';
+    });
+};
+
 echo "-- cancelled\n";
-[$pool, $reload] = $start('good');
-delay(100);
-$reload->cancel();
-echo strtok($answer(static fn() => await($reload)), ':'), "\n";
-echo await($pool->submit(static fn() => 'old workers serve')), "\n";
-$pool->reload();
-echo await($pool->submit(static fn() => 'new workers serve')), ', ';
-echo $workers($pool, 2), " workers\n";
+[$pool, $code] = $start();
+$until($code->count(...), 0);
+$cancelled = spawn($reload, $pool);
+$until($pool->getWorkerCount(...), 3);
+$cancelled->cancel();
+echo strtok($answer(static fn() => await($cancelled)), ':'), "\n";
+echo await($pool->submit(static fn() => VERSION)), "\n";
+$code->send('late');
+echo $until($pool->getWorkerCount(...), 2), " workers\n";
+
+for ($i = 0; $i < 2; $i++) {
+    $code->send('v2');
+}
+
+echo $reload($pool), "\n";
+echo await($pool->submit(static fn() => VERSION)), ', ', $until($pool->getWorkerCount(...), 2), " workers\n";
 $pool->close();
 
 echo "-- closed\n";
-[$pool, $reload] = $start('good');
-delay(100);
+[$pool, $code] = $start();
+$until($code->count(...), 0);
+$closed = spawn($reload, $pool);
+$until($pool->getWorkerCount(...), 3);
 $pool->close();
-echo await($reload), "\n";
-echo $workers($pool, 0), " workers\n";
+$code->send('v2');
+echo await($closed), "\n";
+echo $until($pool->getWorkerCount(...), 0), " workers\n";
 
-$leave = static function (ThreadPool $pool): array {
-    $exits = [];
+foreach (['v2', 'bad'] as $new) {
+    echo "-- every worker exits, then comes $new\n";
+    [$pool, $code] = $start();
+    $until($code->count(...), 0);
+    $reloading = spawn($reload, $pool);
+    $until($pool->getWorkerCount(...), 3);
 
     for ($i = 0; $i < 2; $i++) {
-        $exits[] = $pool->submit(static function (): void {
-            usleep(100_000);
-            exit(0);
-        });
+        echo $answer(static fn() => await($pool->submit(static function (): void { exit(0); }))), "\n";
     }
 
-    $left = $pool->submit(static fn() => 'served');
-
-    return [$exits, $left];
-};
-
-foreach (['good', 'bad'] as $code) {
-    echo "-- every worker exits, $code code\n";
-    [$pool, $reload] = $start($code);
-    delay(50);
-    [$exits, $left] = $leave($pool);
-
-    foreach ($exits as $exit) {
-        echo $answer(static fn() => await($exit)), "\n";
-    }
-
-    echo await($reload), "\n";
-    echo $answer(static fn() => await($left)), "\n";
-    echo $answer(static fn() => await($pool->submit(static fn() => 'served'))), "\n";
-    echo $workers($pool, $code === 'good' ? 2 : 0), ' workers, closed: ', var_export($pool->isClosed(), true), "\n";
+    $until($pool->getWorkerCount(...), 1);
+    $left = $pool->submit(static fn() => VERSION);
+    $code->send($new);
+    $code->send($new);
+    $outcome = await($reloading);
+    echo "> $outcome\n";
+    echo '> ', $answer(static fn() => await($left)), "\n";
+    echo '> ', $answer(static fn() => await($pool->submit(static fn() => VERSION))), "\n";
+    echo '> ', $until($pool->getWorkerCount(...), $new === 'bad' ? 0 : 2), ' workers, closed: ',
+        var_export($pool->isClosed(), true), "\n";
     $pool->close();
 }
-
-array_map(unlink(...), $files);
 ?>
---EXPECT--
+--EXPECTF--
 -- cancelled
 Async\AsyncCancellation
-old workers serve
-new workers serve, 2 workers
+v1
+2 workers
+reloaded
+v2, 2 workers
 -- closed
 reloaded
 0 workers
--- every worker exits, good code
+-- every worker exits, then comes v2
 Async\ThreadTransferException: ThreadPool worker terminated via exit()
 Async\ThreadTransferException: ThreadPool worker terminated via exit()
-reloaded
-Async\AsyncCancellation: ThreadPool task was cancelled before execution
-served
-2 workers, closed: false
--- every worker exits, bad code
+> reloaded
+> Async\AsyncCancellation: ThreadPool task was cancelled before execution
+> v2
+> 2 workers, closed: false
+-- every worker exits, then comes bad
 Async\ThreadTransferException: ThreadPool worker terminated via exit()
 Async\ThreadTransferException: ThreadPool worker terminated via exit()
-RuntimeException: bad code
-Async\AsyncCancellation: ThreadPool task was cancelled before execution
-Async\ThreadPoolException: ThreadPool is closed
-0 workers, closed: true
+%AFatal error: Uncaught RuntimeException: bad code in %a
+> RuntimeException: bad code
+> Async\AsyncCancellation: ThreadPool task was cancelled before execution
+> Async\ThreadPoolException: ThreadPool is closed
+> 0 workers, closed: true

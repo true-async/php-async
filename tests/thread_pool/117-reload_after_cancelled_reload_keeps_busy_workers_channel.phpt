@@ -38,7 +38,7 @@ delay(50);
 
 // It does not wait for the workers the first one left busy.
 await(spawn($reload));
-echo "second reload is over\n";
+echo "second reload is over, ", $pool->getRunningCount(), " tasks still run\n";
 
 // Enough channels for the thread to drop the ones only it still knows.
 for ($i = 0; $i < 300; $i++) {
@@ -56,7 +56,7 @@ echo "end\n";
 ?>
 --EXPECT--
 reload cancelled
-second reload is over
+second reload is over, 2 tasks still run
 task done
 task done
 end

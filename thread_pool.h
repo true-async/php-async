@@ -92,6 +92,9 @@ struct _async_thread_pool_s {
 	async_thread_channel_t *reload_notify;
 	async_thread_channel_t *reload_old;
 
+	/* A reload() is at work: workers are to come, so none that leaves is the last. */
+	bool rotating;
+
 	/* While reload() tries the bootloader: the channel that is to replace
 	 * task_channel, and the live workers bound to it. */
 	async_thread_channel_t *next_channel;
