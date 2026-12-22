@@ -31,8 +31,11 @@ final class SharedTable implements \Iterator, \Countable
 
     /**
      * @param int $size Rows the table can hold
+     * @param bool $evict An insert into a full table deletes a row that was not read or written
+     *        lately, instead of returning false. Do not keep there what must not vanish, such as a
+     *        lock.
      */
-    public function __construct(int $size) {}
+    public function __construct(int $size, bool $evict = false) {}
 
     /**
      * Declare a column. Only before create().
@@ -68,14 +71,18 @@ final class SharedTable implements \Iterator, \Countable
     public function add(string $key, array $values, float $ttl = 0): bool {}
 
     /**
-     * Write columns of an existing row. Its time to live does not change.
+     * Write columns of an existing row.
+     *
+     * @param float|null $ttl Null keeps the time to live, 0 lifts it
      */
-    public function update(string $key, array $values): bool {}
+    public function update(string $key, array $values, ?float $ttl = null): bool {}
 
     /**
      * Write columns of a row only if the expected ones still hold the given values.
+     *
+     * @param float|null $ttl Null keeps the time to live, 0 lifts it
      */
-    public function cmpset(string $key, array $expected, array $values): bool {}
+    public function cmpset(string $key, array $expected, array $values, ?float $ttl = null): bool {}
 
     /**
      * The row as an array, or the value of one column. False when the key is not there.
@@ -100,11 +107,12 @@ final class SharedTable implements \Iterator, \Countable
      * Add to a number and return the result. A missing row is created. The time to live of an
      * existing row does not change.
      *
+     * @param float $ttl Time to live of the row when it is created here; 0 for no limit
      * @return int|float|false false when the key is new and the table is full
      */
-    public function incr(string $key, string $column, int|float $by = 1): int|float|false {}
+    public function incr(string $key, string $column, int|float $by = 1, float $ttl = 0): int|float|false {}
 
-    public function decr(string $key, string $column, int|float $by = 1): int|float|false {}
+    public function decr(string $key, string $column, int|float $by = 1, float $ttl = 0): int|float|false {}
 
     /**
      * Set the time to live of a row, in seconds from now; 0 lifts it.

@@ -44,8 +44,9 @@
  * version of the whole bucket. An odd version is a writer at work; every write ends with a new
  * even one.
  *
- * A reader takes no lock and writes nothing shared: it copies the row and keeps the copy only if
- * the version is even and did not change meanwhile. What it reads in between may be torn or may
+ * A reader takes no lock and writes nothing it would wait for: it copies the row and keeps the copy only if
+ * the version is even and did not change meanwhile. In a table that evicts it also marks the row
+ * as read, once until an eviction takes the mark away. What it reads in between may be torn or may
  * belong to a row that moved to another bucket, so it follows no pointer, bounds every index
  * and length, and trusts nothing before the version is confirmed. Rows are never given back to
  * the system, so there is nothing to fall into.
@@ -70,6 +71,8 @@
 #define TABLE_NEVER INT64_MAX
 /* Seconds; as nanoseconds on top of the clock they still fit int64_t */
 #define TABLE_TTL_MAX 9e9
+/* Rows an eviction looks at before it takes one that was read lately */
+#define TABLE_EVICT_TRIES 128
 
 typedef struct {
 	/* Of the bucket; used in its first row only */
@@ -79,7 +82,9 @@ typedef struct {
 	uint32_t hash;
 	bool used;
 	uint8_t key_len;
-	char key[TABLE_KEY_MAX + 3];
+	/* Read or written since an eviction last came by; a hint, set without the lock */
+	volatile uint8_t recent;
+	char key[TABLE_KEY_MAX + 2];
 	/* zend_hrtime() at which the row expires, 0 for never */
 	uint64_t expires;
 	/* Aligned to 8 bytes, as every column in it */
@@ -106,6 +111,7 @@ typedef struct {
 } table_slice_t;
 
 typedef struct {
+	bool evicts;
 	uint32_t max_rows;
 	uint32_t bucket_count;
 	uint32_t row_count;
@@ -130,6 +136,7 @@ typedef struct {
 	uint32_t pool_free;   /* rows given back, linked by next; 0 for none */
 	uint32_t pool_unused; /* rows from here on were never taken */
 	zend_atomic_int sweep_start; /* slice to look at first */
+	zend_atomic_int evict_next;  /* bucket for the next eviction to look at, modulo their number */
 } shared_table_t;
 
 /* The place of one foreach */
@@ -432,14 +439,13 @@ static void table_remove(shared_table_t *table, table_row_t *bucket, table_row_t
 	table_counter_add(&table->used_rows, -1);
 }
 
-static uint32_t table_purge(shared_table_t *table, bool expired_only)
+/* The bounds of the slices stay as they are: too early, which costs one sweep each. */
+static void table_clear(shared_table_t *table)
 {
-	uint32_t removed = 0;
-
 	for (uint32_t i = 0; i < table->bucket_count; i++) {
 		table_row_t *bucket = table_row(table, i);
 
-		/* Without the lock: a bucket never used is not worth taking it, and a row written
+		/* Without the lock, which would take memory for a bucket never used. A row written
 		 * meanwhile is as good as written after. */
 		if (!bucket->used && bucket->next == 0) {
 			continue;
@@ -450,9 +456,8 @@ static uint32_t table_purge(shared_table_t *table, bool expired_only)
 		for (table_row_t *row = bucket; row != NULL;) {
 			table_row_t *next = row->next != 0 ? table_row(table, row->next) : NULL;
 
-			if (row->used && !(expired_only && table_is_alive(row))) {
+			if (row->used) {
 				table_remove(table, bucket, row);
-				removed++;
 			}
 
 			row = next;
@@ -460,8 +465,6 @@ static uint32_t table_purge(shared_table_t *table, bool expired_only)
 
 		table_unlock(&bucket->version);
 	}
-
-	return removed;
 }
 
 static void table_lower(zend_atomic_int64 *bound, int64_t to)
@@ -486,7 +489,7 @@ static void table_set_expiry(shared_table_t *table, const table_row_t *bucket, t
 	}
 }
 
-/* Deletes the expired rows of a slice, unless another thread has just done it. */
+/* Deletes the expired rows of a slice, when it may have any. */
 static uint32_t table_sweep(shared_table_t *table, uint32_t index)
 {
 	table_slice_t *slice = &table->slices[index];
@@ -536,6 +539,51 @@ static uint32_t table_sweep(shared_table_t *table, uint32_t index)
 	return removed;
 }
 
+static zend_always_inline void table_mark_recent(const shared_table_t *table, table_row_t *row)
+{
+	/* Looked at first: a write would take the cache line from the other readers of the row */
+	if (table->evicts && !row->recent) {
+		row->recent = 1;
+	}
+}
+
+/* Deletes one row that was not used since the last time this came by. The hand goes round the
+ * buckets and is shared by all threads, so each looks at other rows. */
+static bool table_evict(shared_table_t *table)
+{
+	uint32_t tries = 0;
+
+	/* Every bucket is met within one round, and a full table has a row in some of them */
+	for (uint32_t i = 0; i < table->bucket_count; i++) {
+		const uint32_t index = (uint32_t) table_counter_add(&table->evict_next, 1) & (table->bucket_count - 1);
+		table_row_t *bucket = table_row(table, index);
+
+		if (!bucket->used && bucket->next == 0) {
+			continue;
+		}
+
+		table_lock(&bucket->version);
+
+		for (table_row_t *row = bucket; row != NULL; row = row->next != 0 ? table_row(table, row->next) : NULL) {
+			if (!row->used) {
+				continue;
+			}
+
+			if (!row->recent || ++tries >= TABLE_EVICT_TRIES) {
+				table_remove(table, bucket, row);
+				table_unlock(&bucket->version);
+				return true;
+			}
+
+			row->recent = 0;
+		}
+
+		table_unlock(&bucket->version);
+	}
+
+	return false;
+}
+
 /* For an insert that found the table full. True when it is worth another try. */
 static bool table_make_room(shared_table_t *table)
 {
@@ -552,7 +600,20 @@ static bool table_make_room(shared_table_t *table)
 	}
 
 	/* Another thread may have made the room */
-	return (uint32_t) zend_atomic_int_load_ex(&table->used_rows) < table->max_rows;
+	if ((uint32_t) zend_atomic_int_load_ex(&table->used_rows) < table->max_rows) {
+		return true;
+	}
+
+	if (!table->evicts) {
+		return false;
+	}
+
+	/* A round that found only recent rows took their marks away */
+	if (!table_evict(table)) {
+		table_evict(table);
+	}
+
+	return true;
 }
 
 /* Under the lock of the bucket. NULL when the table is full. */
@@ -591,6 +652,7 @@ static table_row_t *table_insert(shared_table_t *table, const zend_string *key, 
 		memset(row->data + column->offset, 0, column->type == TABLE_TYPE_STRING ? sizeof(uint32_t) : sizeof(double));
 	}
 	row->expires = 0;
+	row->recent = 0;
 	row->used = true;
 
 	return row;
@@ -721,6 +783,9 @@ static bool table_check_key(const zend_string *key)
 	zend_argument_value_error(1, "must be between 1 and %d bytes long", TABLE_KEY_MAX);
 	return false;
 }
+
+/* Of table_write(): the row keeps its time to live, or has none when it is new */
+#define TABLE_KEEP_EXPIRY UINT64_MAX
 
 /* 0 for no limit. False with an exception. */
 static bool table_expiry(double ttl, uint32_t arg_num, uint64_t *expires)
@@ -967,7 +1032,7 @@ static bool table_read(const shared_table_t *table, zend_string *key, const tabl
 			continue;
 		}
 
-		const table_row_t *row = bucket;
+		table_row_t *row = bucket;
 		bool found = false;
 
 		/* A chain read while it changes may lead anywhere in the table, in a circle too */
@@ -996,14 +1061,19 @@ static bool table_read(const shared_table_t *table, zend_string *key, const tabl
 		table_read_fence();
 
 		if (EXPECTED(table_version(&bucket->version) == version)) {
+			if (found) {
+				table_mark_recent(table, row);
+			}
+
 			return found;
 		}
 	}
 
 	/* Writers follow each other too closely: wait in line with them */
 	table_lock(&bucket->version);
-	const table_row_t *row = table_find(table, bucket, key, hash, NULL, NULL);
+	table_row_t *row = table_find(table, bucket, key, hash, NULL, NULL);
 	if (row != NULL) {
+		table_mark_recent(table, row);
 		if (to != NULL) {
 			table_copy_row(table, column, to, row);
 		}
@@ -1023,7 +1093,7 @@ static bool table_read(const shared_table_t *table, zend_string *key, const tabl
 typedef enum {
 	TABLE_SET,    /* insert or write */
 	TABLE_ADD,    /* insert only */
-	TABLE_UPDATE, /* write only, and keep the time to live */
+	TABLE_UPDATE, /* write only */
 } table_write_mode_t;
 
 static bool table_write(shared_table_t *table, zend_string *key, const table_values_t *values,
@@ -1041,6 +1111,9 @@ static bool table_write(shared_table_t *table, zend_string *key, const table_val
 
 		if (row != NULL) {
 			written = mode != TABLE_ADD && (expected == NULL || table_values_match(expected, row));
+			if (written) {
+				table_mark_recent(table, row);
+			}
 		} else if (mode != TABLE_UPDATE) {
 			row = table_insert(table, key, hash, vacant, last);
 			written = row != NULL;
@@ -1049,7 +1122,7 @@ static bool table_write(shared_table_t *table, zend_string *key, const table_val
 
 		if (written) {
 			table_values_write(values, row);
-			if (mode != TABLE_UPDATE) {
+			if (expires != TABLE_KEEP_EXPIRY) {
 				table_set_expiry(table, bucket, row, expires);
 			}
 		}
@@ -1091,9 +1164,12 @@ static bool table_delete(shared_table_t *table, zend_string *key, const table_va
 METHOD(__construct)
 {
 	zend_long size;
+	bool evicts = false;
 
-	ZEND_PARSE_PARAMETERS_START(1, 1)
+	ZEND_PARSE_PARAMETERS_START(1, 2)
 		Z_PARAM_LONG(size)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_BOOL(evicts)
 	ZEND_PARSE_PARAMETERS_END();
 
 	table_object_t *object = TABLE_FROM_OBJ(Z_OBJ_P(ZEND_THIS));
@@ -1124,6 +1200,8 @@ METHOD(__construct)
 	ZEND_ATOMIC_INT_INIT(&table->used_rows, 0);
 	ZEND_ATOMIC_INT_INIT(&table->pool_version, 0);
 	ZEND_ATOMIC_INT_INIT(&table->sweep_start, 0);
+	ZEND_ATOMIC_INT_INIT(&table->evict_next, 0);
+	table->evicts = evicts;
 	memcpy(table->seed, seed, sizeof(seed));
 	table->bucket_count = buckets;
 	table->row_count = buckets * 2;
@@ -1249,12 +1327,13 @@ static void table_write_method(INTERNAL_FUNCTION_PARAMETERS, table_write_mode_t 
 	zend_string *key;
 	HashTable *array;
 	double ttl = 0;
+	bool keep_ttl = mode == TABLE_UPDATE;
 
-	ZEND_PARSE_PARAMETERS_START(2, mode == TABLE_UPDATE ? 2 : 3)
+	ZEND_PARSE_PARAMETERS_START(2, 3)
 		Z_PARAM_STR(key)
 		Z_PARAM_ARRAY_HT(array)
 		Z_PARAM_OPTIONAL
-		Z_PARAM_DOUBLE(ttl)
+		Z_PARAM_DOUBLE_EX(ttl, keep_ttl, mode == TABLE_UPDATE, 0)
 	ZEND_PARSE_PARAMETERS_END();
 
 	THIS_CREATED_TABLE(object, table);
@@ -1271,7 +1350,7 @@ static void table_write_method(INTERNAL_FUNCTION_PARAMETERS, table_write_mode_t 
 		RETURN_THROWS();
 	}
 
-	RETVAL_BOOL(table_write(table, key, values, NULL, mode, expires));
+	RETVAL_BOOL(table_write(table, key, values, NULL, mode, keep_ttl ? TABLE_KEEP_EXPIRY : expires));
 	table_values_free(values);
 }
 
@@ -1305,17 +1384,22 @@ METHOD(cmpset)
 {
 	zend_string *key;
 	HashTable *expected_array, *array;
+	double ttl = 0;
+	bool keep_ttl = true;
 
-	ZEND_PARSE_PARAMETERS_START(3, 3)
+	ZEND_PARSE_PARAMETERS_START(3, 4)
 		Z_PARAM_STR(key)
 		Z_PARAM_ARRAY_HT(expected_array)
 		Z_PARAM_ARRAY_HT(array)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_DOUBLE_OR_NULL(ttl, keep_ttl)
 	ZEND_PARSE_PARAMETERS_END();
 
 	THIS_CREATED_TABLE(object, table);
 	(void) object;
+	uint64_t expires;
 
-	if (UNEXPECTED(!table_check_key(key))) {
+	if (UNEXPECTED(!table_check_key(key) || !table_expiry(ttl, 4, &expires))) {
 		RETURN_THROWS();
 	}
 
@@ -1328,7 +1412,8 @@ METHOD(cmpset)
 	table_values_t *values = table_values_new(table, array);
 
 	if (EXPECTED(values != NULL)) {
-		RETVAL_BOOL(table_write(table, key, values, expected, TABLE_UPDATE, 0));
+		RETVAL_BOOL(table_write(
+			table, key, values, expected, TABLE_UPDATE, keep_ttl ? TABLE_KEEP_EXPIRY : expires));
 		table_values_free(values);
 	}
 
@@ -1444,19 +1529,23 @@ static void table_incr_method(INTERNAL_FUNCTION_PARAMETERS, bool negate)
 {
 	zend_string *key, *name;
 	zval *by = NULL;
+	double ttl = 0;
 
-	ZEND_PARSE_PARAMETERS_START(2, 3)
+	ZEND_PARSE_PARAMETERS_START(2, 4)
 		Z_PARAM_STR(key)
 		Z_PARAM_STR(name)
 		Z_PARAM_OPTIONAL
 		Z_PARAM_NUMBER(by)
+		Z_PARAM_DOUBLE(ttl)
 	ZEND_PARSE_PARAMETERS_END();
 
 	THIS_CREATED_TABLE(object, table);
 	(void) object;
 	const table_column_t *column;
+	uint64_t expires;
 
-	if (UNEXPECTED(!table_check_key(key) || (column = table_require_column(table, name)) == NULL)) {
+	if (UNEXPECTED(!table_check_key(key) || (column = table_require_column(table, name)) == NULL
+			|| !table_expiry(ttl, 4, &expires))) {
 		RETURN_THROWS();
 	}
 
@@ -1491,8 +1580,10 @@ static void table_incr_method(INTERNAL_FUNCTION_PARAMETERS, bool negate)
 		table_lock(&bucket->version);
 		row = table_find(table, bucket, key, hash, &vacant, &last);
 
-		if (row == NULL) {
-			row = table_insert(table, key, hash, vacant, last);
+		if (row != NULL) {
+			table_mark_recent(table, row);
+		} else if ((row = table_insert(table, key, hash, vacant, last)) != NULL) {
+			table_set_expiry(table, bucket, row, expires);
 		}
 
 		if (EXPECTED(row != NULL)) {
@@ -1606,7 +1697,13 @@ METHOD(purge)
 	THIS_CREATED_TABLE(object, table);
 	(void) object;
 
-	RETURN_LONG(table_purge(table, true));
+	zend_long removed = 0;
+
+	for (uint32_t i = 0; i < table->slice_count; i++) {
+		removed += table_sweep(table, i);
+	}
+
+	RETURN_LONG(removed);
 }
 
 METHOD(clear)
@@ -1615,7 +1712,7 @@ METHOD(clear)
 	THIS_CREATED_TABLE(object, table);
 	(void) object;
 
-	table_purge(table, false);
+	table_clear(table);
 }
 
 METHOD(count)
