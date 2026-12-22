@@ -215,7 +215,7 @@ facing constant `PDO::ATTR_POOL_STMT_CACHE_SIZE` and the meaning of
 ## 7. Tests
 
 In `ext/async/tests/pdo_mysql/`. Mirror the pgsql suite
-([`tests/pdo_pgsql/050`–`055`](tests/pdo_pgsql/)):
+([`tests/pdo_pgsql/050`–`055`](../tests/pdo_pgsql/)):
 
 | # | Phpt | What it verifies |
 |---|---|---|

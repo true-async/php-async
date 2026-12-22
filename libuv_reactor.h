@@ -180,8 +180,6 @@ struct _async_exec_event_t
 	zend_coroutine_t *coroutine;
 	/* Where libuv_exec() wants the exit code, or NULL */
 	int *exit_code;
-	/* EXEC_ARRAY: the index of the first line that the command adds to the array */
-	zend_long first_line_index;
 	/* Line parser state: pending incomplete line between chunks. */
 	char *line_buf;
 	size_t line_buf_len;   /* bytes used */
