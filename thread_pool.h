@@ -75,8 +75,10 @@ struct _async_thread_pool_s {
 	char *bootloader_error;
 
 	/* Guards the pair below, replacing task_channel, and leaving live_workers.
-	 * The mutex of a channel may be taken inside it, never the other way round. */
+	 * Nothing that can throw or suspend runs under it: a bailout would leave it locked. */
+#ifdef ZTS
 	MUTEX_T rotation_mutex;
+#endif
 
 	/* Active-rotation pair, NULL outside a rotation, read by exiting workers:
 	 * notify is the exit-token channel, reload_old the cohort channel that

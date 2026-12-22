@@ -163,8 +163,8 @@ static void thread_pool_report_boot_failure(void)
 #define POOL_TASK_CHANNEL(pool) \
 	((async_thread_channel_t *) zend_atomic_ptr_load_ex(&(pool)->task_channel))
 
-/* The current task channel with a reference for the caller, or NULL. A worker of an older cohort may
- * ask while reload() on the owner thread replaces the channel and gives up the pool's reference. */
+/* The current task channel with a reference for the caller, or NULL. The pool's own reference does not
+ * last: reload() on the owner thread replaces the channel, while workers of older cohorts still run. */
 static async_thread_channel_t *thread_pool_acquire_channel(async_thread_pool_t *pool)
 {
 	ASYNC_MUTEX_LOCK(pool->rotation_mutex);
@@ -182,6 +182,18 @@ static async_thread_channel_t *thread_pool_acquire_channel(async_thread_pool_t *
 static zend_always_inline void thread_pool_release_channel(async_thread_channel_t *channel)
 {
 	channel->channel.event.dispose(&channel->channel.event);
+}
+
+/* Queue a task, waiting for room. The reference keeps the channel through the wait: a reload() may
+ * end meanwhile and give up the pool's own. */
+static bool thread_pool_send_task(async_thread_pool_t *pool, zval *task)
+{
+	async_thread_channel_t *channel = thread_pool_acquire_channel(pool);
+	const bool sent = channel->channel.send(&channel->channel, task);
+
+	thread_pool_release_channel(channel);
+
+	return sent;
 }
 
 /* Record (once) the bootloader-failure message on the pool, before its channel
@@ -919,10 +931,17 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 	 * again, leaving that rotation waiting forever. Before the drains below as
 	 * well: of two workers leaving at once, exactly one sees itself as the last.
 	 * Under the mutex reload() counts its cohort in, so a worker is either in
-	 * that count and owes a token, or left before it and owes none. */
+	 * that count and owes a token, or left before it and owes none. The token
+	 * goes out below without the mutex, hence the reference: a send to a channel
+	 * its owner's end has closed bails out here. */
 	ASYNC_MUTEX_LOCK(pool->rotation_mutex);
 	const bool last_worker = zend_atomic_int_dec(&pool->live_workers) == 1;
-	const bool owes_token = pool->reload_old == channel;
+	async_thread_channel_t *reload_notify = pool->reload_old == channel ? pool->reload_notify : NULL;
+
+	if (UNEXPECTED(reload_notify != NULL)) {
+		async_thread_channel_addref(reload_notify);
+	}
+
 	ASYNC_MUTEX_UNLOCK(pool->rotation_mutex);
 
 	/* The last worker closed by exit() closes the pool: no worker is left to take the queued
@@ -963,23 +982,18 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 		}
 	}
 
-	/* Rolling reload: post one exit token, unless the rotation that waits for it
-	 * was aborted meanwhile. Past zend_end_try so bailout exits report too;
-	 * capacity >= cohort size, so the send never blocks under the mutex, which
-	 * keeps the notify channel from being freed by the abort. */
-	if (UNEXPECTED(owes_token)) {
-		ASYNC_MUTEX_LOCK(pool->rotation_mutex);
+	/* Rolling reload: post one exit token; after an aborted rotation nobody reads
+	 * it. Past zend_end_try so bailout exits report too; capacity >= cohort size,
+	 * so the send never blocks. */
+	if (UNEXPECTED(reload_notify != NULL)) {
+		zval token;
+		ZVAL_TRUE(&token);
 
-		if (pool->reload_old == channel) {
-			zval token;
-			ZVAL_TRUE(&token);
-
-			if (UNEXPECTED(false == pool->reload_notify->channel.send(&pool->reload_notify->channel, &token))) {
-				zend_clear_exception();
-			}
+		if (UNEXPECTED(false == reload_notify->channel.send(&reload_notify->channel, &token))) {
+			zend_clear_exception();
 		}
 
-		ASYNC_MUTEX_UNLOCK(pool->rotation_mutex);
+		thread_pool_release_channel(reload_notify);
 	}
 
 	thread_pool_release_channel(channel);
@@ -1629,9 +1643,7 @@ static zend_async_event_t *thread_pool_submit_internal_impl(
 	ZVAL_LONG(&slot, (zend_long)(uintptr_t) state);
 	zend_hash_next_index_insert_new(Z_ARRVAL(task), &slot);
 
-	async_thread_channel_t *channel = POOL_TASK_CHANNEL(pool);
-
-	if (UNEXPECTED(!channel->channel.send(&channel->channel, &task))) {
+	if (UNEXPECTED(!thread_pool_send_task(pool, &task))) {
 		zval_ptr_dtor(&task);
 		async_future_shared_state_delref(state);
 		ZEND_ASYNC_EVENT_RELEASE(&remote->future.event);
@@ -2036,9 +2048,7 @@ METHOD(submit)
 	zend_hash_next_index_insert_new(Z_ARRVAL(task), &state_zv);
 
 	/* 4. Send through channel (may suspend if full — backpressure) */
-	async_thread_channel_t *channel = POOL_TASK_CHANNEL(pool);
-
-	if (!channel->channel.send(&channel->channel, &task)) {
+	if (!thread_pool_send_task(pool, &task)) {
 		zval_ptr_dtor(&task);
 		async_thread_snapshot_destroy(snapshot);
 		async_future_shared_state_delref(state);
@@ -2152,9 +2162,7 @@ METHOD(map)
 		ZVAL_LONG(&state_zv, (zend_long)(uintptr_t) state);
 		zend_hash_next_index_insert_new(Z_ARRVAL(task), &state_zv);
 
-		async_thread_channel_t *channel = POOL_TASK_CHANNEL(pool);
-
-		if (!channel->channel.send(&channel->channel, &task)) {
+		if (!thread_pool_send_task(pool, &task)) {
 			zval_ptr_dtor(&task);
 			async_thread_snapshot_destroy(snapshot);
 			async_future_shared_state_delref(state);

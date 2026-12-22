@@ -72,10 +72,6 @@ static void fire_all_triggers(HashTable *triggers)
 // Per-thread registry of channels created on this thread
 ///////////////////////////////////////////////////////////////////////////////
 
-/* Channels created on the current thread, holding a ref each. Closed at this
- * thread's shutdown (async_thread_channel_close_owned) so a worker parked on a
- * channel whose owner finished without close() wakes and exits. Thread-local:
- * only the owning thread touches its own ASYNC_G(thread_channels) — no lock. */
 static zend_always_inline void thread_channel_registry_drop_unused(
 	HashTable *channels, zend_ulong index, async_thread_channel_t *ch)
 {
@@ -86,6 +82,10 @@ static zend_always_inline void thread_channel_registry_drop_unused(
 	}
 }
 
+/* Channels created on the current thread, holding a ref each. Closed at this
+ * thread's shutdown (async_thread_channel_close_owned) so a worker parked on a
+ * channel whose owner finished without close() wakes and exits. Thread-local:
+ * only the owning thread touches its own ASYNC_G(thread_channels) — no lock. */
 static void thread_channel_registry_add(async_thread_channel_t *ch)
 {
 	HashTable *channels = &ASYNC_G(thread_channels);
