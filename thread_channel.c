@@ -249,6 +249,24 @@ retry:
 	goto retry;
 }
 
+bool async_thread_channel_post(async_thread_channel_t *channel, zval *value)
+{
+	ZEND_ASSERT(!Z_REFCOUNTED_P(value));
+
+	ASYNC_MUTEX_LOCK(channel->mutex);
+	const bool accepted = !ZEND_ASYNC_EVENT_IS_CLOSED(&channel->channel.event)
+		&& circular_buffer_count(&channel->buffer) < (size_t) channel->capacity;
+
+	if (EXPECTED(accepted)) {
+		circular_buffer_push(&channel->buffer, value, false);
+		fire_all_triggers(&channel->receiver_triggers);
+	}
+
+	ASYNC_MUTEX_UNLOCK(channel->mutex);
+
+	return accepted;
+}
+
 static bool thread_channel_send(zend_async_channel_t *channel, zval *value)
 {
 	return thread_channel_send_ex(channel, value, NULL);

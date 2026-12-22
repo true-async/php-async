@@ -24,4 +24,4 @@ delay(100);
 eval('class Concrete { abstract function missing(); }');
 ?>
 --EXPECTREGEX--
-(?!.*(?:process timed out|Termsig=)).*Fatal error: [^\n]*Concrete[^\n]*missing.*
+(?!.*(?:process timed out|Termsig=|ThreadChannelException)).*Fatal error: [^\n]*Concrete[^\n]*missing.*

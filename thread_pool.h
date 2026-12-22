@@ -83,7 +83,9 @@ struct _async_thread_pool_s {
 	/* Active-rotation pair, NULL outside a rotation, read by exiting workers:
 	 * notify is the exit-token channel, reload_old the cohort channel that
 	 * rotation retired. A worker sends a token only when its captured channel ==
-	 * reload_old (identity gate), so replacements and stragglers never miscount. */
+	 * reload_old (identity gate), so replacements and stragglers never miscount.
+	 * They hold the references of reload(), for the pool to release when a fatal
+	 * error cuts reload() off. */
 	async_thread_channel_t *reload_notify;
 	async_thread_channel_t *reload_old;
 
