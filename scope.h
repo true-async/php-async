@@ -57,6 +57,16 @@ struct _async_scope_s
 	 * no reference to the scope: the scope stops it when it runs empty or is
 	 * freed, so a finished scope does not keep the event loop alive. */
 	zend_async_event_t *dispose_timer;
+
+	/* TaskGroups the scope is lent to and iterators that run finally handlers for it: both use the
+	 * scope until they are destroyed, so it is not disposed before. A reference alone does not
+	 * prevent that, each attempt to dispose takes one. */
+	uint32_t borrowers;
+	uint32_t finally_iterators;
+
+	/* Cancelled again while its coroutines still end: the last one closes it and starts the
+	 * finally handlers. */
+	bool close_when_empty;
 };
 
 typedef struct _async_scope_object_s

@@ -508,6 +508,10 @@ static void task_group_dtor_object(zend_object *object)
 		zend_async_scope_t *scope = (zend_async_scope_t *) group->scope;
 		group->scope = NULL;
 
+		if (group->scope_object != NULL) {
+			((async_scope_t *) scope)->borrowers--;
+		}
+
 		// Release the owner pin — from here on, parent-cascade and normal
 		// disposal paths may free the scope.
 		ZEND_ASYNC_SCOPE_CLR_OWNER_PINNED(scope);
@@ -767,7 +771,6 @@ static void task_group_try_complete(async_task_group_t *group)
 
 		if (async_call_finally_handlers(handlers, context, 0)) {
 			GC_ADDREF(&group->std);
-			ZEND_ASYNC_EVENT_ADD_REF(&group->scope->scope.event);
 		} else {
 			efree(context);
 			zend_array_destroy(handlers);
@@ -1352,6 +1355,7 @@ zend_async_group_t *async_new_group(uint32_t concurrency, uint32_t queue_limit, 
 		group->scope_object = scope_obj;
 		ZEND_ASYNC_EVENT_ADD_REF(&scope_object->scope->scope.event);
 		group->scope = scope_object->scope;
+		group->scope->borrowers++;
 	} else {
 		zend_async_scope_t *child_scope = async_new_scope(ZEND_ASYNC_CURRENT_SCOPE, false);
 
@@ -1379,12 +1383,13 @@ METHOD(__construct)
 {
 	zend_long concurrency = 0;
 	zend_long queue_limit = 0;
+	bool concurrency_is_null = true;
 	bool queue_limit_is_null = true;
 	zend_object *scope_obj = NULL;
 
 	ZEND_PARSE_PARAMETERS_START(0, 3)
 	Z_PARAM_OPTIONAL
-	Z_PARAM_LONG(concurrency)
+	Z_PARAM_LONG_OR_NULL(concurrency, concurrency_is_null)
 	Z_PARAM_LONG_OR_NULL(queue_limit, queue_limit_is_null)
 	Z_PARAM_OBJ_OF_CLASS_OR_NULL(scope_obj, async_ce_scope)
 	ZEND_PARSE_PARAMETERS_END();
@@ -1430,6 +1435,7 @@ METHOD(__construct)
 		group->scope_object = scope_obj;
 		ZEND_ASYNC_EVENT_ADD_REF(&scope_object->scope->scope.event);
 		group->scope = scope_object->scope;
+		group->scope->borrowers++;
 	} else {
 		zend_async_scope_t *child_scope = async_new_scope(ZEND_ASYNC_CURRENT_SCOPE, false);
 
