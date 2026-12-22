@@ -28,7 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **A `finally()` handler of a scope, a `TaskGroup` or a thread that waited and then threw crashed the process when the scope had an exception handler.** The handler got a pointer to something else as its coroutine; it now gets a coroutine that carries the exception, as it does for a handler that throws at once. Evidence: `tests/scope/088`.
+- **A `finally()` handler of a scope, a `TaskGroup` or a thread that waited and then threw crashed the process when the scope had an exception handler.** The handler got a pointer to something else as its coroutine; it now gets the coroutine that ran the handler. Evidence: `tests/scope/088`, `tests/thread/083`.
 - **The destructor of an argument of a coroutine cancelled before it started crashed the process when it threw, ended in a fatal error, passed the memory limit or suspended.** Such a coroutine was ended on the stack of another, suspended one; it now gets a fiber like any other. What the destructor throws becomes the exception of the coroutine, with the cancellation as its previous one, and `exit()` in it ends the script. Evidence: 8 of the 15 cases of `tests/bailout/020` crash before, none after; `tests/coroutine/053`, `056`–`058`.
 - **A fatal error in a `finally()` handler, or in `valid()` of an iterator given to `await_all()`, crashed the process.** Evidence: `tests/bailout/021`.
 - **An exception thrown during a graceful shutdown broke off the `finally` blocks of the other coroutines**, and their exceptions were lost. Evidence: `tests/coroutine/054`.

@@ -1,5 +1,7 @@
 --TEST--
 Scope: the exception handler gets a coroutine when a finally() handler that has waited throws
+--INI--
+zend.exception_ignore_args=1
 --FILE--
 <?php
 
@@ -45,6 +47,16 @@ $group->spawn(static fn() => 1);
 $group->close();
 delay(10);
 
+echo "-- of a TaskGroup nobody holds any more\n";
+$scope = scope_that_reports();
+(static function () use ($scope, $throw): void {
+    $group = new TaskGroup(0, 0, $scope);
+    $group->finally($throw);
+    $group->spawn(static fn() => 1);
+    $group->close();
+})();
+delay(10);
+
 echo "-- of a coroutine\n";
 $scope = scope_that_reports();
 $scope->spawn(static function () use ($throw): void {
@@ -59,6 +71,8 @@ RuntimeException: from the handler
 -- two of a scope
 Async\CompositeException: 
 -- of a TaskGroup
+RuntimeException: from the handler
+-- of a TaskGroup nobody holds any more
 RuntimeException: from the handler
 -- of a coroutine
 RuntimeException: from the handler
