@@ -25,7 +25,12 @@ await(spawn(function () {
     echo "background: ", exec('echo first; (yes 2>/dev/null &)') !== false ? 'done' : 'failed';
     echo hrtime(true) - $start < 5e9 ? "\n" : " late\n";
 
-    echo "signals: ", exec("grep -E 'Sig(Blk|Ign)' /proc/self/status | tr -d '\\t\\n'"), "\n";
+    // Signals 1 to 31: the C library keeps 32 and 33 for itself and may ignore them in a child.
+    exec("grep -E 'Sig(Blk|Ign)' /proc/self/status", $lines);
+    foreach ($lines as $line) {
+        [$name, $mask] = preg_split('/:\s*/', $line);
+        echo "$name: ", hexdec(substr($mask, -8)) & 0x7fffffff, "\n";
+    }
     echo "stdin: ", exec('readlink /proc/self/fd/0'), "\n";
     chdir('/usr');
     echo "directory: ", exec('pwd'), "\n";
@@ -39,7 +44,8 @@ await(spawn(function () {
 lost: 0
 large: 3000000
 background: done
-signals: SigBlk:0000000000000000SigIgn:0000000000000000
+SigBlk: 0
+SigIgn: 0
 stdin: /dev/null
 directory: /usr
 not found: 127

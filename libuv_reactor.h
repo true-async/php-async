@@ -131,7 +131,7 @@ typedef struct _libuv_child_watch_s libuv_child_watch_t;
 struct _libuv_child_watch_s
 {
 	pid_t pid;
-	int pidfd;           /* 0: none, the child is checked by a timer */
+	int pidfd;           /* -1: none, the child is checked by a timer */
 	uv_handle_t *handle; /* uv_poll_t of the pidfd or uv_timer_t */
 	/* reaped is false when somebody else took the child and its status */
 	void (*on_exit)(libuv_child_watch_t *watch, bool reaped, int status);
