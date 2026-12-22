@@ -1,5 +1,5 @@
 --TEST--
-Thread: finally handlers are not put into a scope that only iterate() or a dispose timer still holds
+Thread: finally handlers are not put into a scope that only iterate() still holds or that ended as its dispose timer fired
 --SKIPIF--
 <?php
 if (!PHP_ZTS) die('skip ZTS required');
@@ -7,8 +7,8 @@ if (!function_exists('Async\spawn_thread')) die('skip spawn_thread() not availab
 ?>
 --FILE--
 <?php
-/* Such a scope has given back the reference it starts with. A child scope that ends in it disposes it
- * again, and that took the reference of the holder. */
+/* A scope that only iterate() still holds has given back the reference it starts with. A child scope that
+ * ends in it disposes it again, and that took the reference of iterate(). */
 
 use Async\Scope;
 use function Async\await;
