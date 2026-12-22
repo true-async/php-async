@@ -1039,11 +1039,19 @@ bool async_coroutine_suspend(const bool from_main, const bool is_bailout)
 		uint32_t generation = 0;
 		bool result = true;
 
+		bool with_bailout = is_bailout;
+
+		/* A callback that ends fatally takes the coroutines it has started with it. */
+		if ((EG(flags) & EG_FLAGS_IN_SHUTDOWN) && ZEND_ASYNC_CURRENT_COROUTINE == NULL
+				&& false == async_scheduler_flush_output_at_shutdown()) {
+			with_bailout = true;
+		}
+
 		do {
 			// If the Scheduler was never used, it means no coroutines were created,
 			// so execution can be finished without doing anything.
 			if (coroutine_scheduler_has_work()) {
-				result = async_scheduler_main_coroutine_suspend(is_bailout);
+				result = async_scheduler_main_coroutine_suspend(with_bailout);
 			}
 
 			if (false == report || zend_hash_num_elements(&ASYNC_G(unobserved_exceptions)) == 0) {

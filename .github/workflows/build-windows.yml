@@ -3,6 +3,12 @@ name: True Async Windows Build
 on:
   push:
     branches: [main]
+  # By hand, to check a branch on this platform before it is merged
+  workflow_dispatch:
+    inputs:
+      php_src_ref:
+        description: "php-src branch or tag to build against"
+        default: "true-async-stable"
 
 jobs:
   WINDOWS:
@@ -28,7 +34,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: true-async/php-src
-          ref: true-async-stable
+          ref: ${{ inputs.php_src_ref || 'true-async-stable' }}
 
       - name: Checkout async extension
         uses: actions/checkout@v4
