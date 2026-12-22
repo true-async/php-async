@@ -46,9 +46,9 @@ final class SharedTable implements \Iterator, \Countable
      * Allocate the table. The system gives it real memory page by page, as rows are first written.
      *
      * With $evict an insert into a full table never fails: it deletes an expired row, or else
-     * another one. Rows used lately usually stay, and a new row counts as used from its first
-     * read on; still any row may vanish, so what must not, such as a lock, belongs in a table
-     * without it. foreach does not count as use.
+     * another one. Rows used lately usually stay, and a new row counts as used from the first
+     * time it is read or written again; still any row may vanish, so what must not, such as a
+     * lock, belongs in a table without it. foreach does not count as use.
      *
      * @return bool Always true: a failure throws
      */

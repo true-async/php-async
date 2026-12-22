@@ -486,8 +486,9 @@ static uint32_t table_sweep(shared_table_t *table, uint32_t index, bool all)
 		table_row_t *bucket = table_row(table, i);
 
 		/* The lock would take real memory for a bucket nobody ever locked. Whoever locks it after
-		 * this look finds `written` reset, as after the lock below. */
-		if (table_version(&bucket->version) == 0) {
+		 * this look finds `written` reset, as after the lock below. The version comes back to 0
+		 * after 2^31 writes, so it does not tell alone. */
+		if (table_version(&bucket->version) == 0 && !bucket->used && bucket->next == 0) {
 			continue;
 		}
 

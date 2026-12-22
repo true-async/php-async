@@ -12,6 +12,15 @@ use Async\SharedTable;
 
 const ROWS = 1 << 17;
 
+// Microseconds of processor time: an insert that lost its turn to another process did not take longer.
+function cpu_time(): int
+{
+    $usage = getrusage();
+
+    return ($usage['ru_utime.tv_sec'] + $usage['ru_stime.tv_sec']) * 1_000_000
+        + $usage['ru_utime.tv_usec'] + $usage['ru_stime.tv_usec'];
+}
+
 // Every row is renewed after the time it was first given is noted, so all those notes are too early.
 $table = new SharedTable(ROWS);
 $table->column('n', SharedTable::TYPE_INT);
@@ -25,13 +34,13 @@ usleep(250_000);
 $slowest = 0;
 $refused = 0;
 for ($i = 0; $i < 1000; $i++) {
-    $start = hrtime(true);
+    $start = cpu_time();
     $refused += !$table->set("new$i", [], 3600);
-    $slowest = max($slowest, hrtime(true) - $start);
+    $slowest = max($slowest, cpu_time() - $start);
 }
-$start = hrtime(true);
+$start = cpu_time();
 iterator_count($table);
-$walk = hrtime(true) - $start;
+$walk = cpu_time() - $start;
 var_dump($refused, count($table), $slowest < $walk / 4);
 
 // purge() and clear() do not touch the places of rows nobody wrote.
