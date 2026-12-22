@@ -4351,16 +4351,14 @@ static void exec_store_result(async_exec_event_t *exec)
 				ZVAL_STRINGL(return_value, exec->line_buf, len);
 			}
 		} else if (return_value != NULL) {
-			/* No pending — return_value = the last line added to the array, or "". It is a copy:
+			/* No pending — return_value = the last line of the array, or "". It is a copy:
 			 * the optimizer relies on a result that nothing else refers to. */
 			zval_ptr_dtor(return_value);
 			if (Z_TYPE_P(return_buffer) == IS_ARRAY) {
-				const zend_long next_index = Z_ARRVAL_P(return_buffer)->nNextFreeElement;
-				const zval *last = next_index != exec->first_line_index
-						? zend_hash_index_find(Z_ARRVAL_P(return_buffer), next_index - 1)
-						: NULL;
+				const uint32_t count = zend_hash_num_elements(Z_ARRVAL_P(return_buffer));
+				const zval *last = count > 0 ? zend_hash_index_find(Z_ARRVAL_P(return_buffer), count - 1) : NULL;
 
-				if (last != NULL && Z_TYPE_P(last) == IS_STRING) {
+				if (last != NULL) {
 					ZVAL_STRINGL(return_value, Z_STRVAL_P(last), Z_STRLEN_P(last));
 				} else {
 					ZVAL_EMPTY_STRING(return_value);
@@ -4844,6 +4842,41 @@ static zend_async_exec_event_t *libuv_new_exec_event(zend_async_exec_mode exec_m
 	return &exec->event;
 }
 
+/* {{{ exec_append_lines
+ * Moves the lines to the end of the variable that exec() was given. Another coroutine may have
+ * replaced its value during the command. */
+static void exec_append_lines(zval *output, zval *lines)
+{
+	/* An array that never had an element: the lines can take its place, as they are numbered from 0. */
+	const bool is_new = Z_TYPE_P(output) == IS_ARRAY && zend_hash_num_elements(Z_ARRVAL_P(output)) == 0 &&
+						Z_ARRVAL_P(output)->nNextFreeElement == ZEND_LONG_MIN;
+
+	if (is_new || Z_TYPE_P(output) != IS_ARRAY) {
+		zval previous;
+
+		ZVAL_COPY_VALUE(&previous, output);
+		ZVAL_COPY_VALUE(output, lines);
+		ZVAL_UNDEF(lines);
+		zval_ptr_dtor(&previous);
+		return;
+	}
+
+	SEPARATE_ARRAY(output);
+
+	zval *line;
+
+	ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(lines), line)
+	{
+		/* Fails when the last index of the array is taken. */
+		if (zend_hash_next_index_insert(Z_ARRVAL_P(output), line) != NULL) {
+			Z_TRY_ADDREF_P(line);
+		}
+	}
+	ZEND_HASH_FOREACH_END();
+}
+
+/* }}} */
+
 /* {{{ libuv_exec */
 static int libuv_exec(zend_async_exec_mode exec_mode,
 					  const char *cmd,
@@ -4876,10 +4909,18 @@ static int libuv_exec(zend_async_exec_mode exec_mode,
 		return -1;
 	}
 
+	/* The lines go to an array of our own: other coroutines may change the variable or share its
+	 * array while the command runs. */
+	if (exec_mode == ZEND_ASYNC_EXEC_MODE_EXEC_ARRAY) {
+		array_init(&tmp_return_buffer);
+	}
+
 	zend_async_exec_event_t *exec_event =
 			ZEND_ASYNC_NEW_EXEC_EVENT(exec_mode,
 									  cmd,
-									  return_buffer != NULL ? return_buffer : &tmp_return_buffer,
+									  return_buffer != NULL && exec_mode != ZEND_ASYNC_EXEC_MODE_EXEC_ARRAY
+											  ? return_buffer
+											  : &tmp_return_buffer,
 									  return_value != NULL ? return_value : &tmp_return_value,
 									  std_error,
 									  cwd,
@@ -4887,6 +4928,7 @@ static int libuv_exec(zend_async_exec_mode exec_mode,
 
 	if (UNEXPECTED(exec_event == NULL)) {
 		zend_async_waker_clean(coroutine);
+		zval_ptr_dtor(&tmp_return_buffer);
 		return -1;
 	}
 
@@ -4895,10 +4937,6 @@ static int libuv_exec(zend_async_exec_mode exec_mode,
 	/* Store coroutine for PHPWRITE_CORO in exec_read_cb */
 	exec->coroutine = coroutine;
 	exec->exit_code = &exit_code;
-
-	if (return_buffer != NULL && Z_TYPE_P(return_buffer) == IS_ARRAY) {
-		exec->first_line_index = Z_ARRVAL_P(return_buffer)->nNextFreeElement;
-	}
 
 	/* The waker owns the event: a cancellation or a bailout ends the reading into the variables of
 	 * this call together with the wait. */
@@ -4909,6 +4947,12 @@ static int libuv_exec(zend_async_exec_mode exec_mode,
 	}
 
 	zend_async_waker_clean(coroutine);
+
+	/* A cancelled call too leaves the lines that have arrived. */
+	if (return_buffer != NULL && exec_mode == ZEND_ASYNC_EXEC_MODE_EXEC_ARRAY) {
+		exec_append_lines(return_buffer, &tmp_return_buffer);
+	}
+
 	zval_ptr_dtor(&tmp_return_value);
 	zval_ptr_dtor(&tmp_return_buffer);
 
