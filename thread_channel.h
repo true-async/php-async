@@ -94,6 +94,8 @@ void async_thread_channel_close_owned(void);
 /* Addref shared channel */
 void async_thread_channel_addref(async_thread_channel_t *ch);
 
+bool async_thread_channel_has_messages(async_thread_channel_t *ch);
+
 /* Moves the messages of `from` that `wanted` accepts to the end of `to`, in their order and as many
  * as there is room for; the others stay. Nothing may take the two mutexes in the other order.
  * `wanted` sees the persistent form of the message. */

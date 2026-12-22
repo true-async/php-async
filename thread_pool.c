@@ -452,10 +452,27 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 				if (slot_event == NULL) {
 					slot_event = ZEND_ASYNC_NEW_TRIGGER_EVENT();
 				}
-				if (!channel->channel.receive(&channel->channel, NULL, &slot_event->base)) {
-					/* Channel closed — bail out. */
-					goto done;
+				if (!channel->channel.receive(&channel->channel, NULL, &slot_event->base)
+					&& EG(exception) == NULL) {
+					/* Channel closed: what is queued is still served, as by a worker that takes
+					 * one task at a time. */
+					if (zend_atomic_int_load(&pool->cancel_requested) || !async_thread_channel_has_messages(channel)) {
+						goto done;
+					}
+
+					/* A task may have ended in the wait above, and slot_event fires once for it. */
+					if (active_count < pool->concurrency) {
+						break;
+					}
+
+					zend_coroutine_t *worker_coro = ZEND_ASYNC_CURRENT_COROUTINE;
+					ZEND_ASYNC_WAKER_NEW(worker_coro);
+					zend_async_resume_when(
+						worker_coro, &slot_event->base, false, zend_async_waker_callback_resolve, NULL);
+					ZEND_ASYNC_SUSPEND();
+					ZEND_ASYNC_WAKER_DESTROY(worker_coro);
 				}
+
 				if (UNEXPECTED(EG(exception))) {
 					zend_clear_exception();
 					goto done;
@@ -982,6 +999,11 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 		if (!boot_failed) {
 			OBJ_RELEASE(reason);
 		}
+	}
+
+	/* The last one of a closed pool leaves nothing behind, whatever made it leave early. */
+	if (false == bailout && last_worker && zend_atomic_int_load(&pool->base.closed)) {
+		thread_pool_drain_channel(pool, channel, true, NULL);
 	}
 
 	if (UNEXPECTED(boot_error != NULL)) {
@@ -1559,7 +1581,8 @@ static bool thread_pool_task_is_closure(const zval *task)
 	return kind != NULL && Z_LVAL_P(kind) == TASK_KIND_CLOSURE;
 }
 
-/* Ends a reload(), whatever came of it. A pool that lost its last worker meanwhile is closed. */
+/* Ends a reload(), whatever came of it. A pool that lost its last worker meanwhile is closed, and
+ * what is queued is rejected: during a rotation no worker does that. */
 static void thread_pool_finish_reload(async_thread_pool_t *pool)
 {
 	/* Once the pair is cleared no worker touches the notify channel. */
@@ -1569,8 +1592,8 @@ static void thread_pool_finish_reload(async_thread_pool_t *pool)
 	pool->next_channel = NULL;
 	pool->next_workers = 0;
 	pool->rotating = false;
-	const bool deserted = zend_atomic_int_load(&pool->cohort_workers) == 0
-		&& !zend_atomic_int_load(&pool->base.closed);
+	const bool deserted = zend_atomic_int_load(&pool->cohort_workers) == 0;
+	const bool closed = zend_atomic_int_load(&pool->base.closed);
 	ASYNC_MUTEX_UNLOCK(pool->rotation_mutex);
 
 	pool->reload_in_progress = false;
@@ -1589,7 +1612,7 @@ static void thread_pool_finish_reload(async_thread_pool_t *pool)
 
 	if (pending != NULL) {
 		EG(exception) = pending;
-	} else {
+	} else if (!closed) {
 		zend_throw_exception(async_ce_thread_pool_exception,
 				"ThreadPool::reload() left the pool without workers", 0);
 	}

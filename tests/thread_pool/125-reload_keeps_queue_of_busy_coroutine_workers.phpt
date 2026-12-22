@@ -1,5 +1,5 @@
 --TEST--
-ThreadPool: tasks queued behind the coroutine limit are served by the new workers after reload()
+ThreadPool: tasks queued behind the coroutine limit are served, by the new workers after reload() and after close()
 --SKIPIF--
 <?php
 if (!PHP_ZTS) die('skip ZTS required');
@@ -51,6 +51,46 @@ foreach (['finished', 'cancelled'] as $outcome) {
 
     $pool->close();
 }
+
+foreach (['alone', 'during reload()'] as $moment) {
+    echo "-- close() $moment\n";
+    $gate = new ThreadChannel(8);
+    $pool = new ThreadPool(1, 8, coroutine: true, concurrency: 1);
+    $tasks = [];
+
+    for ($i = 0; $i < 4; $i++) {
+        $tasks[] = $pool->submit(static fn() => $gate->recv());
+    }
+
+    while ($pool->getRunningCount() < 1) {
+        delay(10);
+    }
+
+    $reload = null;
+
+    if ($moment !== 'alone') {
+        $reload = spawn(static fn() => $pool->reload());
+
+        // The new worker has a task too.
+        while ($pool->getRunningCount() < 2) {
+            delay(10);
+        }
+    }
+
+    $pool->close();
+
+    for ($i = 0; $i < 4; $i++) {
+        $gate->send($i);
+    }
+
+    $answers = array_map(await(...), $tasks);
+    sort($answers);
+    echo implode(' ', $answers), "\n";
+
+    if ($reload !== null) {
+        await($reload);
+    }
+}
 ?>
 --EXPECT--
 -- reload() finished
@@ -59,3 +99,7 @@ old task
 -- reload() cancelled
 0 1 2 3 4 5 6 7 served
 old task
+-- close() alone
+0 1 2 3
+-- close() during reload()
+0 1 2 3

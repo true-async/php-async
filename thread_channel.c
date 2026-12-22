@@ -392,6 +392,15 @@ void async_thread_channel_close(async_thread_channel_t *ch)
 	ASYNC_MUTEX_UNLOCK(ch->mutex);
 }
 
+bool async_thread_channel_has_messages(async_thread_channel_t *ch)
+{
+	ASYNC_MUTEX_LOCK(ch->mutex);
+	const bool has_messages = circular_buffer_is_not_empty(&ch->buffer);
+	ASYNC_MUTEX_UNLOCK(ch->mutex);
+
+	return has_messages;
+}
+
 void async_thread_channel_move(
 	async_thread_channel_t *from, async_thread_channel_t *to, bool (*wanted)(const zval *message))
 {
