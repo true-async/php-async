@@ -13,40 +13,49 @@ use function Async\await;
 use function Async\delay;
 use function Async\spawn;
 
-$gate = new ThreadChannel(1);
-$pool = new ThreadPool(1, 8, coroutine: true, concurrency: 1);
-$busy = $pool->submit(static fn() => $gate->recv());
+foreach (['finished', 'cancelled'] as $outcome) {
+    echo "-- reload() $outcome\n";
+    $gate = new ThreadChannel(1);
+    $pool = new ThreadPool(1, 8, coroutine: true, concurrency: 1);
+    $busy = $pool->submit(static fn() => $gate->recv());
 
-while ($pool->getRunningCount() < 1) {
-    delay(10);
+    while ($pool->getRunningCount() < 1) {
+        delay(10);
+    }
+
+    $queued = [];
+    for ($i = 0; $i < 8; $i++) {
+        $queued[] = $pool->submit(static fn() => $i);
+    }
+
+    $reload = spawn(static fn() => $pool->reload());
+
+    // The old worker is still busy.
+    foreach ($queued as $task) {
+        echo await($task), ' ';
+    }
+
+    echo $busy->isCompleted() ? "late\n" : "served\n";
+
+    if ($outcome === 'cancelled') {
+        $reload->cancel();
+    }
+
+    $gate->send('old task');
+    echo await($busy), "\n";
+
+    try {
+        await($reload);
+    } catch (Async\AsyncCancellation) {
+    }
+
+    $pool->close();
 }
-
-$queued = [];
-for ($i = 0; $i < 5; $i++) {
-    $queued[] = $pool->submit(static fn() => $i);
-}
-
-$reload = spawn(static fn() => $pool->reload());
-
-while ($pool->getWorkerCount() < 2) {
-    delay(10);
-}
-
-delay(50);
-$gate->send('old task');
-await($reload);
-echo await($busy), "\n";
-
-foreach ($queued as $task) {
-    echo await($task), "\n";
-}
-
-$pool->close();
 ?>
 --EXPECT--
+-- reload() finished
+0 1 2 3 4 5 6 7 served
 old task
-0
-1
-2
-3
-4
+-- reload() cancelled
+0 1 2 3 4 5 6 7 served
+old task

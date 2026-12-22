@@ -94,9 +94,11 @@ void async_thread_channel_close_owned(void);
 /* Addref shared channel */
 void async_thread_channel_addref(async_thread_channel_t *ch);
 
-/* Moves the messages of `from` to the end of `to`, as many as there is room for and none when `to`
- * is closed. The caller is the only one that uses `from` and the only sender of `to`. */
-void async_thread_channel_move(async_thread_channel_t *from, async_thread_channel_t *to);
+/* Moves the messages of `from` that `wanted` accepts to the end of `to`, in their order and as many
+ * as there is room for; the others stay. Nothing may take the two mutexes in the other order.
+ * `wanted` sees the persistent form of the message. */
+void async_thread_channel_move(
+	async_thread_channel_t *from, async_thread_channel_t *to, bool (*wanted)(const zval *message));
 
 /* Registration function */
 void async_register_thread_channel_ce(void);

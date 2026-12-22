@@ -1,5 +1,5 @@
 /* This is a generated file, edit thread_pool.stub.php instead.
- * Stub hash: 5d18029258eeece7d9609bedff2143fb68cd1723 */
+ * Stub hash: 253cfc76aa6ff75be02975aaf011100f54ebb559 */
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Async_ThreadPool___construct, 0, 0, 0)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, workers, IS_LONG, 0, "0")

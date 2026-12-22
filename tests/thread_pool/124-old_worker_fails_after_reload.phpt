@@ -72,11 +72,25 @@ echo "-- the last worker fails in its bootloader with a task of an unknown class
 class Job {}
 
 $code = new ThreadChannel(4);
-$pool = new ThreadPool(1, 4, static function () use ($code): void {
+$pool = new ThreadPool(2, 4, static function () use ($code): void {
     if ($code->recv() === 'bad') {
         throw new RuntimeException('bad code');
     }
 });
+$code->send('good');
+$code->send('good');
+$until($code->count(...), 0);
+$code->send('good');
+$pool->reload();
+
+// One new worker serves, the other still waits for its code.
+try {
+    await($pool->submit(static function (): void { exit(0); }));
+} catch (Async\ThreadTransferException $e) {
+    echo $e->getMessage(), "\n";
+}
+
+$until($pool->getWorkerCount(...), 1);
 $tasks = [$pool->submit(static fn(Job $job) => 1, new Job), $pool->submit(static fn() => 2)];
 $code->send('bad');
 
@@ -99,7 +113,8 @@ served, closed: false
 %AFatal error: Uncaught RuntimeException: late failure in %a
 new, closed: false
 -- the last worker fails in its bootloader with a task of an unknown class queued
+ThreadPool worker terminated via exit()
 %AFatal error: Uncaught RuntimeException: bad code in %a
-> %s
+> RuntimeException
 > RuntimeException
 closed: true

@@ -864,12 +864,9 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 				/* The first workers: the pool never came up */
 				thread_pool_close_cohort(pool, channel, boot_error, true);
 			} else if (ASYNC_G(exit_called)) {
-				/* An exception or a fatal error has printed itself, an exit() has not. */
-				zend_error(E_WARNING, "ThreadPool::reload(): a new worker ended in its bootloader by exit()");
-
-				if (EG(exception) != NULL) {
-					zend_clear_exception();
-				}
+				/* An exception or a fatal error has printed itself, an exit() has not. A handler
+				 * of the application would not see a core warning, nor turn it into an exception. */
+				zend_error(E_CORE_WARNING, "ThreadPool::reload(): a new worker ended in its bootloader by exit()");
 			}
 		}
 
@@ -1037,10 +1034,10 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 
 	thread_pool_release_channel(channel);
 
-	EG(current_execute_data) = fake_frame.prev_execute_data;
-
-	/* Release worker's ref on pool */
+	/* Release worker's ref on pool. The last one settles what is still queued. */
 	ZEND_THREAD_POOL_DELREF(&pool->base);
+
+	EG(current_execute_data) = fake_frame.prev_execute_data;
 
 	pefree(wc, 1);
 }
@@ -1553,6 +1550,15 @@ static bool thread_pool_try_bootloader(async_thread_pool_t *pool)
 	return EG(exception) == NULL;
 }
 
+/* A closure brings all it needs. The context of a C task belongs to its caller, who may count on the
+ * old cohort alone running it. */
+static bool thread_pool_task_is_closure(const zval *task)
+{
+	const zval *kind = zend_hash_index_find(Z_ARRVAL_P(task), TASK_SLOT_KIND);
+
+	return kind != NULL && Z_LVAL_P(kind) == TASK_KIND_CLOSURE;
+}
+
 /* Ends a reload(), whatever came of it. A pool that lost its last worker meanwhile is closed. */
 static void thread_pool_finish_reload(async_thread_pool_t *pool)
 {
@@ -1680,6 +1686,12 @@ static void thread_pool_reload_impl(async_thread_pool_t *pool, thread_pool_retir
 	pool->next_workers = 0;
 	ASYNC_MUTEX_UNLOCK(pool->rotation_mutex);
 
+	/* The old workers may be busy for long, or at their limit of coroutines, where they leave without
+	 * another look at the queue. The new channel is empty and as large, so everything fits. */
+	if (EXPECTED(!closed)) {
+		async_thread_channel_move(old_channel, new_channel, thread_pool_task_is_closure);
+	}
+
 	if (retire != NULL) {
 		retire(base, arg);
 	}
@@ -1726,10 +1738,12 @@ static void thread_pool_reload_impl(async_thread_pool_t *pool, thread_pool_retir
 	 * the old channel. completed is NOT moved then: a woken waiter runs the
 	 * follow-up rotation and heals the partial cohort. */
 	if (EXPECTED(!aborted)) {
-		/* What the old workers left, when they ended early by exit() or were at their limit of
-		 * coroutines. There may be less room than tasks: some were submitted meanwhile. */
-		async_thread_channel_move(old_channel, new_channel);
+		/* C tasks the old workers left, when they ended early by exit() for instance. Draining looks
+		 * at EG(exception), where a worker that could not be started may have left one. */
+		zend_object *pending = EG(exception);
+		EG(exception) = NULL;
 		thread_pool_drain_channel(pool, old_channel, true, NULL);
+		EG(exception) = pending;
 		pool->rotations_completed = rotation;
 	}
 

@@ -90,7 +90,7 @@ final class ThreadPool
      * Reload the pool's workers in place (rolling blue-green): fresh worker
      * threads start on a new task channel and re-run the bootloader — so code
      * changes picked up by opcache take effect — while the old workers finish
-     * their in-flight tasks and exit. New submissions go to the fresh workers;
+     * their in-flight tasks and exit. Queued tasks and new submissions go to the fresh workers;
      * the pool never stops accepting. Replacements are spawned one-for-one as
      * old workers drain, so there are at most N+1 workers (no 2N spike). Afterwards
      * the pool has its full size again, also when it had lost workers.
