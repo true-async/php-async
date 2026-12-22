@@ -1755,6 +1755,10 @@ static zend_always_inline bool try_to_handle_exception(async_scope_t *current_sc
 		if (ZEND_ASYNC_SPAWN_AND_THROW(exception, from_scope ? &from_scope->scope : &current_scope->scope, 1)) {
 			return true;
 		}
+
+		if (UNEXPECTED(coroutine == NULL)) {
+			return false;
+		}
 	}
 
 	async_scope_object_t *scope_object = NULL;

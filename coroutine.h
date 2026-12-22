@@ -94,11 +94,10 @@ typedef struct _finally_handlers_context_s finally_handlers_context_t;
 // Structure for finally handlers context
 struct _finally_handlers_context_s
 {
-	union
-	{
-		void *target;
-		async_coroutine_t *coroutine;
-	};
+	/* What the handlers belong to when it is not a coroutine: a scope, a TaskGroup, a thread. */
+	void *target;
+	/* The coroutine the handlers belong to, or NULL. */
+	async_coroutine_t *coroutine;
 
 	zend_async_scope_t *scope;
 	HashTable *finally_handlers;

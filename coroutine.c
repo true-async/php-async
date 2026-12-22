@@ -1601,7 +1601,7 @@ static void finally_handlers_iterator_dtor(zend_async_iterator_t *zend_iterator)
 	// Throw CompositeException if any exceptions were collected
 	if (context->composite_exception != NULL) {
 		if (ZEND_ASYNC_SCOPE_CATCH(&scope->scope,
-								   &context->coroutine->coroutine,
+								   context->coroutine != NULL ? &context->coroutine->coroutine : NULL,
 								   NULL,
 								   context->composite_exception,
 								   false,
