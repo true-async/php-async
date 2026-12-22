@@ -4239,10 +4239,6 @@ static void exec_read_cb(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf
 		exec_consume_output(event, buf->base, nread);
 		ZEND_ASYNC_EVENT_RELEASE(&exec->base);
 	} else if (nread < 0) {
-		if (nread != UV_EOF) {
-			php_error_docref(NULL, E_WARNING, "Process pipe read error: %s", uv_strerror((int) nread));
-		}
-
 		event->stdout_pipe = NULL;
 
 		if (exec->output_len > 0) {
@@ -4256,6 +4252,11 @@ static void exec_read_cb(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf
 		// Do NOT notify here. Pipe EOF often arrives before exec_on_exit,
 		// so notifying here would wake the coroutine with exit_code still 0.
 		// Let exec_on_exit be the sole notification point.
+
+		/* Last: a PHP error handler may suspend, and the event is gone then. */
+		if (nread != UV_EOF) {
+			php_error_docref(NULL, E_WARNING, "Process pipe read error: %s", uv_strerror((int) nread));
+		}
 	}
 }
 
@@ -4563,8 +4564,8 @@ static void exec_terminate(const async_exec_event_t *exec)
 #ifdef ASYNC_EXEC_POSIX_SPAWN
 #ifdef SYS_pidfd_send_signal
 	/* The pid may belong to another process already when SIGCHLD is ignored. */
-	if (exec->watch.pidfd != -1) {
-		syscall(SYS_pidfd_send_signal, exec->watch.pidfd, SIGTERM, NULL, 0);
+	if (exec->watch.pidfd != -1 &&
+		(syscall(SYS_pidfd_send_signal, exec->watch.pidfd, SIGTERM, NULL, 0) == 0 || errno == ESRCH)) {
 		return;
 	}
 #endif
