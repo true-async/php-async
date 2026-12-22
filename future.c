@@ -766,8 +766,14 @@ static zend_object *async_future_state_transfer_obj(
 	zend_object_transfer_kind_t kind, zend_object_transfer_default_fn default_fn)
 {
 	if (kind == ZEND_OBJECT_TRANSFER_RELEASE) {
-		/* The shell's shared_state ownership moves to the destination under the
-		 * future protocol; reworking that is a change of its own. */
+		/* The reference of the shell in transit; LOAD has taken it when the shell arrived. */
+		async_future_state_t *shell = FUTURE_STATE_FROM_OBJ(object);
+
+		if (shell->shared_state != NULL) {
+			async_future_shared_state_delref(shell->shared_state);
+			shell->shared_state = NULL;
+		}
+
 		return NULL;
 	}
 
