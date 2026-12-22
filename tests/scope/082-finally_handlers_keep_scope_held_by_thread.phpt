@@ -1,5 +1,5 @@
 --TEST--
-Scope: finally handlers do not free a scope that a Thread handle still refers to
+Scope: finally handlers run and free a scope that a Thread made in it outlives
 --SKIPIF--
 <?php
 if (!PHP_ZTS) die('skip ZTS required');
