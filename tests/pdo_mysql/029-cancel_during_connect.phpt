@@ -19,10 +19,13 @@ use function Async\await;
 // Cancel at a spread of delays so that some attempts land while the driver is
 // still connecting. There the socket is torn down under it and the driver
 // reports a connection error of its own - the caller must still see the
-// cancellation, or catch (AsyncCancellation) stops working.
+// cancellation, or catch (AsyncCancellation) stops working. On a slow machine
+// the delay grows further, until a connect has finished before its cancellation.
 $outcomes = [];
 
-for ($delay = 0; $delay <= 4000; $delay += 200) {
+for ($delay = 0;
+    $delay <= 4000 || ($delay <= 2000000 && !isset($outcomes["connected"]));
+    $delay += $delay < 4000 ? 200 : $delay) {
     $coroutine = spawn(function() {
         try {
             AsyncPDOMySQLTest::factory();
