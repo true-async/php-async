@@ -117,6 +117,12 @@ void async_scope_drain_after_cancellation(
 
 void async_scope_notify_coroutine_finished(async_coroutine_t *coroutine);
 
+/* Record a request to close the scope: every coroutine now in its tree gets scope_closed.
+ * ZEND_ASYNC_SCOPE_CLOSE() does it itself. A caller of ZEND_ASYNC_SCOPE_CANCEL() that passes its own
+ * exception must call this first, unless it spreads a failure or does not own the scope: a zombie
+ * without the flag keeps the process alive. */
+void async_scope_mark_closed(zend_async_scope_t *scope);
+
 /* Mark coroutine as zombie and update active count */
 void async_scope_mark_coroutine_zombie(async_coroutine_t *coroutine);
 

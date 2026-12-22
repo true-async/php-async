@@ -33,6 +33,7 @@
 #include "channel.h"
 #include "thread_channel.h"
 #include "thread_pool.h"
+#include "shared_table.h"
 #include "pool.h"
 #include "task_group.h"
 #include "fs_watcher.h"
@@ -1099,6 +1100,7 @@ PHP_FUNCTION(Async_iterate)
 
 		if (cancel_pending) {
 			// Cancel all pending coroutines in the iterator scope
+			async_scope_mark_closed(iterator_scope);
 			ZEND_ASYNC_SCOPE_CANCEL(iterator_scope,
 									async_new_exception(async_ce_cancellation_exception,
 														"Cancellation of pending coroutines after iterator completion"),
@@ -1831,6 +1833,7 @@ ZEND_MINIT_FUNCTION(async)
 	async_register_channel_ce();
 	async_register_thread_channel_ce();
 	async_register_thread_pool_ce();
+	async_register_shared_table_ce();
 	async_register_fs_watcher_ce();
 	async_register_circuit_breaker_ce();
 	async_ce_signal = register_class_Async_Signal();
@@ -1894,6 +1897,7 @@ PHP_RINIT_FUNCTION(async) /* {{{ */
 	zend_hash_init(&ASYNC_G(coroutines), 128, NULL, NULL, 0);
 	zend_hash_init(&ASYNC_G(unobserved_exceptions), 8, NULL, NULL, 0);
 	ASYNC_G(background_coroutines) = 0;
+	ASYNC_G(orphan_cancelled_count) = 0;
 	ASYNC_G(exit_called) = false;
 	zend_hash_init(&ASYNC_G(deadlock_channels), 8, NULL, NULL, 0);
 	zend_hash_init(&ASYNC_G(thread_channels), 8, NULL, NULL, 0);
