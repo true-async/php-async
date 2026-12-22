@@ -609,6 +609,10 @@ final class Scope implements ScopeProvider
      * coroutines outliving the scope become zombies instead of being
      * cancelled. Returns the same scope for chaining.
      *
+     * A zombie runs on only while the application does: once no active coroutine
+     * is left, the zombies that still wait for something are cancelled. Use
+     * {@see awaitAfterCancellation()} to wait for them.
+     *
      * @return Scope $this
      */
     public function allowZombies(): Scope {}

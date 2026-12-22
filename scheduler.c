@@ -92,6 +92,7 @@ static void fiber_context_cleanup(zend_fiber_context *context);
 ///////////////////////////////////////////////////////////
 
 static zend_always_inline void process_resumed_coroutines(void);
+static void shutdown_timer_start(void);
 
 static void async_reactor_tick(void)
 {
@@ -815,6 +816,98 @@ static bool end_background_coroutines(const bool idle)
 	return has_exception;
 }
 
+/* Suspended by Fiber::suspend(): only its owner can resume it. The YIELD flag alone is not enough: it
+ * outlives a cancellation, after which the fiber runs its finally blocks on its own. */
+static zend_always_inline bool is_idle_fiber(const async_coroutine_t *coroutine)
+{
+	return ZEND_COROUTINE_IS_FIBER(&coroutine->coroutine) && ZEND_COROUTINE_IS_YIELD(&coroutine->coroutine)
+		   && coroutine->coroutine.extended_data != NULL && false == coroutine->cancellation_thrown;
+}
+
+/* A coroutine that outlives its closed scope. */
+static zend_always_inline bool is_orphan(const async_coroutine_t *coroutine)
+{
+	return ZEND_COROUTINE_IS_ZOMBIE(&coroutine->coroutine) && coroutine->scope_closed;
+}
+
+/* Only zombies of closed scopes are left, and at least one was not told to end yet: no active coroutine keeps the
+ * application running, so it must not wait for what the zombies wait for. Background coroutines and
+ * idle fibers do not count: neither can go on without somebody else. */
+static bool only_zombies_left(void)
+{
+	if (EXPECTED(zend_hash_num_elements(&ASYNC_G(coroutines)) <= ZEND_ASYNC_ACTIVE_COROUTINE_COUNT)
+		|| ZEND_ASYNC_GRACEFUL_SHUTDOWN) {
+		return false;
+	}
+
+	bool has_uncancelled = false;
+	const async_coroutine_t *coroutine;
+
+	ZEND_HASH_FOREACH_PTR(&ASYNC_G(coroutines), coroutine)
+	{
+		if (is_idle_fiber(coroutine)) {
+			continue;
+		}
+
+		if (is_orphan(coroutine)) {
+			has_uncancelled = has_uncancelled || false == coroutine->orphan_cancelled;
+		} else if (false == coroutine->background) {
+			return false;
+		}
+	}
+	ZEND_HASH_FOREACH_END();
+
+	return has_uncancelled;
+}
+
+/* Cancels every zombie once and starts the grace for those that outlive it. The cancellation is an
+ * ordinary one: catch and finally blocks run, and Async\protect() defers it. A zombie cancelled
+ * before is not cancelled again, since that would break off its cleanup. An idle fiber is left to its
+ * owner, or to resolve_deadlocks(), which unwinds it past its catch blocks. This is not a graceful
+ * shutdown: an event loop with other events may still spawn coroutines, which live on. */
+static void cancel_zombies(void)
+{
+	zend_object *cancellation = async_new_exception(
+			async_ce_cancellation_exception, "Zombie coroutine cancelled: no active coroutines are left");
+
+	if (UNEXPECTED(cancellation == NULL)) {
+		return;
+	}
+
+	ZEND_ASYNC_SCHEDULER_CONTEXT = true;
+
+	async_coroutine_t *coroutine;
+	ZEND_HASH_FOREACH_PTR(&ASYNC_G(coroutines), coroutine)
+	{
+		if (false == is_orphan(coroutine) || coroutine->orphan_cancelled || is_idle_fiber(coroutine)) {
+			continue;
+		}
+
+		coroutine->orphan_cancelled = true;
+		ASYNC_G(orphan_cancelled_count)++;
+
+		if (coroutine->cancellation_thrown) {
+			continue;
+		}
+
+		ZEND_ASYNC_CANCEL(&coroutine->coroutine, cancellation, false);
+
+		if (UNEXPECTED(EG(exception) != NULL)) {
+			break;
+		}
+	}
+	ZEND_HASH_FOREACH_END();
+
+	process_resumed_coroutines();
+	ZEND_ASYNC_SCHEDULER_CONTEXT = false;
+	OBJ_RELEASE(cancellation);
+
+	if (EXPECTED(EG(exception) == NULL)) {
+		// A grace already running is shared: zombies that keep producing zombies must not extend it.
+		shutdown_timer_start();
+	}
+}
+
 static bool resolve_deadlocks(void)
 {
 	/* Channel-level resolution: close soft-timer channels in potential-deadlock
@@ -958,8 +1051,9 @@ static bool resolve_deadlocks(void)
 ///////////////////////////////////////////////////////////
 /// SHUTDOWN AND CLEANUP
 ///////////////////////////////////////////////////////////
-/* Grace timer of a graceful shutdown: terminates what outlives async.shutdown_grace (see
- * async_coroutine_terminate in coroutine.c). */
+/* Grace timer of a graceful shutdown or of cancel_zombies(): terminates what outlives
+ * async.shutdown_grace (see async_coroutine_terminate in coroutine.c). Outside a graceful shutdown
+ * that is only the zombies cancel_zombies() cancelled. */
 typedef struct {
 	zend_async_event_callback_t base;
 	/* How many times the timer has fired: the warning goes out on the first. */
@@ -971,7 +1065,8 @@ static void shutdown_timer_callback(zend_async_event_t *event,
 									void *result,
 									zend_object *exception)
 {
-	const uint32_t count = zend_hash_num_elements(&ASYNC_G(coroutines));
+	const bool zombies_only = false == ZEND_ASYNC_GRACEFUL_SHUTDOWN;
+	const uint32_t count = zombies_only ? ASYNC_G(orphan_cancelled_count) : zend_hash_num_elements(&ASYNC_G(coroutines));
 
 	if (count == 0) {
 		return;
@@ -980,9 +1075,11 @@ static void shutdown_timer_callback(zend_async_event_t *event,
 	shutdown_timer_callback_t *timer_callback = (shutdown_timer_callback_t *) callback;
 
 	if (timer_callback->fires++ == 0) {
-		async_warning("%u coroutine(s) did not end within async.shutdown_grace after the shutdown cancellation "
+		async_warning("%u %s(s) did not end within async.shutdown_grace after the %s cancellation "
 					  "and are terminated",
-					  count);
+					  count,
+					  zombies_only ? "zombie coroutine" : "coroutine",
+					  zombies_only ? "final" : "shutdown");
 	}
 
 	zend_object **exception_ptr = &EG(exception);
@@ -997,7 +1094,13 @@ static void shutdown_timer_callback(zend_async_event_t *event,
 	zval *current;
 	ZEND_HASH_FOREACH_VAL(&ASYNC_G(coroutines), current)
 	{
-		async_coroutine_terminate(Z_PTR_P(current), exit_token);
+		async_coroutine_t *coroutine = Z_PTR_P(current);
+
+		if (zombies_only && false == coroutine->orphan_cancelled) {
+			continue;
+		}
+
+		async_coroutine_terminate(&coroutine->coroutine, exit_token);
 
 		if (*exception_ptr) {
 			zend_exception_save_fast(exception_ptr, prev_exception);
@@ -1010,7 +1113,7 @@ static void shutdown_timer_callback(zend_async_event_t *event,
 	zend_exception_restore_fast(exception_ptr, prev_exception);
 }
 
-/* Starts the grace of a graceful shutdown whose cancellation left coroutines alive. The timer
+/* Starts the grace of a cancellation that left coroutines alive. The timer
  * repeats with the same period: a terminated coroutine can still suspend in a destructor. */
 static void shutdown_timer_start(void)
 {
@@ -1215,6 +1318,8 @@ bool start_graceful_shutdown_with(zend_object *cancellation)
 		zend_clear_exception();
 	}
 
+	// A grace started for zombies is partly spent: the shutdown gets a full one.
+	async_shutdown_timer_stop();
 	shutdown_timer_start();
 
 	// After exiting this function, EG(exception) must be 100% clean.
@@ -1310,6 +1415,7 @@ static void async_scheduler_dtor(void)
 
 	zend_hash_clean(&ASYNC_G(coroutines));
 	ASYNC_G(background_coroutines) = 0;
+	ASYNC_G(orphan_cancelled_count) = 0;
 	zend_hash_destroy(&ASYNC_G(coroutines));
 	zend_hash_init(&ASYNC_G(coroutines), 0, NULL, NULL, 0);
 
@@ -1772,6 +1878,7 @@ static zend_always_inline bool scheduler_next_tick(void)
 		/* Skip blocking when only hidden events are alive AND a soft-timer
 		 * channel is awaiting global deadlock resolution. */
 		const bool no_wait = circular_buffer_is_not_empty(queue)
+			|| only_zombies_left()
 			|| (zend_hash_num_elements(&ASYNC_G(deadlock_channels)) > 0
 				&& ZEND_ASYNC_ACTIVE_EVENT_COUNT == 0);
 
@@ -2141,6 +2248,7 @@ ZEND_STACK_ALIGNED void fiber_entry(zend_fiber_transfer *transfer)
 				 * deadlock_channels is empty in the common case → short-circuits
 				 * before the TSRM-resolved active_event_count read. */
 				const bool no_wait = has_next_coroutine
+					|| only_zombies_left()
 					|| (zend_hash_num_elements(deadlock_channels) > 0
 						&& *active_event_count == 0);
 				has_handles = ZEND_ASYNC_REACTOR_EXECUTE(no_wait);
@@ -2216,6 +2324,13 @@ ZEND_STACK_ALIGNED void fiber_entry(zend_fiber_transfer *transfer)
 						   circular_buffer_is_empty(coroutine_queue) &&
 						   circular_buffer_is_empty(&ASYNC_G(microtasks)) && resolve_deadlocks())) {
 				break;
+			}
+
+			/* Events are still awaited, but only by zombies. Without events it is a deadlock, resolved above. */
+			if (has_handles && false == was_executed && circular_buffer_is_empty(coroutine_queue)
+				&& circular_buffer_is_empty(&ASYNC_G(microtasks)) && UNEXPECTED(only_zombies_left())) {
+				cancel_zombies();
+				TRY_HANDLE_EXCEPTION();
 			}
 
 #ifdef PHP_DEBUG
