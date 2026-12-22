@@ -3,6 +3,12 @@ name: True Async Alpine Build
 on:
   push:
     branches: [main]
+  # By hand, to check a branch on this platform before it is merged
+  workflow_dispatch:
+    inputs:
+      php_src_ref:
+        description: "php-src branch or tag to build against"
+        default: "true-async-stable"
 
 jobs:
   build-alpine:
@@ -31,10 +37,12 @@ jobs:
         with:
           path: async
 
-      - name: Clone php-src (true-async-stable)
+      - name: Clone php-src
+        env:
+          PHP_SRC_REF: ${{ inputs.php_src_ref || 'true-async-stable' }}
         run: |
           apk add --no-cache git
-          git clone --depth=1 --branch=true-async-stable https://github.com/true-async/php-src php-src
+          git clone --depth=1 --branch="$PHP_SRC_REF" https://github.com/true-async/php-src php-src
 
       - name: Copy php-async extension into php-src
         run: |
