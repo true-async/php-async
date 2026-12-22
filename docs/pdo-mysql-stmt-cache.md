@@ -46,7 +46,7 @@ The cache only kicks in for users who explicitly set
 (`COM_STMT_PREPARE` + `COM_STMT_EXECUTE` + `COM_STMT_CLOSE`), and the
 cache collapses it to one RTT — same shape and same expected ~2.9×
 win as measured in
-[`docs/pdo-pool-stmt-cache-perf.md`](docs/pdo-pool-stmt-cache-perf.md).
+[`docs/pdo-pool-stmt-cache-perf.md`](pdo-pool-stmt-cache-perf.md).
 
 So: **build it for parity and for the emulate=false user segment, not
 because we expect a default-config improvement.**
@@ -237,7 +237,7 @@ add an `async_pdo_mysql_test.inc` mirroring the pgsql helper.
 * `emulate=false`, hot SQL on a stable pool conn: **expected ~2.5–3×
   throughput** vs current `emulate=false` baseline, mirroring the pgsql
   result. Reproduce with the same bench harness from
-  [`docs/pdo-pool-stmt-cache-perf.md`](docs/pdo-pool-stmt-cache-perf.md),
+  [`docs/pdo-pool-stmt-cache-perf.md`](pdo-pool-stmt-cache-perf.md),
   swapping the DSN.
 
 If the measured win on a real MySQL server diverges materially from
@@ -270,7 +270,7 @@ Under the next release section:
 ## 10. References
 
 * [`pdo-prepare.md`](pdo-prepare.md) — original cache design.
-* [`docs/pdo-pool-stmt-cache-perf.md`](docs/pdo-pool-stmt-cache-perf.md) —
+* [`docs/pdo-pool-stmt-cache-perf.md`](pdo-pool-stmt-cache-perf.md) —
   pgsql perf measurements; methodology applies to mysql verbatim.
 * `ext/pdo_pgsql/pgsql_driver.c::pgsql_handle_preparer` — the path
   this work mirrors.
