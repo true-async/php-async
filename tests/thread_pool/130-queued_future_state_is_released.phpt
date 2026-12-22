@@ -1,10 +1,8 @@
 --TEST--
-ThreadPool: a FutureState passed to a task that never runs is released with it
+ThreadPool: a FutureState passed to a task that never runs is released with it (LeakSanitizer sees the leak)
 --SKIPIF--
 <?php
 if (!PHP_ZTS) die('skip ZTS required');
-if (!is_readable('/proc/self/statm')) die('skip needs /proc/self/statm');
-if (getenv('USE_ZEND_ALLOC') === '0') die('skip freed memory is kept by the allocator under test');
 ?>
 --FILE--
 <?php
@@ -12,43 +10,32 @@ if (getenv('USE_ZEND_ALLOC') === '0') die('skip freed memory is kept by the allo
 use Async\FutureState;
 use Async\ThreadPool;
 use function Async\await;
+use function Async\delay;
 
-function kilobytes(): int
-{
-    return (int) explode(' ', file_get_contents('/proc/self/statm'))[1] * 4;
+$pool = new ThreadPool(1, 16);
+$busy = $pool->submit(static function (): void { usleep(200000); });
+
+while ($pool->getRunningCount() < 1) {
+    delay(5);
 }
 
-$round = static function (): void {
-    $pool = new ThreadPool(1, 1000);
-    $pool->submit(static function (): void { usleep(20000); });
-    $tasks = [];
+$tasks = [];
 
-    for ($i = 0; $i < 900; $i++) {
-        $tasks[] = $pool->submit(static fn(FutureState $state) => $state->complete(1), new FutureState());
+for ($i = 0; $i < 3; $i++) {
+    $tasks[] = $pool->submit(static function (FutureState $state): void { echo "ran\n"; }, new FutureState());
+}
+
+$pool->cancel();
+
+foreach ($tasks as $task) {
+    try {
+        await($task);
+    } catch (Async\AsyncCancellation $e) {
+        echo $e->getMessage(), "\n";
     }
-
-    $pool->cancel();
-
-    foreach ($tasks as $task) {
-        try {
-            await($task);
-        } catch (Async\AsyncCancellation) {
-        }
-    }
-};
-
-for ($i = 0; $i < 10; $i++) {
-    $round();
 }
-
-$before = kilobytes();
-
-for ($i = 0; $i < 40; $i++) {
-    $round();
-}
-
-$grown = kilobytes() - $before;
-echo $grown < 2000 ? 'released' : "grown by $grown KB", "\n";
 ?>
 --EXPECT--
-released
+ThreadPool task was cancelled before execution
+ThreadPool task was cancelled before execution
+ThreadPool task was cancelled before execution
