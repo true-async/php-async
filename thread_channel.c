@@ -488,38 +488,26 @@ static void async_thread_channel_dtor_object(zend_object *object)
 	zend_object_std_dtor(object);
 }
 
+/* The shell in transit and every object loaded from it hold a reference each: one shell, such as a
+ * variable captured by the bootloader of a pool, may be loaded by many threads or by none. */
 static zend_object *async_thread_channel_transfer_obj(
 	zend_object *object, zend_async_thread_transfer_ctx_t *ctx,
 	zend_object_transfer_kind_t kind, zend_object_transfer_default_fn default_fn)
 {
+	async_thread_channel_t *channel = ASYNC_THREAD_CHANNEL_FROM_OBJ(object)->channel;
+
 	if (kind == ZEND_OBJECT_TRANSFER_RELEASE) {
-		/* The shell's channel reference outlives it; dropping one needs the
-		 * channel's event dispose protocol, which is a change of its own. */
+		channel->channel.event.dispose(&channel->channel.event);
 		return NULL;
 	}
 
-	if (kind == ZEND_OBJECT_TRANSFER) {
-		/* Transfer: pemalloc wrapper via default, then copy channel pointer */
-		zend_object *dst = default_fn(object, ctx, sizeof(thread_channel_object_t));
+	/* The size matters to the shell only; a loaded object is made by create_object */
+	zend_object *copy = default_fn(object, ctx, kind == ZEND_OBJECT_TRANSFER ? sizeof(thread_channel_object_t) : 0);
 
-		thread_channel_object_t *src_obj = ASYNC_THREAD_CHANNEL_FROM_OBJ(object);
-		thread_channel_object_t *dst_obj = ASYNC_THREAD_CHANNEL_FROM_OBJ(dst);
+	async_thread_channel_addref(channel);
+	ASYNC_THREAD_CHANNEL_FROM_OBJ(copy)->channel = channel;
 
-		async_thread_channel_addref(src_obj->channel);
-		dst_obj->channel = src_obj->channel;
-
-		return dst;
-	} else {
-		/* Load: create emalloc object via default, then restore channel pointer */
-		zend_object *dst = default_fn(object, ctx, 0);
-
-		thread_channel_object_t *src_obj = ASYNC_THREAD_CHANNEL_FROM_OBJ(object);
-		thread_channel_object_t *dst_obj = ASYNC_THREAD_CHANNEL_FROM_OBJ(dst);
-
-		dst_obj->channel = src_obj->channel;
-
-		return dst;
-	}
+	return copy;
 }
 
 static void async_thread_channel_free_object(zend_object *object)
