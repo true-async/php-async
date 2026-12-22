@@ -93,29 +93,31 @@ unset($group);
 delay(5);
 var_dump($top->isClosed());
 
-echo "-- the object goes before a group with an unread error\n";
-(static function (): void {
-    $scope = new Scope();
-    $scope->finally(say('finally of the scope'));
-    $group = await($scope->spawn(static function (): TaskGroup {
-        $group = new TaskGroup();
-        $group->spawn(static fn() => throw new RuntimeException('unread'));
-        delay(1);
-        return $group;
-    }));
-    $scope->spawn(static function (): void {
-        try {
-            delay(5000);
-        } finally {
-            delay(5);
-        }
-    });
-    suspend();
-    $scope->cancel();
-    $scope->cancel();
-    $scope->awaitAfterCancellation();
-})();
-delay(20);
+echo "-- the handler holds the group\n";
+$handlers = 0;
+for ($i = 0; $i < 20; $i++) {
+    (static function () use (&$handlers): void {
+        $scope = new Scope();
+        $scope->spawn(static function () use ($scope, &$handlers): void {
+            $group = new TaskGroup();
+            $scope->finally(static function () use ($group, &$handlers): void {
+                $group->cancel();
+                $handlers++;
+            });
+            try {
+                delay(5000);
+            } finally {
+                delay(1);
+            }
+        });
+        suspend();
+        $scope->cancel();
+        $scope->cancel();
+        $scope->awaitAfterCancellation();
+    })();
+}
+delay(5);
+var_dump($handlers);
 
 echo "-- the handler of a child throws\n";
 $root = new Scope();
@@ -179,8 +181,8 @@ finally of the parent
 bool(false)
 finally of the top
 bool(true)
--- the object goes before a group with an unread error
-finally of the scope
+-- the handler holds the group
+int(20)
 -- the handler of a child throws
 reported: from the child
 finally of the parent

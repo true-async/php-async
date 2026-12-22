@@ -123,7 +123,7 @@ scope_replay(zend_async_event_t *event, zend_async_event_callback_t *callback, z
 static zend_string *scope_info(zend_async_event_t *event);
 static bool scope_dispose(zend_async_event_t *scope_event);
 static void scope_cancel_by_user(zend_async_scope_t *scope, zend_object *cancellation, bool transfer_error);
-static bool scope_is_held(const async_scope_t *scope);
+static bool scope_must_stay_open(const async_scope_t *scope);
 static void scope_close_those_over(async_scope_t *scope);
 
 #define THROW_IF_SCHEDULER_CONTEXT \
@@ -1145,7 +1145,7 @@ static bool scope_catch_or_cancel(zend_async_scope_t *scope,
 		}
 
 		if (scope_is_empty(async_scope) &&
-			false == (async_scope->close_when_empty && scope_is_held(async_scope))) {
+			false == (async_scope->close_when_empty && scope_must_stay_open(async_scope))) {
 			ZEND_ASYNC_SCOPE_SET_CLOSED(&async_scope->scope);
 			async_scope_call_finally_handlers(async_scope);
 			return true;
@@ -1769,10 +1769,15 @@ static bool scope_can_be_disposed(zend_async_scope_t *zend_scope, bool with_zomb
 }
 
 /* Something still holds a scope of the tree. A TaskGroup or a finally iterator that ends may still report an
- * error to its scope, which cancels everything around it, finally handlers that wait to run included. */
-static bool scope_is_held(const async_scope_t *scope)
+ * error to its scope, which cancels everything around it, finally handlers that wait to run included.
+ * by_owner: a TaskGroup or another owner of a scope counts too. */
+static bool scope_is_held(const async_scope_t *scope, const bool by_owner)
 {
-	if (ZEND_ASYNC_SCOPE_IS_OWNER_PINNED(&scope->scope) || scope->borrowers > 0 || scope->finally_iterators > 0) {
+	if (scope->finally_iterators > 0) {
+		return true;
+	}
+
+	if (by_owner && (ZEND_ASYNC_SCOPE_IS_OWNER_PINNED(&scope->scope) || scope->borrowers > 0)) {
 		return true;
 	}
 
@@ -1785,7 +1790,7 @@ static bool scope_is_held(const async_scope_t *scope)
 			return true;
 		}
 
-		if (scope_is_held(child)) {
+		if (scope_is_held(child, by_owner)) {
 			return true;
 		}
 	}
@@ -1793,11 +1798,18 @@ static bool scope_is_held(const async_scope_t *scope)
 	return false;
 }
 
+/* A finally handler of the scope may be what keeps a TaskGroup alive, and it goes only when the scope is
+ * closed. With the Scope object gone nobody else would end that, so the group is not waited for then. */
+static bool scope_must_stay_open(const async_scope_t *scope)
+{
+	return scope_is_held(scope, scope->scope.scope_object != NULL);
+}
+
 /* Closes a scope that was cancelled again while its coroutines still ended, once all of it is over. */
 static void scope_close_if_over(async_scope_t *scope)
 {
 	if (EXPECTED(false == scope->close_when_empty) || ZEND_ASYNC_SCOPE_IS_DISPOSING(&scope->scope) ||
-		false == scope_is_empty(scope) || scope_is_held(scope)) {
+		false == scope_is_empty(scope) || scope_must_stay_open(scope)) {
 		return;
 	}
 
