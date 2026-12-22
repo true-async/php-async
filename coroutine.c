@@ -606,12 +606,19 @@ static void coroutine_release_unstarted(async_coroutine_t *coroutine)
 	}
 
 	if (fcall != NULL) {
+		zend_object *const exception = coroutine->coroutine.exception;
 		coroutine->coroutine.fcall = NULL;
 
 		/* To a cancellation that comes while a destructor waits, the coroutine is a started one. */
 		ZEND_COROUTINE_SET_STARTED(&coroutine->coroutine);
 		zend_fcall_release(fcall);
 		coroutine->coroutine.event.flags &= ~ZEND_COROUTINE_F_STARTED;
+
+		/* An argument that held the last reference to the scope has cancelled the coroutine again. */
+		if (UNEXPECTED(error != NULL && coroutine->coroutine.exception != exception)) {
+			OBJ_RELEASE(coroutine->coroutine.exception);
+			coroutine->coroutine.exception = exception;
+		}
 	}
 
 	if (error != NULL) {

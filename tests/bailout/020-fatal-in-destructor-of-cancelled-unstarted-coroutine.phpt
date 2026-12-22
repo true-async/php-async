@@ -7,8 +7,8 @@ if (getenv('USE_ZEND_ALLOC') === '0') die('skip needs the memory limit of the Ze
 --FILE--
 <?php
 /*
- * Such a coroutine has no fiber of its own and ends while others are suspended or queued. The fatal error must end the script as any
- * other, with the shutdown functions run and the waiting coroutines unwound.
+ * Such a coroutine ends while others are suspended or queued. The fatal error must end the script as
+ * any other, with the shutdown functions run and the waiting coroutines unwound.
  */
 use function Async\spawn;
 use function Async\suspend;

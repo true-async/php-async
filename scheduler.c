@@ -1175,7 +1175,6 @@ void async_shutdown_timer_stop(void)
 	timer->base.dispose(&timer->base);
 }
 
-/* cancellation: the exception handed to every coroutine, or NULL for the default one. */
 /* A cancellation for one coroutine, as if thrown at the given place. No backtrace: the shutdown makes
  * one per coroutine, and there may be thousands. */
 static zend_object *new_shutdown_cancellation(zend_string *filename, const zend_long lineno)
@@ -1222,6 +1221,11 @@ static void cancel_queued_coroutines(zend_object *cancellation, const bool only_
 	ZEND_HASH_FOREACH_VAL(&ASYNC_G(coroutines), current)
 	{
 		zend_coroutine_t *coroutine = Z_PTR_P(current);
+
+		/* Its exception handler runs while it is finalized, and may ask for this shutdown. */
+		if (ZEND_COROUTINE_IS_FINISHED(coroutine)) {
+			continue;
+		}
 
 		if (only_new && ((async_coroutine_t *) coroutine)->cancellation_thrown) {
 			continue;
