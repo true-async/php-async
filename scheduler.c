@@ -28,6 +28,7 @@
 #include "channel.h"
 #include "zend_common.h"
 #include "zend_observer.h"
+#include "main/php_output.h"
 
 ///////////////////////////////////////////////////////////
 /// STATIC DECLARATIONS AND CONSTANTS
@@ -1634,6 +1635,82 @@ bool async_scheduler_launch(void)
 	return zend_async_call_main_coroutine_start_handlers(&main_coroutine->coroutine);
 }
 
+/* Output callbacks are user code that may suspend, a read of a file included. The buffers of the
+ * main coroutine are flushed here, while it still has the context to suspend with: its finalization
+ * finds none left. False: a callback ended with a bailout. */
+static bool main_coroutine_flush_output(void)
+{
+	zend_object **exception_ptr = &EG(exception);
+	zend_object *prev_exception = NULL;
+	zend_object **prev_exception_ptr = &prev_exception;
+	zend_execute_data *const prev_execute_data = EG(current_execute_data);
+	volatile bool completed = true;
+
+	/* Without a frame below it, an exception or a cancellation that leaves the callback is a bailout,
+	 * and the output is lost. With one, the buffer goes out as it is, as in any other coroutine. */
+	zend_execute_data frame;
+	memset(&frame, 0, sizeof(frame));
+	frame.func = &root_function;
+	frame.prev_execute_data = prev_execute_data;
+
+	zend_exception_save_fast(exception_ptr, prev_exception_ptr);
+	EG(current_execute_data) = &frame;
+
+	zend_try
+	{
+		php_output_end_all();
+
+		/* Here as in zend_execute_script(): with a frame below it, an exception of the user handler
+		 * itself would be dropped instead of ending the request. */
+		EG(current_execute_data) = prev_execute_data;
+
+		if (UNEXPECTED(EG(exception) != NULL && Z_TYPE(EG(user_exception_handler)) != IS_UNDEF
+				&& false == zend_is_unwind_exit(EG(exception)) && false == zend_is_graceful_exit(EG(exception))
+				&& false == instanceof_function(EG(exception)->ce, async_ce_cancellation_exception))) {
+			zend_user_exception_handler();
+		}
+	}
+	zend_catch
+	{
+		completed = false;
+		/* The handlers left would run again at the finalization. */
+		php_output_deactivate();
+	}
+	zend_end_try();
+
+	EG(current_execute_data) = prev_execute_data;
+	zend_exception_restore_fast(exception_ptr, prev_exception_ptr);
+
+	return completed;
+}
+
+/* The last pass of a request with no coroutine left: the buffers opened since the script ended, or
+ * by a script that never used the scheduler. The engine flushes them next, with async switched off,
+ * where a callback that starts the scheduler leaves it running into the next request. False: a
+ * callback ended with a bailout. */
+bool async_scheduler_flush_output_at_shutdown(void)
+{
+	volatile bool completed = true;
+
+	if (EXPECTED(php_output_get_level() == 0)) {
+		return true;
+	}
+
+	zend_try
+	{
+		php_output_end_all();
+	}
+	zend_catch
+	{
+		completed = false;
+		/* The engine would run the same handlers again. */
+		php_output_deactivate();
+	}
+	zend_end_try();
+
+	return completed;
+}
+
 /**
  * A special function that is called when the main coroutine permanently loses the execution flow.
  * Exiting this function means that the entire PHP script has finished.
@@ -1641,7 +1718,7 @@ bool async_scheduler_launch(void)
  * This function is needed because the main coroutine runs differently from the others
  * — its logic cycle is broken.
  */
-bool async_scheduler_main_coroutine_suspend(const bool with_bailout)
+bool async_scheduler_main_coroutine_suspend(bool with_bailout)
 {
 	bool do_bailout = with_bailout;
 
@@ -1649,6 +1726,12 @@ bool async_scheduler_main_coroutine_suspend(const bool with_bailout)
 		if (!async_scheduler_launch()) {
 			return false;
 		}
+	}
+
+	/* A fatal error in a callback ends the request, the other coroutines with it. */
+	if (UNEXPECTED(false == main_coroutine_flush_output())) {
+		with_bailout = true;
+		do_bailout = true;
 	}
 
 	async_coroutine_t *coroutine = (async_coroutine_t *) ZEND_ASYNC_CURRENT_COROUTINE;
