@@ -78,6 +78,24 @@ static void fire_all_triggers(HashTable *triggers)
  * only the owning thread touches its own ASYNC_G(thread_channels) — no lock. */
 static void thread_channel_registry_add(async_thread_channel_t *ch)
 {
+	HashTable *channels = &ASYNC_G(thread_channels);
+
+	/* The registry alone would keep a channel nobody uses until the thread ends. Only a holder of a
+	 * reference can add one, so a count of one stays. */
+	if (UNEXPECTED(zend_hash_num_elements(channels) >= ASYNC_G(thread_channels_sweep_at))) {
+		zend_ulong index;
+		async_thread_channel_t *unused;
+
+		ZEND_HASH_FOREACH_NUM_KEY_PTR(channels, index, unused) {
+			if (zend_atomic_int_load(&unused->ref_count) == 1) {
+				zend_hash_index_del(channels, index);
+				unused->channel.event.dispose(&unused->channel.event);
+			}
+		} ZEND_HASH_FOREACH_END();
+
+		ASYNC_G(thread_channels_sweep_at) = MAX(THREAD_CHANNELS_SWEEP_MIN, 2 * zend_hash_num_elements(channels));
+	}
+
 	async_thread_channel_addref(ch);
 	zend_hash_index_add_ptr(&ASYNC_G(thread_channels), (zend_ulong)(uintptr_t) ch, ch);
 }
@@ -399,7 +417,7 @@ async_thread_channel_t *async_thread_channel_create(int32_t capacity)
 	return ch;
 }
 
-static void thread_channel_destroy(async_thread_channel_t *ch)
+static void thread_channel_free(async_thread_channel_t *ch)
 {
 	/* Close and notify waiters before destroying */
 	if (!ZEND_ASYNC_EVENT_IS_CLOSED(&ch->channel.event)) {
@@ -423,6 +441,27 @@ static void thread_channel_destroy(async_thread_channel_t *ch)
 
 	ASYNC_MUTEX_DESTROY(ch->mutex);
 	pefree(ch, 1);
+}
+
+/* A message in the buffer may hold the last reference to another channel, and so on along a chain of
+ * any length, so they are destroyed one after another, not one inside another. */
+static void thread_channel_destroy(async_thread_channel_t *ch)
+{
+	ch->next_dead = ASYNC_G(dead_channels);
+	ASYNC_G(dead_channels) = ch;
+
+	if (ASYNC_G(destroying_channels)) {
+		return;
+	}
+
+	ASYNC_G(destroying_channels) = true;
+
+	while ((ch = ASYNC_G(dead_channels)) != NULL) {
+		ASYNC_G(dead_channels) = ch->next_dead;
+		thread_channel_free(ch);
+	}
+
+	ASYNC_G(destroying_channels) = false;
 }
 
 void async_thread_channel_addref(async_thread_channel_t *ch)

@@ -46,6 +46,20 @@ unset($first, $second);
 echo await(spawn_thread(static fn() => $channel->recv())), "\n";
 $channel->send('still alive');
 echo $channel->recv(), "\n";
+
+echo "-- a long chain of channels, each in a message of the one before\n";
+$head = new ThreadChannel(1);
+await(spawn_thread(static function () use ($head) {
+    for ($tail = $head, $i = 0; $i < 20000; $i++, $tail = $next) {
+        $next = new ThreadChannel(1);
+        $tail->send([$i, $next]);
+    }
+}));
+[, $next] = $head->recv();
+await(Async\spawn(static function () use (&$next) {
+    $next = null;
+}));
+echo "dropped\n";
 ?>
 --EXPECT--
 -- the bootloader is loaded by every worker
@@ -59,3 +73,5 @@ Cannot transfer a resource between threads
 bool(true)
 through the received one
 still alive
+-- a long chain of channels, each in a message of the one before
+dropped

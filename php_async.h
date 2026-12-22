@@ -156,6 +156,11 @@ HashTable deadlock_channels;
  * thread's shutdown so workers parked on recv()/send() of a channel whose owner
  * finished without close() wake and exit. Thread-local — no cross-thread lock. */
 HashTable thread_channels;
+/* Entries of thread_channels at which those nobody else holds are dropped */
+uint32_t thread_channels_sweep_at;
+/* Channels waiting for thread_channel_destroy(), and whether it is at work */
+struct _async_thread_channel_s *dead_channels;
+bool destroying_channels;
 
 #ifdef PHP_WIN32
 #endif
