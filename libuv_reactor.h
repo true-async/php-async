@@ -124,14 +124,32 @@ struct _async_dns_addrinfo_t
 	uv_getaddrinfo_t uv_handle;
 };
 
+#ifndef PHP_WIN32
+/* Waits for the exit of one child, see libuv_child_watch_start() */
+typedef struct _libuv_child_watch_s libuv_child_watch_t;
+
+struct _libuv_child_watch_s
+{
+	pid_t pid;
+	int pidfd;           /* 0: none, the child is checked by a timer */
+	uv_handle_t *handle; /* uv_poll_t of the pidfd or uv_timer_t */
+	/* reaped is false when somebody else took the child and its status */
+	void (*on_exit)(libuv_child_watch_t *watch, bool reaped, int status);
+};
+#endif
+
+/* exec() without uv_spawn(), which needs SIGCHLD on Linux; it uses kqueue on macOS and BSD. */
+#if defined(__linux__) && defined(HAVE_POSIX_SPAWN_FILE_ACTIONS_ADDCHDIR_NP)
+#define ASYNC_EXEC_POSIX_SPAWN 1
+#endif
+
 struct _async_process_event_t
 {
 	zend_async_process_event_t event;
 #ifdef PHP_WIN32
 	HANDLE hJob;
 #else
-	/* The exit code is known and the waiters were told */
-	bool exit_recorded;
+	libuv_child_watch_t watch;
 #endif
 };
 
@@ -150,12 +168,20 @@ struct _async_exec_event_t
 {
 	zend_async_exec_event_t event;
 	uv_process_t *process;
+#ifdef ASYNC_EXEC_POSIX_SPAWN
+	/* Its pid is 0 when the command does not run */
+	libuv_child_watch_t watch;
+#endif
 	uv_pipe_t *stdout_pipe;
 	uv_pipe_t *stderr_pipe;
 	uv_process_options_t options;
 	/* Coroutine that initiated the exec — needed for PHPWRITE_CORO
 	 * so that PASSTHRU/SYSTEM output goes through the correct OB stack. */
 	zend_coroutine_t *coroutine;
+	/* Where libuv_exec() wants the exit code, or NULL */
+	int *exit_code;
+	/* EXEC_ARRAY: the index of the first line that the command adds to the array */
+	zend_long first_line_index;
 	/* Line parser state: pending incomplete line between chunks. */
 	char *line_buf;
 	size_t line_buf_len;   /* bytes used */

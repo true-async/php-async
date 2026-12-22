@@ -3,10 +3,6 @@ A SIGCHLD handler or SIG_IGN set during a wait takes full effect after it
 --SKIPIF--
 <?php
 if (!function_exists("pcntl_waitpid")) echo "skip pcntl required";
-ob_start();
-phpinfo(INFO_GENERAL);
-// Without them the reactor cannot hand a signal back to pcntl.
-if (!str_contains(ob_get_clean(), "Zend Signal Handling => enabled")) echo "skip Zend signals required";
 ?>
 --FILE--
 <?php
