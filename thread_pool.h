@@ -98,7 +98,8 @@ struct _async_thread_pool_s {
 	bool rotating;
 
 	/* While reload() tries the bootloader: the channel that is to replace
-	 * task_channel, and the live workers bound to it. */
+	 * task_channel, and the live workers bound to it. The pool releases it like
+	 * the pair above. */
 	async_thread_channel_t *next_channel;
 	int32_t next_workers;
 

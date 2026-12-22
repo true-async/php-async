@@ -1667,13 +1667,8 @@ static void thread_pool_reload_impl(async_thread_pool_t *pool, thread_pool_retir
 	pool->reload_in_progress = true;
 	const uint64_t rotation = ++pool->rotations_started;
 
-	/* No worker joins the current cohort until the rotation is over, so this is
-	 * the most tokens there can be. */
-	const int32_t max_tokens = MAX(1, zend_atomic_int_load(&pool->cohort_workers));
 	async_thread_channel_t *old_channel = POOL_TASK_CHANNEL(pool);
 	async_thread_channel_t *new_channel = async_thread_channel_create(old_channel->capacity);
-	async_thread_channel_t *notify = async_thread_channel_create(max_tokens);
-
 	const bool try_first = pool->bootloader_snapshot != NULL;
 
 	ASYNC_MUTEX_LOCK(pool->rotation_mutex);
@@ -1687,9 +1682,13 @@ static void thread_pool_reload_impl(async_thread_pool_t *pool, thread_pool_retir
 		/* A worker that boots nevertheless, after a cancelled wait, leaves */
 		async_thread_channel_close(new_channel);
 		thread_pool_release_channel(new_channel);
-		thread_pool_release_channel(notify);
 		return;
 	}
+
+	/* No worker joins the current cohort until the rotation is over, so this is
+	 * the most tokens there can be. */
+	const int32_t max_tokens = MAX(1, zend_atomic_int_load(&pool->cohort_workers));
+	async_thread_channel_t *notify = async_thread_channel_create(max_tokens);
 
 	/* Count the cohort and publish the pair as one step, or a worker leaving in
 	 * between would be waited for and never answer. Then wake the old cohort by
@@ -2092,6 +2091,10 @@ static void thread_pool_destroy(async_thread_pool_t *pool)
 	if (UNEXPECTED(pool->reload_notify != NULL)) {
 		thread_pool_release_channel(pool->reload_notify);
 		thread_pool_release_channel(pool->reload_old);
+	}
+
+	if (UNEXPECTED(pool->next_channel != NULL)) {
+		thread_pool_release_channel(pool->next_channel);
 	}
 
 	zend_hash_destroy(&pool->reload_waiters);
