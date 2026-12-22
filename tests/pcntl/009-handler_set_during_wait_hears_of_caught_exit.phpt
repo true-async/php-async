@@ -1,5 +1,8 @@
 --TEST--
 A SIGCHLD handler set during a wait hears of an exit that the reactor caught before the wait was cancelled
+--EXTENSIONS--
+pcntl
+posix
 --SKIPIF--
 <?php
 if (!function_exists("pcntl_waitid")) echo "skip pcntl_waitid() required";
