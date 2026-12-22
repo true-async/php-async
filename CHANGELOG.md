@@ -28,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The destructor of an argument of a coroutine cancelled before it started crashed the process when it threw, ended in a fatal error, passed the memory limit or suspended.** Such a coroutine was ended on the stack of another, suspended one; it now gets a fiber like any other. Evidence: 8 of the 15 cases of `tests/bailout/020` crash before, none after; `tests/coroutine/053`.
+- **A fatal error in a `finally()` handler, or in `valid()` of an iterator given to `await_all()`, crashed the process.** Evidence: `tests/bailout/021`.
+- **An exception thrown during a graceful shutdown broke off the `finally` blocks of the other coroutines**, and their exceptions were lost. Evidence: `tests/coroutine/054`.
 - **`exec()` crashed when another coroutine assigned something else to its `$output` variable while the command ran.** The reactor added the lines directly to the script's array, so a copy taken meanwhile got them too, and a debug build aborted when a timeout of another coroutine put the array into its backtrace. The lines are now collected apart and added to `$output` when the command ends, or when the call is cancelled; until then the variable does not change. Evidence: `tests/exec/067` crashes before, `tests/exec/068` aborts a debug build before, both pass after.
 - **`await()` on an object of a PHP class implementing `Async\Completable` crashed with SIGSEGV** (#363). The class is now refused when it is declared, see Changed. Evidence: `tests/await/098`, `099` crash before and pass after.
 - **`Scope::awaitAfterCancellation()` and `Scope::cancel()` accepted an object of any class**, against their signatures. They throw a `TypeError` now. Evidence: `tests/scope/080`.

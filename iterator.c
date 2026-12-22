@@ -558,8 +558,19 @@ void async_iterator_run(async_iterator_t *iterator)
 
 	ZEND_ASYNC_ADD_MICROTASK(&iterator->microtask);
 
-	iterate(iterator);
-	async_iterator_apply_exception(iterator);
+	zend_try
+	{
+		iterate(iterator);
+		async_iterator_apply_exception(iterator);
+	}
+	zend_catch
+	{
+		/* The microtask may still be queued, and the scope it would spawn into is about to be freed. */
+		iterator->state = ASYNC_ITERATOR_FINISHED;
+		iterator->microtask.is_cancelled = true;
+		zend_bailout();
+	}
+	zend_end_try();
 
 	if (iterator->state == ASYNC_ITERATOR_FINISHED && iterator->active_coroutines == 0 &&
 		iterator->completion_event != NULL) {

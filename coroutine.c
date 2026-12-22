@@ -589,6 +589,40 @@ void async_register_coroutine_ce(void)
 /// 3. Core Coroutine State Management
 ///////////////////////////////////////////////////////////
 
+/* A coroutine cancelled before it started: its callable is released, not called, and its cancellation
+ * is thrown, for async_coroutine_finalize() to take. Released before that, while the coroutine can
+ * still suspend, since a destructor of an argument may wait. */
+static void coroutine_release_unstarted(async_coroutine_t *coroutine)
+{
+	zend_async_waker_t *waker = coroutine->coroutine.waker;
+	zend_fcall_t *const fcall = coroutine->coroutine.fcall;
+	zend_object *error = NULL;
+
+	if (EXPECTED(waker != NULL)) {
+		waker->status = ZEND_ASYNC_WAKER_RESULT;
+		error = waker->error;
+		waker->error = NULL;
+		zend_async_waker_clean(&coroutine->coroutine);
+	}
+
+	if (fcall != NULL) {
+		coroutine->coroutine.fcall = NULL;
+
+		/* To a cancellation that comes while a destructor waits, the coroutine is a started one. */
+		ZEND_COROUTINE_SET_STARTED(&coroutine->coroutine);
+		zend_fcall_release(fcall);
+		coroutine->coroutine.event.flags &= ~ZEND_COROUTINE_F_STARTED;
+	}
+
+	if (error != NULL) {
+		if (UNEXPECTED(EG(exception) != NULL)) {
+			zend_exception_set_previous(EG(exception), error);
+		} else {
+			async_rethrow_exception(error);
+		}
+	}
+}
+
 ZEND_STACK_ALIGNED void async_coroutine_execute(async_coroutine_t *coroutine)
 {
 	bool should_start_graceful_shutdown = false;
@@ -598,31 +632,36 @@ ZEND_STACK_ALIGNED void async_coroutine_execute(async_coroutine_t *coroutine)
 
 	if (UNEXPECTED(waker == NULL || waker->status == ZEND_ASYNC_WAKER_IGNORED)) {
 
-		if (ZEND_COROUTINE_IS_CANCELLED(&coroutine->coroutine)) {
-			zend_try
-			{
-				if (EXPECTED(waker != NULL)) {
-					waker->status = ZEND_ASYNC_WAKER_RESULT;
-					zend_object *error = waker->error;
+		const bool is_cancelled = ZEND_COROUTINE_IS_CANCELLED(&coroutine->coroutine);
 
-					// Transfer error from the Waker to current context if it exists.
-					if (UNEXPECTED(error)) {
-						waker->error = NULL;
-						async_rethrow_exception(error);
-					}
-				}
+		zend_try
+		{
+			if (is_cancelled) {
+				coroutine_release_unstarted(coroutine);
+			}
+		}
+		zend_catch
+		{
+			ZEND_ASYNC_WAKER_DESTROY(&coroutine->coroutine);
+			is_bailout = true;
+			should_start_graceful_shutdown = true;
+		}
+		zend_end_try();
 
+		zend_try
+		{
+			if (is_cancelled) {
 				async_coroutine_finalize(coroutine);
 			}
-			zend_catch
-			{
-				is_bailout = true;
-				should_start_graceful_shutdown = true;
-			}
-			zend_end_try();
-		}
 
-		coroutine->coroutine.event.dispose(&coroutine->coroutine.event);
+			coroutine->coroutine.event.dispose(&coroutine->coroutine.event);
+		}
+		zend_catch
+		{
+			is_bailout = true;
+			should_start_graceful_shutdown = true;
+		}
+		zend_end_try();
 
 		if (EXPECTED(ZEND_ASYNC_CURRENT_COROUTINE == &coroutine->coroutine)) {
 			ZEND_ASYNC_CURRENT_COROUTINE = NULL;
@@ -701,17 +740,19 @@ ZEND_STACK_ALIGNED void async_coroutine_execute(async_coroutine_t *coroutine)
 		ZEND_ASYNC_CURRENT_COROUTINE = NULL;
 	}
 
+exit:
+
 	/* A memory-limit error is not a bailout: the engine reports it, unwinds
 	 * the coroutine with an exit (EG(delayed_oom), zend_handle_delayed_oom)
 	 * and the error state lasts until request shutdown. Function calls fail
 	 * silently in that state, so the request ends here, as for a fatal error,
 	 * rather than leaving the other coroutines running with no effect. */
 	if (UNEXPECTED(ZEND_HAS_OOM())) {
+		/* The limit may have been passed in C code, and then nothing has reported it yet. */
+		zend_handle_delayed_oom();
 		should_start_graceful_shutdown = true;
 		is_bailout = true;
 	}
-
-exit:
 
 	if (UNEXPECTED(should_start_graceful_shutdown)) {
 		/* OOM bailout: allocator is at limit; ZEND_ASYNC_SHUTDOWN() will hit
@@ -1159,6 +1200,8 @@ bool async_coroutine_cancel(zend_coroutine_t *zend_coroutine,
 			if (error && false == transfer_error) {
 				GC_ADDREF(error);
 			}
+		} else if (transfer_error) {
+			OBJ_RELEASE(error);
 		}
 
 		if (zend_coroutine->exception == NULL) {
