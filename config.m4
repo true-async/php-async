@@ -26,7 +26,7 @@ if test "$PHP_ASYNC" = "yes"; then
   PHP_NEW_EXTENSION([async],
     [async.c coroutine.c scope.c scheduler.c exceptions.c iterator.c async_API.c \
      context.c libuv_reactor.c future.c channel.c pool.c task_group.c fs_watcher.c \
-     thread.c thread_channel.c thread_pool.c cpu_info.c \
+     thread.c thread_channel.c thread_pool.c shared_table.c cpu_info.c \
      internal/allocator.c internal/circular_buffer.c internal/fuzz.c \
      zend_common.c],
     $ext_shared,,[-DZEND_ENABLE_STATIC_TSRMLS_CACHE=1])
