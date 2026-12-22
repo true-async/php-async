@@ -122,6 +122,9 @@ static bool
 scope_replay(zend_async_event_t *event, zend_async_event_callback_t *callback, zval *result, zend_object **exception);
 static zend_string *scope_info(zend_async_event_t *event);
 static bool scope_dispose(zend_async_event_t *scope_event);
+static void scope_cancel_by_user(zend_async_scope_t *scope, zend_object *cancellation, bool transfer_error);
+static bool scope_must_stay_open(const async_scope_t *scope);
+static void scope_close_those_over(async_scope_t *scope);
 
 #define THROW_IF_SCHEDULER_CONTEXT \
 	if (UNEXPECTED(ZEND_ASYNC_IS_SCHEDULER_CONTEXT)) { \
@@ -296,8 +299,7 @@ METHOD(cancel)
 
 	zend_async_scope_t *scope = &scope_object->scope->scope;
 
-	async_scope_mark_closed(scope);
-	ZEND_ASYNC_SCOPE_CANCEL(scope, cancellation, false, ZEND_ASYNC_SCOPE_IS_DISPOSE_SAFELY(scope));
+	scope_cancel_by_user(scope, cancellation, false);
 }
 
 METHOD(awaitCompletion)
@@ -728,8 +730,7 @@ METHOD(dispose)
 
 	async_scope_object_t *scope_object = THIS_SCOPE;
 	if (scope_object->scope != NULL) {
-		ZEND_ASYNC_SCOPE_CLOSE(&scope_object->scope->scope,
-							   ZEND_ASYNC_SCOPE_IS_DISPOSE_SAFELY(&scope_object->scope->scope));
+		scope_cancel_by_user(&scope_object->scope->scope, NULL, false);
 	}
 }
 
@@ -788,11 +789,9 @@ static void scope_timeout_coroutine_entry(void)
 	zend_object *exception =
 			async_new_exception(async_ce_cancellation_exception, "Scope has been disposed due to timeout");
 
-	async_scope_mark_closed(&scope->scope);
-
 	/* transfer_error = true: this exception is freshly created and owned here;
 	 * hand ownership to the cancel path so it is not leaked. */
-	ZEND_ASYNC_SCOPE_CANCEL(&scope->scope, exception, true, ZEND_ASYNC_SCOPE_IS_DISPOSE_SAFELY(&scope->scope));
+	scope_cancel_by_user(&scope->scope, exception, true);
 
 	/* Release the ref added in disposeAfterTimeout() and transferred to this
 	 * coroutine via scope_timeout_callback(). */
@@ -1071,6 +1070,46 @@ static zend_always_inline bool try_to_handle_exception(async_scope_t *current_sc
 													   zend_object *exception,
 													   async_coroutine_t *coroutine);
 
+static void scope_mark_cancelled(async_scope_t *scope)
+{
+	ZEND_ASYNC_SCOPE_SET_CANCELLED(&scope->scope);
+
+	if (scope->scope.scope_object != NULL) {
+		((async_scope_object_t *) scope->scope.scope_object)->is_cancelled = true;
+	}
+}
+
+/* disposeSafely() lets the running coroutines go on as zombies; a cancel() or dispose() after it is
+ * meant for them. The coroutines the first cancel() met have got their cancellation; one spawned after
+ * it is not cancelled by the next, nor are the finally handlers. */
+static void scope_cancel_zombies(async_scope_t *scope)
+{
+	for (uint32_t i = 0; i < scope->scope.scopes.length; i++) {
+		scope_cancel_zombies((async_scope_t *) scope->scope.scopes.data[i]);
+	}
+
+	for (uint32_t i = 0; i < scope->coroutines.length; i++) {
+		async_coroutine_t *coroutine = scope->coroutines.data[i];
+
+		if (ZEND_COROUTINE_IS_ZOMBIE(&coroutine->coroutine) && false == coroutine->cancellation_thrown) {
+			ZEND_ASYNC_CANCEL(&coroutine->coroutine, NULL, false);
+		}
+	}
+}
+
+/* A cancellation asked for by the user, by a method or a timeout. */
+static void scope_cancel_by_user(zend_async_scope_t *scope, zend_object *cancellation, const bool transfer_error)
+{
+	const bool is_safely = ZEND_ASYNC_SCOPE_IS_DISPOSE_SAFELY(scope);
+
+	if (false == is_safely) {
+		scope_cancel_zombies((async_scope_t *) scope);
+	}
+
+	async_scope_mark_closed(scope);
+	ZEND_ASYNC_SCOPE_CANCEL(scope, cancellation, transfer_error, is_safely);
+}
+
 static bool scope_catch_or_cancel(zend_async_scope_t *scope,
 								  zend_coroutine_t *coroutine,
 								  zend_async_scope_t *from_scope,
@@ -1101,11 +1140,23 @@ static bool scope_catch_or_cancel(zend_async_scope_t *scope,
 	// If the Scope::dispose() method was called by the user, and the Scope has fully completed execution at this point,
 	// we can transition it to the CLOSED status and invoke the finalizing handlers right here.
 	if (is_cancellation && SCOPE_IS_COMPLETELY_DONE(async_scope)) {
-		ZEND_ASYNC_SCOPE_SET_CLOSED(&async_scope->scope);
 		if (transfer_error) {
 			OBJ_RELEASE(exception);
 		}
-		async_scope_call_finally_handlers(async_scope);
+
+		if (scope_is_empty(async_scope) &&
+			false == (async_scope->close_when_empty && scope_must_stay_open(async_scope))) {
+			ZEND_ASYNC_SCOPE_SET_CLOSED(&async_scope->scope);
+			async_scope_call_finally_handlers(async_scope);
+			return true;
+		}
+
+		// A cancelled scope counts as done while its coroutines still end, and so does the parent of
+		// one. Nobody can wait for a closed scope, so scope_close_if_over() closes it after the last
+		// of them.
+		scope_mark_cancelled(async_scope);
+		async_scope->close_when_empty = true;
+
 		return true;
 	}
 
@@ -1139,11 +1190,7 @@ static bool scope_catch_or_cancel(zend_async_scope_t *scope,
 		goto exit_true;
 	}
 
-	ZEND_ASYNC_SCOPE_SET_CANCELLED(&async_scope->scope);
-
-	if (((async_scope_object_t *) async_scope->scope.scope_object) != NULL) {
-		((async_scope_object_t *) async_scope->scope.scope_object)->is_cancelled = true;
-	}
+	scope_mark_cancelled(async_scope);
 
 	// If an unexpected exception occurs during the function's execution, we combine them into one.
 	if (EG(exception)) {
@@ -1226,6 +1273,8 @@ static bool scope_try_to_dispose(zend_async_scope_t *scope)
 	}
 
 	if (false == SCOPE_CAN_BE_DISPOSED(async_scope)) {
+		// Whoever held the scope and lets it go comes here.
+		scope_close_those_over(async_scope);
 		return false;
 	}
 
@@ -1328,9 +1377,19 @@ static bool scope_dispose(zend_async_event_t *scope_event)
 	}
 
 	if (ZEND_ASYNC_EVENT_REFCOUNT(scope_event) > 1) {
-		ZEND_ASYNC_EVENT_DEL_REF(scope_event);
+		// Callbacks drop references of their own: with the last of them the scope must not go from under
+		// the loop, so this reference is given back after it.
+		ZEND_ASYNC_SCOPE_SET_DISPOSING(&scope->scope);
 		ZEND_ASYNC_CALLBACKS_NOTIFY(scope_event, NULL, NULL);
 		zend_async_callbacks_free(&scope->scope.event);
+		ZEND_ASYNC_SCOPE_CLR_DISPOSING(&scope->scope);
+
+		if (EXPECTED(ZEND_ASYNC_EVENT_REFCOUNT(scope_event) > 1)) {
+			ZEND_ASYNC_EVENT_DEL_REF(scope_event);
+		} else {
+			scope->scope.try_to_dispose(&scope->scope);
+		}
+
 		return true;
 	}
 
@@ -1392,7 +1451,15 @@ static bool scope_dispose(zend_async_event_t *scope_event)
 	scope_stop_dispose_timer(scope);
 
 	if (scope->scope.parent_scope) {
-		zend_async_scope_remove_child(scope->scope.parent_scope, &scope->scope);
+		zend_async_scope_t *parent_scope = scope->scope.parent_scope;
+		// With no child left the parent is disposed there, if nothing else keeps it.
+		const bool has_other_children = parent_scope->scopes.length > 1;
+
+		zend_async_scope_remove_child(parent_scope, &scope->scope);
+
+		if (has_other_children) {
+			scope_close_those_over((async_scope_t *) parent_scope);
+		}
 	}
 
 	if (scope->scope.context != NULL) {
@@ -1679,7 +1746,7 @@ static bool scope_can_be_disposed(zend_async_scope_t *zend_scope, bool with_zomb
 	// ZEND_ASYNC_SCOPE_F_OWNER_PINNED is set. The owner clears the flag in its
 	// dtor to release the pin. This prevents parent-cascade disposal from
 	// freeing a scope while the C-level owner still holds a raw pointer.
-	if (can_be_disposed && ZEND_ASYNC_SCOPE_IS_OWNER_PINNED(&scope->scope)) {
+	if (can_be_disposed && (ZEND_ASYNC_SCOPE_IS_OWNER_PINNED(&scope->scope) || scope->borrowers > 0 || scope->finally_iterators > 0)) {
 		return false;
 	}
 
@@ -1701,6 +1768,71 @@ static bool scope_can_be_disposed(zend_async_scope_t *zend_scope, bool with_zomb
 	return true;
 }
 
+/* Something still holds a scope of the tree. A TaskGroup or a finally iterator that ends may still report an
+ * error to its scope, which cancels everything around it, finally handlers that wait to run included.
+ * by_owner: a TaskGroup or another owner of a scope counts too. */
+static bool scope_is_held(const async_scope_t *scope, const bool by_owner)
+{
+	if (scope->finally_iterators > 0) {
+		return true;
+	}
+
+	if (by_owner && (ZEND_ASYNC_SCOPE_IS_OWNER_PINNED(&scope->scope) || scope->borrowers > 0)) {
+		return true;
+	}
+
+	for (uint32_t i = 0; i < scope->scope.scopes.length; i++) {
+		async_scope_t *child = (async_scope_t *) scope->scope.scopes.data[i];
+
+		// A child that is about to be disposed has yet to start its finally handlers.
+		if (child->finally_handlers != NULL && zend_hash_num_elements(child->finally_handlers) > 0 &&
+			SCOPE_CAN_BE_DISPOSED(child)) {
+			return true;
+		}
+
+		if (scope_is_held(child, by_owner)) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/* A finally handler of the scope may be what keeps a TaskGroup alive, and it goes only when the scope is
+ * closed. With the Scope object gone nobody else would end that, so the group is not waited for then. */
+static bool scope_must_stay_open(const async_scope_t *scope)
+{
+	return scope_is_held(scope, scope->scope.scope_object != NULL);
+}
+
+/* Closes a scope that was cancelled again while its coroutines still ended, once all of it is over. */
+static void scope_close_if_over(async_scope_t *scope)
+{
+	if (EXPECTED(false == scope->close_when_empty) || ZEND_ASYNC_SCOPE_IS_DISPOSING(&scope->scope) ||
+		false == scope_is_empty(scope) || scope_must_stay_open(scope)) {
+		return;
+	}
+
+	zend_object *prev_exception = NULL;
+	zend_exception_save_fast(&EG(exception), &prev_exception);
+
+	// Handlers that start fill the scope again: it is closed after them.
+	if (false == async_scope_call_finally_handlers(scope)) {
+		scope->close_when_empty = false;
+		ZEND_ASYNC_SCOPE_SET_CLOSED(&scope->scope);
+	}
+
+	zend_exception_restore_fast(&EG(exception), &prev_exception);
+}
+
+/* A hold on the scope has ended: the scope and those above it may have waited for that. */
+static void scope_close_those_over(async_scope_t *scope)
+{
+	for (; scope != NULL; scope = (async_scope_t *) scope->scope.parent_scope) {
+		scope_close_if_over(scope);
+	}
+}
+
 /**
  * Checks if scope is completed and notifies waiting callbacks.
  * If scope is completed, also recursively checks parent scopes
@@ -1718,6 +1850,8 @@ static void scope_check_completion_and_notify(async_scope_t *scope, bool with_zo
 		// running: those are what a disposeAfterTimeout() is for.
 		if (scope_is_empty(scope)) {
 			scope_stop_dispose_timer(scope);
+
+			scope_close_if_over(scope);
 		}
 
 		// Notify waiting callbacks for this scope
@@ -1855,6 +1989,8 @@ static zend_always_inline bool try_to_handle_exception(async_scope_t *current_sc
 static void async_scope_call_finally_handlers_dtor(finally_handlers_context_t *context)
 {
 	context->target = NULL;
+	zval_ptr_dtor(&context->params[0]);
+	ZVAL_UNDEF(&context->params[0]);
 }
 
 static bool async_scope_call_finally_handlers(async_scope_t *scope)
@@ -1879,12 +2015,14 @@ static bool async_scope_call_finally_handlers(async_scope_t *scope)
 	finally_context->params_count = 1;
 
 	if (scope->scope.scope_object != NULL) {
-		ZVAL_OBJ(&finally_context->params[0], scope->scope.scope_object);
+		// The user may drop the object before the handlers run.
+		ZVAL_OBJ_COPY(&finally_context->params[0], scope->scope.scope_object);
 	} else {
 		ZVAL_NULL(&finally_context->params[0]);
 	}
 
 	if (false == async_call_finally_handlers(finally_handlers, finally_context, 1)) {
+		zval_ptr_dtor(&finally_context->params[0]);
 		efree(finally_context);
 		zend_array_destroy(finally_handlers);
 		return false;
