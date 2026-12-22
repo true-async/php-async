@@ -18,6 +18,14 @@ class OnlyInParent
     public $value = 1;
 }
 
+class Facade
+{
+    public static function __callStatic(string $name, array $arguments): string
+    {
+        return $name;
+    }
+}
+
 $onlyInParent = new OnlyInParent;
 
 // An autoloader that throws from a callback: the closure is in the trace.
@@ -50,6 +58,10 @@ $tasks = [
         eval('class Job {} function run(Job $job) { throw new RuntimeException("task failed", 9); }');
         run(new Job);
     },
+    'class unknown here in the previous exception' => static function () {
+        eval('class DriverError extends Exception {}');
+        throw new RuntimeException('query failed', 5, new DriverError('connection refused'));
+    },
     'class unknown here in the result' => static function () {
         return new Job;
     },
@@ -62,6 +74,7 @@ $tasks = [
     'resource in the result' => static fn() => ['data' => 1, 'stream' => fopen('php://memory', 'r')],
     'class unknown to the worker' => static fn() => $onlyInParent->value,
     'built-in function' => 'strtoupper',
+    'magic method' => ['Facade', 'get'],
     'null' => static fn() => null,
 ];
 
@@ -95,10 +108,12 @@ closure in the trace: RuntimeException: task failed, code 7
 resource in the trace: RuntimeException: task failed, code 8, previous cause
 an exception that is its own previous: Exception: circle, code 0, its own previous
 class unknown here in the trace: RuntimeException: task failed, code 9
+class unknown here in the previous exception: RuntimeException: query failed, code 5
 class unknown here in the result: Async\ThreadTransferException: Failed to load the result of another thread, code 0, previous Cannot load transferred object: class "Job" not found
 resource in the exception: Async\ThreadTransferException: ErrorWithStream: with a stream, code 0
 resource in the result: Error: Cannot transfer a resource between threads, code 0
 class unknown to the worker: LogicException: no OnlyInParent in src, code 0
 built-in function: Async\ThreadPoolException: Failed to create task snapshot, code 0, previous Cannot transfer closure to another thread: strtoupper() is a built-in function, wrap it in a closure
+magic method: Async\ThreadPoolException: Failed to create task snapshot, code 0, previous Cannot transfer closure to another thread: the callable is a magic method, wrap it in a closure
 null: null
 other coroutine finished

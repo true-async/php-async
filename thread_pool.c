@@ -503,6 +503,10 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 			if (UNEXPECTED(async_future_shared_state_is_cancel_requested(state))) {
 				zend_atomic_int_dec(&pool->base.running_count);
 				zend_atomic_int_inc(&pool->base.completed_count);
+				/* An argument that failed to load; left pending, it would end the worker */
+				if (UNEXPECTED(EG(exception) != NULL)) {
+					zend_clear_exception();
+				}
 				thread_pool_reject_cancelled(state);
 				async_future_shared_state_delref(state);
 				async_thread_snapshot_destroy(snapshot);

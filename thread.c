@@ -1213,6 +1213,18 @@ static zend_object *thread_load_object_default(
 		if (Z_TYPE_P(prop) != IS_UNDEF) {
 			zval copy = {0};
 			thread_load_zval_inner(ctx, &copy, prop);
+
+			/* What stands in for an object of an unknown class does not get past a declared type */
+			if (UNEXPECTED(EG(exception) != NULL)) {
+				const zend_property_info *info = ce->properties_info_table[i];
+
+				if (info != NULL && ZEND_TYPE_IS_SET(info->type)
+					&& false == zend_verify_property_type(info, &copy, true)) {
+					async_thread_defer_release_ctx(ctx, &copy);
+					continue;
+				}
+			}
+
 			zval_ptr_dtor(&dst->properties_table[i]);
 			ZVAL_COPY_VALUE(&dst->properties_table[i], &copy);
 		}
@@ -1633,6 +1645,13 @@ static const char *async_thread_op_array_unshareable_function(const zend_op_arra
  * transfers (ThreadPool resubmits, channel resends) skip the scan. */
 static bool async_thread_check_op_array(zend_op_array *op_array)
 {
+	/* Z_PARAM_FUNC releases a trampoline: __call(), __callStatic(), Closure::__invoke() */
+	if (UNEXPECTED(op_array == NULL)) {
+		zend_throw_error(NULL, "Cannot transfer closure to another thread: "
+			"the callable is a magic method, wrap it in a closure");
+		return false;
+	}
+
 	if (UNEXPECTED(op_array->type != ZEND_USER_FUNCTION)) {
 		zend_throw_error(NULL,
 			"Cannot transfer closure to another thread: %s() is a built-in function, wrap it in a closure",
@@ -1707,7 +1726,8 @@ static bool thread_copy_callable(
 	thread_copy_ctx_t *ctx, const zend_fcall_t *fcall, async_thread_closure_copy_t *dst,
 	bool strip_scope, thread_transfer_ctx_t *parent_transfer)
 {
-	zend_op_array *src_op = &fcall->fci_cache.function_handler->op_array;
+	/* NULL for a magic method, which async_thread_check_op_array() refuses */
+	zend_op_array *src_op = (zend_op_array *) fcall->fci_cache.function_handler;
 
 	/* Validate before allocating anything in the arena. */
 	if (!async_thread_check_op_array(src_op)) {
