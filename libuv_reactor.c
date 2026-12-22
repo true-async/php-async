@@ -4845,7 +4845,11 @@ static zend_async_exec_event_t *libuv_new_exec_event(zend_async_exec_mode exec_m
  * replaced its value during the command. */
 static void exec_append_lines(zval *output, zval *lines)
 {
-	if (UNEXPECTED(Z_TYPE_P(output) != IS_ARRAY)) {
+	/* An array that never had an element: the lines can take its place, as they are numbered from 0. */
+	const bool is_new = Z_TYPE_P(output) == IS_ARRAY && zend_hash_num_elements(Z_ARRVAL_P(output)) == 0 &&
+						Z_ARRVAL_P(output)->nNextFreeElement == ZEND_LONG_MIN;
+
+	if (is_new || Z_TYPE_P(output) != IS_ARRAY) {
 		zval previous;
 
 		ZVAL_COPY_VALUE(&previous, output);
