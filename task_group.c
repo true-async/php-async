@@ -569,7 +569,6 @@ static void task_group_dtor_object(zend_object *object)
 	}
 
 	async_exception_unstash(&stash);
-	zend_object_std_dtor(object);
 }
 
 static void task_group_free_object(zend_object *object)
@@ -610,8 +609,10 @@ static void task_group_free_object(zend_object *object)
 		group->scope_object = NULL;
 	}
 
-	/* Scope is released in dtor_obj, but guard against leaks */
-	ZEND_ASSERT(group->scope == NULL && "Scope should have been released in dtor");
+	/* The dtor releases the scope; no dtor runs after a fatal error, and the scope goes with the request then. */
+	ZEND_ASSERT((group->scope == NULL || CG(unclean_shutdown)) && "Scope should have been released in dtor");
+
+	zend_object_std_dtor(object);
 }
 
 static HashTable *task_group_get_gc(zend_object *object, zval **table, int *n)
@@ -787,14 +788,18 @@ static void task_group_try_complete(async_task_group_t *group)
 	ZEND_ASYNC_CALLBACKS_NOTIFY(&group->event, NULL, NULL);
 	ZEND_ASYNC_EVENT_SET_CLOSED(&group->event);
 
+	/* The end of the request destroys every object, used or not: the tasks that a destructor started may outlive
+	 * the group's own scope. */
+	zend_async_scope_t *const scope = group->scope != NULL ? &group->scope->scope : ZEND_ASYNC_MAIN_SCOPE;
+
 	/* Fire finally handlers asynchronously */
-	if (group->finally_handlers != NULL && zend_hash_num_elements(group->finally_handlers) > 0) {
+	if (scope != NULL && group->finally_handlers != NULL && zend_hash_num_elements(group->finally_handlers) > 0) {
 		HashTable *handlers = group->finally_handlers;
 		group->finally_handlers = NULL;
 
 		finally_handlers_context_t *context = ecalloc(1, sizeof(finally_handlers_context_t));
 		context->target = group;
-		context->scope = &group->scope->scope;
+		context->scope = scope;
 		context->dtor = task_group_finally_handlers_dtor;
 		context->params_count = 1;
 		ZVAL_OBJ(&context->params[0], &group->std);
@@ -1574,6 +1579,11 @@ static void task_group_do_spawn(async_task_group_t *group,
 								int args_count,
 								HashTable *named_args)
 {
+	if (UNEXPECTED(group->scope == NULL)) {
+		async_throw_error("Cannot spawn tasks on a destroyed TaskGroup");
+		return;
+	}
+
 	/* Check sealed/completed */
 	if (UNEXPECTED(ASYNC_TASK_GROUP_IS_SEALED(group))) {
 		async_throw_error("Cannot spawn tasks on a closed TaskGroup");

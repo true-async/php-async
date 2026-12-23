@@ -1091,7 +1091,11 @@ bool async_coroutine_suspend(const bool from_main, const bool is_bailout)
 		 * kept handle's exception can still be reported; the pass after the script is too early, as
 		 * a shutdown function or a destructor may still await it. A user handler may start async
 		 * work, so the scheduler runs again until a report leaves nothing to run. */
-		const bool report = (EG(flags) & EG_FLAGS_IN_SHUTDOWN) && coroutine_can_report_exception();
+		bool report = (EG(flags) & EG_FLAGS_IN_SHUTDOWN) && coroutine_can_report_exception();
+#ifdef EG_FLAGS_BEFORE_DESTRUCTORS
+		/* The pass after the shutdown functions: a destructor may still await the handle. */
+		report = report && false == (EG(flags) & EG_FLAGS_BEFORE_DESTRUCTORS);
+#endif
 		/* The first generation goes to set_exception_handler(), the second, failures of reporting the
 		 * first, is fatal; later ones are dropped, or a report that fails again never ends. */
 		uint32_t generation = 0;
