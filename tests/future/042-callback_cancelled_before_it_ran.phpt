@@ -53,6 +53,14 @@ suspend();
 show('mapped', $holder->mapped);
 show('chained', $holder->chained);
 
+echo "map() has nothing to call for a failed source\n";
+$state = new FutureState();
+$scope = new Scope();
+$mapped = await($scope->spawn(static fn() => (new Future($state))->map($callback)));
+$state->error(new RuntimeException('source failed'));
+$scope->cancel();
+show('mapped', $mapped);
+
 echo "end\n";
 
 ?>
@@ -65,4 +73,6 @@ The source was settled already
 mapped: Async\AsyncCancellation, cancelled
 finally of the mapped
 chained: Async\AsyncCancellation, cancelled
+map() has nothing to call for a failed source
+mapped: RuntimeException, not cancelled
 end

@@ -184,6 +184,9 @@ typedef struct
 	zval current_child;
 } future_iterator_t;
 
+static void
+process_future_mapper(zend_future_t *parent_future, async_future_t *child_future_obj, const async_iterator_t *async_iter);
+
 /* Forward declarations for future_iterator functions */
 static void future_iterator_dtor(zend_object_iterator *iter);
 static zend_result future_iterator_valid(zend_object_iterator *iter);
@@ -261,11 +264,13 @@ static void future_iterator_dtor(zend_object_iterator *iter)
 
 /**
  * Settles a child whose callback will not be called any more, because the coroutine for it was cancelled
- * or could not be started: whoever awaits the child would wait forever.
+ * or could not be started: whoever awaits the child would wait forever. A cancellation takes nothing from a
+ * child whose callback was not to be called: it gets the outcome of its source.
  *
  * @param reason What to reject it with, NULL for a cancellation
  */
-static void future_child_reject_left(const async_future_t *child, zend_object *reason, future_iterator_t *iterator)
+static void future_child_reject_left(
+		zend_future_t *source, async_future_t *child, zend_object *reason, future_iterator_t *iterator)
 {
 	zend_future_t *child_future = (zend_future_t *) child->event;
 
@@ -275,6 +280,13 @@ static void future_child_reject_left(const async_future_t *child, zend_object *r
 
 	async_exception_stash_t stash;
 	async_exception_stash(&stash);
+
+	if (reason == NULL
+		&& child->mapper_type == (source->exception != NULL ? ASYNC_FUTURE_MAPPER_SUCCESS : ASYNC_FUTURE_MAPPER_CATCH)) {
+		process_future_mapper(source, child, NULL);
+		async_exception_unstash(&stash);
+		return;
+	}
 
 	if (reason != NULL) {
 		GC_ADDREF(reason);
@@ -304,7 +316,8 @@ static void future_iterator_reject_left(future_iterator_t *iterator, zend_object
 	zval *parent;
 
 	for (zend_ulong i = 0; (parent = zend_hash_index_find(iterator->future_queue, i)) != NULL; i++) {
-		HashTable *children = ASYNC_FUTURE_FROM_OBJ(Z_OBJ_P(parent))->child_futures;
+		const async_future_t *source = ASYNC_FUTURE_FROM_OBJ(Z_OBJ_P(parent));
+		HashTable *children = source->child_futures;
 		zval *child;
 
 		if (children == NULL) {
@@ -313,7 +326,10 @@ static void future_iterator_reject_left(future_iterator_t *iterator, zend_object
 
 		ZEND_HASH_FOREACH_VAL(children, child)
 		{
-			future_child_reject_left(ASYNC_FUTURE_FROM_OBJ(Z_OBJ_P(child)), refusal, refusal != NULL ? iterator : NULL);
+			future_child_reject_left((zend_future_t *) source->event,
+									 ASYNC_FUTURE_FROM_OBJ(Z_OBJ_P(child)),
+									 refusal,
+									 refusal != NULL ? iterator : NULL);
 		}
 		ZEND_HASH_FOREACH_END();
 	}
@@ -519,8 +535,6 @@ static void future_iterator_rewind(zend_object_iterator *iter)
 /* Forward declarations */
 static void shared_state_deliver(zend_future_shared_state_t *state);
 static void future_warn_unhandled(const zend_future_t *future, zend_object *exception);
-static void
-process_future_mapper(zend_future_t *parent_future, async_future_t *child_future_obj, const async_iterator_t *async_iter);
 static zend_result future_mappers_handler(async_iterator_t *iterator, zval *current, zval *key);
 static void async_future_callback_handler(zend_async_event_t *event,
 										  zend_async_event_callback_t *callback,
@@ -567,8 +581,10 @@ static bool zend_future_resolve(zend_async_event_t *event, void *iterator)
 	zend_apply_current_filename_and_line(&future->completed_filename, &future->completed_lineno);
 
 	/* An await() that ended early has marked the exception as caught, and is not there to take it. A cancellation
-	 * is no failure: a Future is often cancelled right after such an await(). */
+	 * is no failure: a Future is often cancelled right after such an await(). Nor is the one of a Future that an
+	 * await function did not need, having its results. */
 	if (UNEXPECTED(future->exception != NULL && event->callbacks.length == 0
+				   && 0 == (event->flags & ASYNC_FUTURE_F_NOT_NEEDED)
 				   && false == instanceof_function(future->exception->ce, async_ce_cancellation_exception))) {
 		ZEND_ASYNC_EVENT_CLR_EXC_CAUGHT(event);
 	}
@@ -613,6 +629,8 @@ static bool zend_future_add_callback(zend_async_event_t *event, zend_async_event
 		callback->callback(event, callback, &future->result, future->exception);
 		return EG(exception) == NULL;
 	}
+
+	event->flags &= ~ASYNC_FUTURE_F_NOT_NEEDED;
 
 	return zend_async_callbacks_push(event, callback);
 }
@@ -1032,7 +1050,8 @@ static zend_object *async_future_object_create(zend_class_entry *ce)
  */
 static void future_event_add_gc(const zend_future_t *future, zend_get_gc_buffer *gc_buffer, const bool with_subscriptions)
 {
-	if (future->exception != NULL) {
+	/* Not while the warning about it is still to come: the collector destroys an exception before the event reads it. */
+	if (future->exception != NULL && (ZEND_FUTURE_IS_EXCEPTION_CAUGHT(future) || ZEND_FUTURE_IS_IGNORED(future))) {
 		zend_get_gc_buffer_add_obj(gc_buffer, future->exception);
 	}
 
@@ -1734,9 +1753,12 @@ process_future_mapper(zend_future_t *parent_future, async_future_t *child_future
 		zend_clear_exception();
 	}
 
-	/* While the callback waited, another coroutine may have found the queue empty and ended the iterator. */
-	future_iterator_t *iterator =
-			async_iter != NULL && async_iter->state != ASYNC_ITERATOR_FINISHED ? async_iter->extended_data : NULL;
+	/* While the callback waited, another coroutine may have found the queue empty and ended the iterator. And a
+	 * cancelled coroutine calls no more callbacks: those behind this one get an iterator of their own. */
+	future_iterator_t *iterator = async_iter != NULL && async_iter->state != ASYNC_ITERATOR_FINISHED
+					&& false == async_coroutine_is_told_to_end(ZEND_ASYNC_CURRENT_COROUTINE)
+			? async_iter->extended_data
+			: NULL;
 
 	if (UNEXPECTED(ZEND_FUTURE_IS_COMPLETED(child_future))) {
 		/* Cancelled while its callback ran: a new failure has nowhere to go, the one of the source stays there. */
@@ -1825,8 +1847,16 @@ static zend_result future_mappers_handler(async_iterator_t *async_iter, zval *cu
 	ZVAL_UNDEF(current);
 	OBJ_RELEASE(&child_future_obj->std);
 
-	/* What a destructor has thrown is reported at the end, the other callbacks still run. */
-	async_apply_exception(&async_iter->exception);
+	/* Thrown by a destructor, it is nobody's Future: the scope reports it, and the other callbacks still run. */
+	if (UNEXPECTED(EG(exception) != NULL)) {
+		if (zend_is_unwind_exit(EG(exception)) || zend_is_graceful_exit(EG(exception))) {
+			return SUCCESS;
+		}
+
+		zend_object *exception = async_extract_exception();
+		async_spawn_and_throw(exception, NULL, 0);
+		OBJ_RELEASE(exception);
+	}
 
 	return SUCCESS;
 }
@@ -1935,7 +1965,6 @@ static void async_future_callback_handler(zend_async_event_t *event,
 		ZVAL_OBJ(&self, &future_obj->std);
 		Z_ADDREF(self);
 		zend_hash_next_index_insert(existing_iterator->future_queue, &self);
-		ZEND_ASYNC_EVENT_SET_EXCEPTION_HANDLED(event);
 		return;
 	}
 
@@ -1954,9 +1983,10 @@ static void async_future_callback_handler(zend_async_event_t *event,
 													  &new_iterator->it,
 													  NULL,
 													  future_mappers_handler,
+													  /* map() before the scheduler has started: the main scope */
 													  future_callback->scope != NULL
 															  ? async_scope_weak_resolve(future_callback->scope)
-															  : NULL,
+															  : ZEND_ASYNC_MAIN_SCOPE,
 													  0,                     /* concurrency: default */
 													  ZEND_COROUTINE_NORMAL, /* priority: default */
 													  0                      /* iterator size: default */
@@ -1970,6 +2000,8 @@ static void async_future_callback_handler(zend_async_event_t *event,
 	// Store iterator in extended_data so handler can access it
 	async_iter->extended_data = new_iterator;
 	async_iter->extended_dtor = future_async_iterator_dtor;
+	/* In the last coroutine and not when the scheduler drops the iterator: destructors of what the chain held may wait. */
+	async_iter->last_coroutine_dtor = future_async_iterator_dtor;
 
 	/* The source may settle while an exception unwinds the stack. It is not a refusal to spawn. */
 	async_exception_stash_t stash;
@@ -2020,7 +2052,7 @@ static void future_mapper_context_dispose(zend_coroutine_t *coroutine)
 	coroutine->extended_data = NULL;
 
 	if (context->child_future_obj != NULL) {
-		future_child_reject_left(context->child_future_obj, NULL, NULL);
+		future_child_reject_left(context->parent_future, context->child_future_obj, NULL, NULL);
 		OBJ_RELEASE(&context->child_future_obj->std);
 		context->child_future_obj = NULL;
 	}
@@ -2388,6 +2420,13 @@ static void shared_state_trigger_cb(zend_async_event_t *event,
 static void shared_state_deliver(zend_future_shared_state_t *state)
 {
 	zend_future_t *future = state->target_future;
+
+	/* isCompleted() may load the value in a coroutine, and an autoloader may wait: the trigger fires meanwhile. */
+	if (UNEXPECTED(state->is_delivering)) {
+		return;
+	}
+
+	state->is_delivering = true;
 
 	/* The Future may go as soon as it is settled, and its FutureState with it. */
 	async_future_shared_state_addref(state);

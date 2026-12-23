@@ -1490,6 +1490,8 @@ task_group_waiter_takes_error(const async_task_group_t *group, task_group_waiter
 	/* Reported by the group, or known to the script: the Future has nothing to warn about. */
 	if (false == is_task_set || is_handled) {
 		ZEND_FUTURE_SET_IGNORED(&waiter->future);
+	} else {
+		waiter->event.flags &= ~ASYNC_FUTURE_F_NOT_NEEDED;
 	}
 
 	return is_task_set;

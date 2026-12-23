@@ -115,8 +115,12 @@ static void thread_channel_registry_add(async_thread_channel_t *ch)
 void async_thread_channel_close_owned(void)
 {
 	async_thread_channel_t *ch;
-	ZEND_HASH_FOREACH_PTR(&ASYNC_G(thread_channels), ch) {
+	zend_ulong index;
+
+	ZEND_HASH_FOREACH_NUM_KEY_PTR(&ASYNC_G(thread_channels), index, ch) {
 		async_thread_channel_close(ch);
+		/* Out first: a message freed with the channel may look for its own channel in the registry. */
+		zend_hash_index_del(&ASYNC_G(thread_channels), index);
 		/* Release the registry's ref. The channel survives while a wrapper or a
 		 * worker still holds it; the woken worker drops the last ref and frees. */
 		ch->channel.event.dispose(&ch->channel.event);
@@ -608,6 +612,20 @@ static void async_thread_channel_dtor_object(zend_object *object)
 	zend_object_std_dtor(object);
 }
 
+/* Drops a reference, and the channel with its messages when only the registry of this thread is left. Others may wait
+ * for a message: a FutureState that nobody can receive any more rejects its Future. */
+static void thread_channel_release(async_thread_channel_t *channel)
+{
+	HashTable *channels = &ASYNC_G(thread_channels);
+	const zend_ulong index = (zend_ulong) (uintptr_t) channel;
+
+	channel->channel.event.dispose(&channel->channel.event);
+
+	if (zend_hash_num_elements(channels) > 0 && zend_hash_index_exists(channels, index)) {
+		thread_channel_registry_drop_unused(channels, index, channel);
+	}
+}
+
 /* The shell in transit and every object loaded from it hold a reference each: one shell, such as a
  * variable captured by the bootloader of a pool, may be loaded by many threads or by none. */
 static zend_object *async_thread_channel_transfer_obj(
@@ -617,7 +635,7 @@ static zend_object *async_thread_channel_transfer_obj(
 	async_thread_channel_t *channel = ASYNC_THREAD_CHANNEL_FROM_OBJ(object)->channel;
 
 	if (kind == ZEND_OBJECT_TRANSFER_RELEASE) {
-		channel->channel.event.dispose(&channel->channel.event);
+		thread_channel_release(channel);
 		return NULL;
 	}
 
@@ -641,17 +659,8 @@ static void async_thread_channel_free_object(zend_object *object)
 
 	if (obj->channel != NULL) {
 		async_thread_channel_t *channel = obj->channel;
-		HashTable *channels = &ASYNC_G(thread_channels);
-		const zend_ulong index = (zend_ulong) (uintptr_t) channel;
-
 		obj->channel = NULL;
-		channel->channel.event.dispose(&channel->channel.event);
-
-		/* Its messages may be what others wait for: a FutureState nobody can receive any more. The registry of this
-		 * thread holds a reference, so the channel is alive when it is in there. */
-		if (zend_hash_num_elements(channels) > 0 && zend_hash_index_exists(channels, index)) {
-			thread_channel_registry_drop_unused(channels, index, channel);
-		}
+		thread_channel_release(channel);
 	}
 }
 

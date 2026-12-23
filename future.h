@@ -23,6 +23,10 @@ typedef struct _async_future_state_s async_future_state_t;
 typedef struct _async_future_s async_future_t;
 typedef struct _zend_future_shared_state_s zend_future_shared_state_t;
 
+/* An await function has ended with its results, without this Future: a failure that comes later is nobody's. Beside
+ * the ZEND_FUTURE_F_* flags. Goes when somebody awaits the Future again. */
+#define ASYNC_FUTURE_F_NOT_NEEDED (1u << 15)
+
 /* Mapper types for Future transformations */
 typedef enum
 {
@@ -141,6 +145,9 @@ typedef struct _zend_future_shared_state_s {
 	/** Completed by nobody: the FutureState of the other thread went without complete() or error().
 	 *  Written under the mutex, before the trigger fires. */
 	bool abandoned;
+
+	/** Set by the destination thread, when it starts to load the value. */
+	bool is_delivering;
 
 	/** Trigger event bound to the destination thread's event loop */
 	zend_async_trigger_event_t *trigger;

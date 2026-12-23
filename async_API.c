@@ -491,6 +491,29 @@ await_ignore_late_errors(async_await_context_t *await_context, const zend_corout
 	ZEND_HASH_FOREACH_END();
 }
 
+/** Marks the pending Futures of the awaited array: the wait has its results without them. */
+static void await_mark_not_needed(const HashTable *futures)
+{
+	const zval *current;
+
+	ZEND_HASH_FOREACH_VAL(futures, current)
+	{
+		if (Z_TYPE_P(current) != IS_OBJECT || Z_OBJCE_P(current) != async_ce_future) {
+			continue;
+		}
+
+		zend_async_event_t *event = ZEND_ASYNC_OBJECT_TO_EVENT(Z_OBJ_P(current));
+
+		if (event != NULL && false == ZEND_ASYNC_EVENT_IS_CLOSED(event)) {
+			/* The loop over the array may have stopped before it came to this one. */
+			ZEND_ASYNC_EVENT_SET_RESULT_USED(event);
+			ZEND_ASYNC_EVENT_SET_EXC_CAUGHT(event);
+			event->flags |= ASYNC_FUTURE_F_NOT_NEEDED;
+		}
+	}
+	ZEND_HASH_FOREACH_END();
+}
+
 /**
  * The function is called to release resources for the callback structure.
  *
@@ -1275,6 +1298,8 @@ void async_await_futures(zval *iterable,
 leave:
 	if (UNEXPECTED(EG(exception) != NULL)) {
 		await_ignore_late_errors(await_context, coroutine, false);
+	} else if (futures != NULL) {
+		await_mark_not_needed(futures);
 	}
 
 	// The array belongs to the caller
