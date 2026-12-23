@@ -15,11 +15,16 @@ use function Async\delay;
 use function Async\spawn;
 use function Async\timeout;
 
+// The generator waits for its gate, which opens after the await function has returned.
 function items(Future $first): Generator
 {
+    global $gate;
+    $gate = new FutureState();
+    $opened = new Future($gate);
+
     yield $first;
     yield (new Future(new FutureState()))->ignore();
-    delay(10);
+    await($opened);
     echo "  the generator goes on\n";
     yield Future::completed('late')->ignore();
     echo "  never reached\n";
@@ -43,7 +48,8 @@ try {
     echo '  caught: ', $e->getMessage(), "\n";
 }
 
-delay(20);
+$gate->complete(null);
+delay(1);
 
 echo "enough results\n";
 $state = new FutureState();
@@ -53,7 +59,8 @@ spawn(static function () use ($state): void {
 });
 $first = await_any_or_fail(items(new Future($state)));
 echo "  $first\n";
-delay(20);
+$gate->complete(null);
+delay(1);
 
 echo "timeout\n";
 
@@ -63,7 +70,8 @@ try {
     echo "  timeout\n";
 }
 
-delay(20);
+$gate->complete(null);
+delay(1);
 
 echo "cancel\n";
 $coroutine = spawn(static fn() => await_all(items(never())));
@@ -76,7 +84,8 @@ try {
     echo "  cancelled\n";
 }
 
-delay(20);
+$gate->complete(null);
+delay(1);
 
 echo "exit\n";
 spawn(static fn() => await_all(items(never())));
