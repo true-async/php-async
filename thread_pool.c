@@ -2611,8 +2611,7 @@ METHOD(map)
 						results,
 						NULL,
 						false,
-						true,
-						false);
+						true);
 
 	zval_ptr_dtor(&futures_arr);
 

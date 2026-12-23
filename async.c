@@ -405,7 +405,6 @@ PHP_FUNCTION(Async_await_any_or_fail)
 						results,
 						NULL,
 						false,
-						false,
 						false);
 
 	if (EG(exception)) {
@@ -457,8 +456,7 @@ PHP_FUNCTION(Async_await_first_success)
 						results,
 						errors,
 						false,
-						false,
-						true);
+						false);
 
 	if (EG(exception)) {
 		zend_array_release(results);
@@ -517,8 +515,7 @@ PHP_FUNCTION(Async_await_all_or_fail)
 						// For awaitAll, it’s always necessary to fill the result with NULL,
 						// because the order of keys matters.
 						true,
-						preserve_key_order,
-						true);
+						preserve_key_order);
 
 	if (EG(exception)) {
 		zend_array_release(results);
@@ -558,8 +555,7 @@ PHP_FUNCTION(Async_await_all)
 						results,
 						errors,
 						fill_null,
-						preserve_key_order,
-						true);
+						preserve_key_order);
 
 	if (EG(exception)) {
 		zend_array_release(results);
@@ -612,8 +608,7 @@ PHP_FUNCTION(Async_await_any_of_or_fail)
 						results,
 						NULL,
 						false,
-						preserve_key_order,
-						false);
+						preserve_key_order);
 
 	if (EG(exception)) {
 		zend_array_release(results);
@@ -655,8 +650,7 @@ PHP_FUNCTION(Async_await_any_of)
 						results,
 						errors,
 						fill_null,
-						preserve_key_order,
-						true);
+						preserve_key_order);
 
 	if (EG(exception)) {
 		zend_array_release(results);

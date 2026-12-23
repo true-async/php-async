@@ -456,10 +456,16 @@ static HashTable *async_coroutine_object_gc(zend_object *object, zval **table, i
 		}
 
 		/* Add events HashTable contents */
-		zend_async_event_t *event;
+		zend_async_waker_trigger_t *trigger;
 		zval zval_object;
-		ZEND_HASH_FOREACH_PTR(&coroutine->waker.events, event)
+		ZEND_HASH_FOREACH_PTR(&coroutine->waker.events, trigger)
 		{
+			zend_async_event_t *event = trigger->event;
+
+			if (event == NULL) {
+				continue;
+			}
+
 			if (ZEND_ASYNC_EVENT_IS_REFERENCE(event) || ZEND_ASYNC_EVENT_IS_ZEND_OBJ(event)) {
 				ZVAL_OBJ(&zval_object, ZEND_ASYNC_EVENT_TO_OBJECT(event));
 				zend_get_gc_buffer_add_zval(buf, &zval_object);
@@ -911,6 +917,10 @@ void async_coroutine_finalize(async_coroutine_t *coroutine)
 		ZEND_ASYNC_EVENT_SET_ZVAL_RESULT(&coroutine->coroutine.event);
 		ZEND_COROUTINE_CLR_EXCEPTION_HANDLED(&coroutine->coroutine);
 		ZEND_ASYNC_CALLBACKS_NOTIFY(&coroutine->coroutine.event, &coroutine->coroutine.result, exception);
+
+		if (coroutine->late_error_ignored > 0) {
+			ZEND_COROUTINE_SET_EXCEPTION_HANDLED(&coroutine->coroutine);
+		}
 
 		if (exception != NULL && ZEND_COROUTINE_IS_EXCEPTION_HANDLED(&coroutine->coroutine)) {
 			ZEND_ASYNC_EVENT_SET_EXC_CAUGHT(&coroutine->coroutine.event);

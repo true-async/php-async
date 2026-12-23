@@ -94,6 +94,10 @@ struct _async_coroutine_s
 	 * cancellation this left in `coroutine.exception` counts only if the exception is caught. */
 	bool cancelled_while_unwinding;
 
+	/* How many await functions that collect errors instead of throwing them were given this coroutine and had
+	 * enough results before it ended: an exception it still throws counts as handled if there is one. */
+	uint32_t late_error_ignored;
+
 	/* PHP object handle. */
 	zend_object std;
 };

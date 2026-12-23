@@ -40,18 +40,16 @@ struct _async_await_context_t
 	unsigned int success_count;
 	/* If errors should be ignored */
 	bool ignore_errors;
+	/* If the coroutines that have not ended carry the mark of await_ignore_late_errors() */
+	bool late_errors_ignored;
 	/* If we need to fill missing results with null */
 	bool fill_missing_with_null;
 	/* If we need to preserve key order in results */
 	bool preserve_key_order;
-	/*
-	 * The flag indicates that all pending coroutines
-	 * must be cancelled once the wait completes, regardless of the outcome.
-	 */
-	bool cancel_on_exit;
 	/* Number of concurrent coroutines that can be executed */
 	unsigned int concurrency;
 	async_await_context_dtor_t dtor;
+	/* The awaited array, borrowed from the caller until the wait ends; NULL for a Traversable. */
 	HashTable *futures;
 	// Scope for the new coroutines
 	zend_async_scope_t *scope;
@@ -113,7 +111,6 @@ void async_await_futures(zval *iterable,
 						 HashTable *results,
 						 HashTable *errors,
 						 bool fill_missing_with_null,
-						 bool preserve_key_order,
-						 bool cancel_on_exit);
+						 bool preserve_key_order);
 
 #endif // ASYNC_API_H
