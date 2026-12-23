@@ -118,7 +118,6 @@ PHP_FUNCTION(Async_spawn_with)
 	int args_count = 0;
 	HashTable *named_args = NULL;
 
-	zend_async_scope_t *scope = NULL;
 	zend_object *scope_provider = NULL;
 	zend_fcall_info fci;
 	zend_fcall_info_cache fcc;
@@ -129,24 +128,20 @@ PHP_FUNCTION(Async_spawn_with)
 	Z_PARAM_VARIADIC_WITH_NAMED(args, args_count, named_args);
 	ZEND_PARSE_PARAMETERS_END();
 
-	// If scope_provider is an instance of async_ce_scope
-	if (instanceof_function(scope_provider->ce, async_ce_scope)) {
-		scope = &((async_scope_object_t *) scope_provider)->scope->scope;
-	}
+	ZEND_ASYNC_FCALL_DEFINE(fcall, fci, fcc, args, args_count, named_args);
 
-	async_coroutine_t *coroutine =
-			(async_coroutine_t *) (scope_provider ? ZEND_ASYNC_SPAWN_WITH_PROVIDER(scope_provider)
-												  : ZEND_ASYNC_SPAWN_WITH(scope));
+	async_coroutine_t *coroutine = async_spawn_with_provider(scope_provider, fcall, 0);
 
-	if (UNEXPECTED(EG(exception) != NULL)) {
+	if (UNEXPECTED(coroutine == NULL)) {
 		RETURN_THROWS();
 	}
 
-	ZEND_ASYNC_FCALL_DEFINE(fcall, fci, fcc, args, args_count, named_args);
+	if (UNEXPECTED(EG(exception) != NULL)) {
+		OBJ_RELEASE(&coroutine->std);
+		RETURN_THROWS();
+	}
 
-	coroutine->coroutine.fcall = fcall;
-
-	RETURN_OBJ_COPY(&coroutine->std);
+	RETURN_OBJ(&coroutine->std);
 }
 
 PHP_FUNCTION(Async_spawn_thread)

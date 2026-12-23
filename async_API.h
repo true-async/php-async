@@ -18,6 +18,7 @@
 
 #include <stdbool.h>
 
+#include "coroutine.h"
 #include "iterator.h"
 #include <Zend/zend_async_API.h>
 
@@ -85,6 +86,13 @@ typedef struct
 
 void async_api_register(void);
 void async_pool_api_register(void);
+
+/* Spawns a coroutine in the scope that the provider returns and calls its hooks when it is a SpawnStrategy.
+ * Takes over fcall, also on failure. Returns the coroutine with a reference for the caller; it may have ended
+ * already, since a hook may cancel it or wait. Returns NULL with an exception when the coroutine was not spawned
+ * or a hook threw, which cancels it. An exception may also come with a coroutine: from a destructor that the
+ * release of the Scope object ran. */
+async_coroutine_t *async_spawn_with_provider(zend_object *scope_provider, zend_fcall_t *fcall, int32_t priority);
 
 bool async_resolve_cancel_token(zend_object *token);
 

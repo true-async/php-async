@@ -234,13 +234,15 @@ shutdown function
 exit code 255
 -- an exception, the script is in the queue
 destructor
-Fatal error: Uncaught Exception: from the destructor
+Fatal error: Uncaught Async\AsyncCancellation: Coroutine cancelled
+Next Exception: from the destructor
   thrown
 shutdown function
 exit code 255
 -- an exception, a coroutine is in the queue
 destructor
-Fatal error: Uncaught Exception: from the destructor
+Fatal error: Uncaught Async\AsyncCancellation: Coroutine cancelled
+Next Exception: from the destructor
   thrown
 shutdown function
 exit code 255
@@ -257,6 +259,7 @@ destructor
 the finally block is over
 Fatal error: Uncaught Async\AsyncCancellation: Graceful shutdown
 Next Exception: ends the script
+Next Async\AsyncCancellation: Coroutine cancelled
 Next Exception: from the destructor
   thrown
 shutdown function
