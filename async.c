@@ -971,6 +971,21 @@ PHP_FUNCTION(Async_graceful_shutdown)
 	start_graceful_shutdown_with(cancellation);
 }
 
+static void iterate_free_source(zend_async_iterator_t *zend_iterator)
+{
+	async_iterator_t *iterator = (async_iterator_t *) zend_iterator;
+
+	if (iterator->zend_iterator != NULL) {
+		zend_iterator_dtor(iterator->zend_iterator);
+		iterator->zend_iterator = NULL;
+	}
+
+	if (iterator->fcall != NULL) {
+		zend_fcall_release(iterator->fcall);
+		iterator->fcall = NULL;
+	}
+}
+
 PHP_FUNCTION(Async_iterate)
 {
 	THROW_IF_ASYNC_OFF;
@@ -1137,14 +1152,11 @@ PHP_FUNCTION(Async_iterate)
 	// Only gives the reference back: the last coroutine disposes the scope, or has done so already
 	ZEND_ASYNC_EVENT_RELEASE(&iterator_scope->event);
 
-	if (async_iter->zend_iterator != NULL) {
-		zend_iterator_dtor(async_iter->zend_iterator);
-		async_iter->zend_iterator = NULL;
-	}
-
-	if (async_iter->fcall != NULL) {
-		zend_fcall_release(async_iter->fcall);
-		async_iter->fcall = NULL;
+	// A worker that the shutdown has not ended yet still uses them: the last one frees them then
+	if (async_iter->active_coroutines == 0) {
+		iterate_free_source(iterator);
+	} else {
+		async_iter->last_coroutine_dtor = iterate_free_source;
 	}
 
 	/* Merge exceptions: iterator exception takes priority */

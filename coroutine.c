@@ -866,6 +866,17 @@ void async_coroutine_finalize(async_coroutine_t *coroutine)
 			}
 		}
 
+		// A cancelled coroutine that awaited the cancelled tasks of a TaskGroup ends by a cancellation too.
+		if (exception != NULL && async_coroutine_is_told_to_end(&coroutine->coroutine)) {
+			zend_object *cancellation = async_find_only_cancellation(exception);
+
+			if (cancellation != NULL && cancellation != exception) {
+				GC_ADDREF(cancellation);
+				OBJ_RELEASE(exception);
+				exception = cancellation;
+			}
+		}
+
 		// Hold the exception inside coroutine if it is not NULL.
 		if (exception != NULL) {
 			if (coroutine->coroutine.exception != NULL) {
@@ -1124,7 +1135,9 @@ bool async_coroutine_resume(zend_coroutine_t *coroutine, zend_object *error, con
 	if (error != NULL) {
 		if (waker->error != NULL) {
 
-			if (false == instanceof_function(error->ce, ZEND_ASYNC_GET_CE(ZEND_ASYNC_EXCEPTION_CANCELLATION))) {
+			/* The tasks of a TaskGroup are cancelled with the coroutine that awaits them: their
+			 * CompositeException does not replace its cancellation. */
+			if (async_find_only_cancellation(error) == NULL) {
 				zend_exception_set_previous(error, waker->error);
 				waker->error = error;
 
@@ -1559,6 +1572,13 @@ static zend_result finally_handlers_iterator_handler(async_iterator_t *iterator,
 			}
 			// Throw graceful/unwind exit and stop iteration
 			async_rethrow_exception(current_exception);
+			return SUCCESS;
+		}
+
+		// A handler that was cancelled has not failed
+		if (async_coroutine_is_told_to_end(ZEND_ASYNC_CURRENT_COROUTINE)
+			&& async_find_only_cancellation(current_exception) != NULL) {
+			OBJ_RELEASE(current_exception);
 			return SUCCESS;
 		}
 

@@ -44,7 +44,6 @@ struct _async_task_group_s
 	 * group->event == all() semantics.
 	 * Flags used:
 	 *   ASYNC_TASK_GROUP_F_SEALED          — sealed for new tasks (spawn rejected)
-	 *   ZEND_ASYNC_EVENT_F_EXCEPTION_HANDLED — errors handled (toggle)
 	 *   ASYNC_TASK_GROUP_F_COMPLETED       — terminal: all tasks done, event CLOSED */
 	zend_async_event_t event;
 
@@ -113,6 +112,8 @@ extern zend_class_entry *async_ce_task_set;
 #define ASYNC_TASK_GROUP_FROM_EVENT(ev) ((async_task_group_t *) (ev))
 
 /* API */
+/* iterate() has taken the item and ends before its callback got it: the error of the task is not handled. */
+void async_task_group_iterator_item_dropped(const zend_object_iterator *iterator, const zval *item);
 zend_async_group_t *async_new_group(uint32_t concurrency, uint32_t queue_limit, zend_object *scope);
 void async_register_task_group_ce(void);
 void async_register_task_set_ce(void);

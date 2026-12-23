@@ -51,6 +51,10 @@ PHP_ASYNC_API ZEND_COLD zend_object *async_throw_service_unavailable(const char 
 PHP_ASYNC_API ZEND_COLD zend_object *async_new_composite_exception(void);
 PHP_ASYNC_API void
 async_composite_exception_add_exception(zend_object *composite, zend_object *exception, bool transfer);
+/* The message; for a CompositeException without one, those of its exceptions. */
+zend_string *async_exception_get_message(zend_object *exception);
+/* The exception when it is a cancellation, the first one of a CompositeException made of nothing else, or NULL. */
+zend_object *async_find_only_cancellation(zend_object *exception);
 bool async_spawn_and_throw(zend_object *exception, zend_async_scope_t *scope, int32_t priority);
 void async_apply_exception_to_context(zend_object *exception);
 zend_object *async_extract_exception(void);

@@ -85,6 +85,8 @@ extern zend_class_entry *async_ce_future;
 void async_register_future_ce(void);
 
 /* API function implementations */
+/* Whether an await() on the Future, or on all that map() and the like have made of it, ended early: nobody waits. */
+bool async_future_is_abandoned(const zend_future_t *future);
 zend_future_t *async_future_create(void);
 zend_future_t *async_new_future(bool thread_safe, size_t extra_size);
 zend_object *async_new_future_obj(zend_future_t *future);

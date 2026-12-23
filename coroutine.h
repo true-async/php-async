@@ -118,6 +118,13 @@ void async_coroutine_finalize_from_scheduler(async_coroutine_t *coroutine);
 bool async_coroutine_suspend(const bool from_main, const bool is_bailout);
 void async_coroutine_report_unobserved_exceptions(bool use_handler);
 void async_coroutine_unobserved_exceptions_dtor(void);
+/* Whether the coroutine was told to end. One that a safe cancellation has left running was not. */
+static zend_always_inline bool async_coroutine_is_told_to_end(const zend_coroutine_t *coroutine)
+{
+	return ZEND_COROUTINE_IS_CANCELLED(coroutine)
+			&& (false == ZEND_COROUTINE_IS_ZOMBIE(coroutine) || ((const async_coroutine_t *) coroutine)->cancellation_thrown);
+}
+
 bool async_coroutine_resume(zend_coroutine_t *coroutine, zend_object *error, const bool transfer_error);
 bool async_coroutine_cancel(zend_coroutine_t *zend_coroutine,
 							zend_object *error,
