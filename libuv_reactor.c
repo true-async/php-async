@@ -59,6 +59,12 @@
 #error "this php-async needs php-src with the async ABI 0.28 or later"
 #endif
 
+/* Set once libuv has started its thread pool, which the threads of the process share. */
+static zend_atomic_bool threadpool_started = ZEND_ATOMIC_BOOL_INITIALIZER(false);
+
+/* The loop, for a call that libuv hands to its thread pool. */
+#define UVLOOP_FOR_THREADPOOL (zend_atomic_bool_store(&threadpool_started, true), UVLOOP)
+
 #ifdef ZEND_SIGNALS
 #include "Zend/zend_signal.h"
 
@@ -444,11 +450,45 @@ static void libuv_debug_dump_handle(uv_handle_t *handle, void *arg)
 }
 #endif
 
+#ifndef PHP_WIN32
+/* {{{ libuv_restart_threadpool */
+static void libuv_noop_work(uv_work_t *work)
+{
+	(void) work;
+}
+
+/* At exit libuv joins the threads of its pool. Up to 1.53 a forked child counts those of the
+ * parent, which it does not have, and waits for them forever. The first work submitted in the
+ * child starts threads of its own. */
+static void libuv_restart_threadpool(void)
+{
+	uv_loop_t loop;
+	uv_work_t work;
+
+	if (uv_loop_init(&loop) != 0) {
+		return;
+	}
+
+	if (uv_queue_work(&loop, &work, libuv_noop_work, NULL) == 0) {
+		uv_run(&loop, UV_RUN_DEFAULT);
+	}
+
+	uv_loop_close(&loop);
+}
+/* }}} */
+#endif
+
 /* {{{ libuv_after_fork_child */
 /* Child inherited the parent's libuv loop (shared epoll backend); give it its own
- * via uv_loop_fork(). libuv already reset the threadpool (its own atfork handler). */
+ * via uv_loop_fork(). */
 void libuv_after_fork_child(void)
 {
+#ifndef PHP_WIN32
+	if (zend_atomic_bool_load(&threadpool_started)) {
+		libuv_restart_threadpool();
+	}
+#endif
+
 	if (!ASYNC_G(reactor_started)) {
 		return;
 	}
@@ -2982,7 +3022,7 @@ static bool libuv_queue_task(zend_async_task_t *task)
 	wrapper->task = task;
 
 	/* Queue the work to libuv's thread pool */
-	int error = uv_queue_work(UVLOOP, &wrapper->uv_req, libuv_task_work_cb, libuv_task_after_work_cb);
+	int error = uv_queue_work(UVLOOP_FOR_THREADPOOL, &wrapper->uv_req, libuv_task_work_cb, libuv_task_after_work_cb);
 
 	if (error < 0) {
 		pefree(wrapper, 0);
@@ -3754,7 +3794,7 @@ static zend_async_dns_nameinfo_t *libuv_getnameinfo(const struct sockaddr *addr,
 	async_dns_nameinfo_t *name_info =
 			pecalloc(1, extra_size != 0 ? sizeof(async_dns_nameinfo_t) + extra_size : sizeof(async_dns_nameinfo_t), 0);
 
-	const int error = uv_getnameinfo(UVLOOP, &name_info->uv_handle, on_nameinfo_event, addr, flags);
+	const int error = uv_getnameinfo(UVLOOP_FOR_THREADPOOL, &name_info->uv_handle, on_nameinfo_event, addr, flags);
 
 	if (error < 0) {
 		async_rethrow_exception(async_new_exception(
@@ -3889,7 +3929,7 @@ libuv_getaddrinfo(const char *node, const char *service, const struct addrinfo *
 	async_dns_addrinfo_t *addr_info =
 			pecalloc(1, extra_size != 0 ? sizeof(async_dns_addrinfo_t) + extra_size : sizeof(async_dns_addrinfo_t), 0);
 
-	const int error = uv_getaddrinfo(UVLOOP, &addr_info->uv_handle, on_addrinfo_event, node, service, hints);
+	const int error = uv_getaddrinfo(UVLOOP_FOR_THREADPOOL, &addr_info->uv_handle, on_addrinfo_event, node, service, hints);
 
 	if (error < 0) {
 		async_rethrow_exception(async_new_exception(
@@ -6095,7 +6135,7 @@ static void io_sendfile_zc_cb(uv_fs_t *fs_request);
 /* Submit the rest of the slice. A failure completes the request. */
 static void sendfile_submit_rest(async_sendfile_req_t *req)
 {
-	const int err = uv_fs_sendfile(UVLOOP, &req->base.fs_req,
+	const int err = uv_fs_sendfile(UVLOOP_FOR_THREADPOOL, &req->base.fs_req,
 			req->dst_io->crt_fd, req->base.io->crt_fd,
 			req->offset, req->remaining, io_sendfile_zc_cb);
 	if (UNEXPECTED(err < 0)) {
@@ -6466,7 +6506,7 @@ libuv_io_sendfile(zend_async_io_t *out_io_base, zend_async_io_t *in_io_base,
 		tw->offset     = offset;
 		tw->remaining  = length;
 
-		const int werr = uv_queue_work(UVLOOP, &tw->work, io_transmitfile_work_cb,
+		const int werr = uv_queue_work(UVLOOP_FOR_THREADPOOL, &tw->work, io_transmitfile_work_cb,
 									   io_transmitfile_after_cb);
 		if (UNEXPECTED(werr < 0)) {
 			pefree(tw, 0);
@@ -6488,7 +6528,7 @@ libuv_io_sendfile(zend_async_io_t *out_io_base, zend_async_io_t *in_io_base,
 
 	req->base.fs_req.data = req;
 
-	const int err = uv_fs_sendfile(UVLOOP, &req->base.fs_req,
+	const int err = uv_fs_sendfile(UVLOOP_FOR_THREADPOOL, &req->base.fs_req,
 			out_io->crt_fd, in_io->crt_fd,
 			offset, length, io_sendfile_zc_cb);
 	if (UNEXPECTED(err < 0)) {
@@ -6579,7 +6619,7 @@ libuv_fs_open(const char *path, const int flags, const int mode)
 	state->io = io;
 	state->fs_req.data = state;
 
-	const int err = uv_fs_open(UVLOOP, &state->fs_req, path, flags, mode,
+	const int err = uv_fs_open(UVLOOP_FOR_THREADPOOL, &state->fs_req, path, flags, mode,
 			libuv_fs_open_cb);
 	if (UNEXPECTED(err < 0)) {
 		async_throw_error("Failed to start open: %s", uv_strerror(err));
@@ -7014,7 +7054,7 @@ static bool io_file_read_dispatch(async_io_t *io, async_io_req_t *req)
 	/* Use offset=-1 so libuv calls read() instead of pread().
 	 * This moves the kernel file offset, keeping dup'd fds in sync. */
 	const int error =
-			uv_fs_read(UVLOOP, &req->fs_req, io->crt_fd, &read_buffer, 1, -1, io_file_read_cb);
+			uv_fs_read(UVLOOP_FOR_THREADPOOL, &req->fs_req, io->crt_fd, &read_buffer, 1, -1, io_file_read_cb);
 
 	if (UNEXPECTED(error < 0)) {
 		req->base.transferred = -1;
@@ -7067,7 +7107,7 @@ static bool io_file_write_dispatch(async_io_t *io, async_io_req_t *req)
 #endif
 
 	const int error =
-			uv_fs_write(UVLOOP, &req->fs_req, io->crt_fd, &write_buffer, 1, offset, io_file_write_cb);
+			uv_fs_write(UVLOOP_FOR_THREADPOOL, &req->fs_req, io->crt_fd, &write_buffer, 1, offset, io_file_write_cb);
 
 	if (UNEXPECTED(error < 0)) {
 		req->base.transferred = -1;
@@ -7557,7 +7597,7 @@ static zend_async_io_req_t *libuv_io_flush(zend_async_io_t *io_base)
 	req->io = io;
 	req->fs_req.data = req;
 
-	const int error = uv_fs_fsync(UVLOOP, &req->fs_req, io->crt_fd, io_file_flush_cb);
+	const int error = uv_fs_fsync(UVLOOP_FOR_THREADPOOL, &req->fs_req, io->crt_fd, io_file_flush_cb);
 
 	if (UNEXPECTED(error < 0)) {
 		async_throw_error("Failed to start file flush: %s", uv_strerror(error));
@@ -7657,7 +7697,7 @@ static zend_async_io_req_t *libuv_io_stat(zend_async_io_t *io_base, zend_stat_t 
 	req->base.buf = (char *) stat_buffer;
 	req->fs_req.data = req;
 
-	const int error = uv_fs_fstat(UVLOOP, &req->fs_req, io->crt_fd, io_file_stat_cb);
+	const int error = uv_fs_fstat(UVLOOP_FOR_THREADPOOL, &req->fs_req, io->crt_fd, io_file_stat_cb);
 
 	if (UNEXPECTED(error < 0)) {
 		async_throw_error("Failed to start file stat: %s", uv_strerror(error));
