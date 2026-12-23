@@ -2148,6 +2148,31 @@ static zend_always_inline bool scheduler_next_tick(void)
 	return false;
 }
 
+/* EG(delayed_oom) belongs to the coroutine that passed memory_limit, but lies in a global: a coroutine that
+ * waits while the error unwinds it takes the state along. Left behind, it makes every function call of the
+ * other coroutines fail, and the first of them to end takes the error for its own. */
+static zend_always_inline void delayed_oom_park(zend_oom_info *parked)
+{
+	*parked = EG(delayed_oom);
+	memset(&EG(delayed_oom), 0, sizeof(EG(delayed_oom)));
+}
+
+static void delayed_oom_unpark(const zend_oom_info *parked)
+{
+	zend_oom_info *info = &EG(delayed_oom);
+
+	/* An allocation of the scheduler may have passed the limit meanwhile: this coroutine ends anyway. */
+	if (info->message != NULL) {
+		zend_string_release(info->message);
+	}
+
+	if (info->filename != NULL) {
+		zend_string_release(info->filename);
+	}
+
+	*info = *parked;
+}
+
 bool async_scheduler_coroutine_suspend(void)
 {
 	//
@@ -2175,6 +2200,18 @@ bool async_scheduler_coroutine_suspend(void)
 	}
 
 	zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
+
+	/* An allocation past memory_limit succeeds, and its error waits for the next check of the VM. The
+	 * coroutine that made it ends here: were it to wait, it would keep that memory, the coroutines could
+	 * reach the hard limit together, which ends the process, and whichever ran next would get the error. */
+	if (UNEXPECTED(EG(delayed_oom).state == ZEND_OOM_STATE_PENDING && coroutine != NULL
+				   && EG(current_execute_data) != NULL)) {
+		zend_async_waker_clean(coroutine);
+		zend_exception_restore_fast(exception_ptr, prev_exception_ptr);
+		zend_clear_exception();
+		zend_handle_delayed_oom();
+		return false;
+	}
 
 	//
 	// Before suspending the coroutine,
@@ -2245,7 +2282,20 @@ bool async_scheduler_coroutine_suspend(void)
 		zend_apply_current_filename_and_line(&coroutine->waker->filename, &coroutine->waker->lineno);
 	}
 
-	if (UNEXPECTED(scheduler_next_tick())) {
+	zend_oom_info parked_oom;
+	const bool is_oom_parked = ZEND_HAS_OOM();
+
+	if (UNEXPECTED(is_oom_parked)) {
+		delayed_oom_park(&parked_oom);
+	}
+
+	const bool is_bailout = scheduler_next_tick();
+
+	if (UNEXPECTED(is_oom_parked)) {
+		delayed_oom_unpark(&parked_oom);
+	}
+
+	if (UNEXPECTED(is_bailout)) {
 		/* Bailout received. Restore our coroutine context before propagating. */
 		ZEND_ASYNC_CURRENT_COROUTINE = coroutine;
 		zend_bailout();
