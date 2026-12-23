@@ -1976,6 +1976,11 @@ bool async_scheduler_coroutine_enqueue(zend_coroutine_t *coroutine)
 			coroutine->waker = waker;
 		}
 
+		if (UNEXPECTED(coroutine->scope == NULL && false == ZEND_COROUTINE_IS_STARTED(coroutine))) {
+			async_throw_error("The coroutine has no scope assigned");
+			return false;
+		}
+
 		if (UNEXPECTED(circular_buffer_push_ptr_with_resize(&ASYNC_G(coroutine_queue), coroutine) == FAILURE)) {
 			async_throw_error("Failed to enqueue coroutine");
 		} else {
@@ -1992,13 +1997,6 @@ bool async_scheduler_coroutine_enqueue(zend_coroutine_t *coroutine)
 
 				// Notify scope that a new coroutine has been enqueued
 				zend_async_scope_t *scope = coroutine->scope;
-
-				if (UNEXPECTED(scope == NULL)) {
-					// throw error if the coroutine has no scope
-					coroutine->waker->status = ZEND_ASYNC_WAKER_NO_STATUS;
-					async_throw_error("The coroutine has no scope assigned");
-					return false;
-				}
 
 				if (UNEXPECTED(zend_hash_index_add_ptr(&ASYNC_G(coroutines),
 													   ((async_coroutine_t *) coroutine)->std.handle,

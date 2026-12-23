@@ -317,6 +317,11 @@ static void coroutine_object_destroy(zend_object *object)
 		zend_fiber *fiber = (zend_fiber *) coroutine->coroutine.extended_data;
 		fiber->coroutine = NULL;
 		coroutine->coroutine.extended_data = NULL;
+
+		/* The garbage collector destroys the coroutine first: nobody else can give the Fiber's reference back. */
+		if (GC_REFCOUNT(object) > 1) {
+			GC_DELREF(object);
+		}
 	}
 
 	if (coroutine->coroutine.scope != NULL) {
@@ -392,6 +397,12 @@ static void coroutine_object_destroy(zend_object *object)
 static void coroutine_free(zend_object *object)
 {
 	async_coroutine_t *coroutine = (async_coroutine_t *) ZEND_ASYNC_OBJECT_TO_EVENT(object);
+
+	/* After a fatal error no dtor runs, and the scope would keep a pointer to a Fiber's coroutine
+	 * that was not started. */
+	if (UNEXPECTED(coroutine->coroutine.scope != NULL)) {
+		async_scope_forget_coroutine(coroutine);
+	}
 
 	coroutine_untrack_unobserved_exception(coroutine);
 	zend_async_callbacks_free(&coroutine->coroutine.event);
@@ -1397,6 +1408,13 @@ bool async_coroutine_cancel(zend_coroutine_t *zend_coroutine,
 			// we place the coroutine in the queue with a status of ignored,
 			// so that the flow is executed correctly.
 			//
+			// The only reference of a Fiber's coroutine belongs to the Fiber or to a handle
+			// taken from it, so the queue needs one of its own.
+			//
+			if (ZEND_COROUTINE_IS_FIBER(zend_coroutine)) {
+				ZEND_ASYNC_EVENT_ADD_REF(&zend_coroutine->event);
+			}
+
 			async_scheduler_coroutine_enqueue(zend_coroutine);
 		}
 
