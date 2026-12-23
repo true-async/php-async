@@ -48,6 +48,7 @@ struct _async_future_state_s
 {
 	ZEND_ASYNC_EVENT_REF_FIELDS                    /* Reference to zend_future_t */
 	zend_future_shared_state_t *shared_state;      /* Non-NULL after transfer to another thread */
+	uint32_t futures;                              /* Future objects made from it: each holds it and the event */
 	zend_object std;                               /* Standard object */
 };
 
@@ -64,6 +65,7 @@ struct _async_future_state_s
 struct _async_future_s
 {
 	ZEND_ASYNC_EVENT_REF_FIELDS             /* Reference to zend_future_t (same as FutureState) */
+	zend_object *state;                     /* FutureState it was made from, NULL for a Future with no such object */
 	HashTable *child_futures;				/* Child futures created by map/catch/finally */
 	zval mapper;                            /* Mapper callable (used when this future is a child) */
 	async_future_mapper_type_t mapper_type; /* Type of mapper transformation */
@@ -85,8 +87,12 @@ extern zend_class_entry *async_ce_future;
 void async_register_future_ce(void);
 
 /* API function implementations */
-/* Whether an await() on the Future, or on all that map() and the like have made of it, ended early: nobody waits. */
+/* Whether nobody waits any more: an await() on the Future ended early, or all that map() and the like have made of it
+ * was given up in the same way or cancelled. */
 bool async_future_is_abandoned(const zend_future_t *future);
+/* Whether map() and the like were called on the pending Future, and all they have made is settled already, which only
+ * Future::cancel() does. */
+bool async_future_children_are_over(const zend_future_t *future);
 zend_future_t *async_future_create(void);
 zend_future_t *async_new_future(bool thread_safe, size_t extra_size);
 zend_object *async_new_future_obj(zend_future_t *future);

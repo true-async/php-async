@@ -1029,6 +1029,12 @@ void async_scope_notify_coroutine_finished(async_coroutine_t *coroutine)
 	scope->scope.try_to_dispose(&scope->scope);
 }
 
+void async_scope_forget_coroutine(async_coroutine_t *coroutine)
+{
+	async_scope_remove_coroutine((async_scope_t *) coroutine->coroutine.scope, coroutine);
+	coroutine->coroutine.scope = NULL;
+}
+
 void async_scope_mark_closed(zend_async_scope_t *zend_scope)
 {
 	const async_scope_t *scope = (async_scope_t *) zend_scope;
@@ -1402,7 +1408,7 @@ void async_scope_weak_release(async_scope_weak_t *weak)
 
 static bool scope_is_usable(const zend_async_scope_t *scope)
 {
-	return scope != NULL && false == ZEND_ASYNC_SCOPE_IS_DISPOSING(scope) &&
+	return scope != NULL && false == ZEND_ASYNC_SCOPE_IS_DISPOSING(scope) && false == ZEND_ASYNC_SCOPE_IS_CLOSED(scope) &&
 		false == ((const async_scope_t *) scope)->is_over;
 }
 

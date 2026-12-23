@@ -317,6 +317,11 @@ static void coroutine_object_destroy(zend_object *object)
 		zend_fiber *fiber = (zend_fiber *) coroutine->coroutine.extended_data;
 		fiber->coroutine = NULL;
 		coroutine->coroutine.extended_data = NULL;
+
+		/* The garbage collector destroys the coroutine first: nobody else can give the Fiber's reference back. */
+		if (GC_REFCOUNT(object) > 1) {
+			GC_DELREF(object);
+		}
 	}
 
 	if (coroutine->coroutine.scope != NULL) {
@@ -392,6 +397,12 @@ static void coroutine_object_destroy(zend_object *object)
 static void coroutine_free(zend_object *object)
 {
 	async_coroutine_t *coroutine = (async_coroutine_t *) ZEND_ASYNC_OBJECT_TO_EVENT(object);
+
+	/* After a fatal error no dtor runs, and the scope would keep a pointer to a Fiber's coroutine
+	 * that was not started. */
+	if (UNEXPECTED(coroutine->coroutine.scope != NULL)) {
+		async_scope_forget_coroutine(coroutine);
+	}
 
 	coroutine_untrack_unobserved_exception(coroutine);
 	zend_async_callbacks_free(&coroutine->coroutine.event);
@@ -1080,7 +1091,11 @@ bool async_coroutine_suspend(const bool from_main, const bool is_bailout)
 		 * kept handle's exception can still be reported; the pass after the script is too early, as
 		 * a shutdown function or a destructor may still await it. A user handler may start async
 		 * work, so the scheduler runs again until a report leaves nothing to run. */
-		const bool report = (EG(flags) & EG_FLAGS_IN_SHUTDOWN) && coroutine_can_report_exception();
+		bool report = (EG(flags) & EG_FLAGS_IN_SHUTDOWN) && coroutine_can_report_exception();
+#ifdef EG_FLAGS_BEFORE_DESTRUCTORS
+		/* The pass after the shutdown functions: a destructor may still await the handle. */
+		report = report && false == (EG(flags) & EG_FLAGS_BEFORE_DESTRUCTORS);
+#endif
 		/* The first generation goes to set_exception_handler(), the second, failures of reporting the
 		 * first, is fatal; later ones are dropped, or a report that fails again never ends. */
 		uint32_t generation = 0;
@@ -1397,6 +1412,13 @@ bool async_coroutine_cancel(zend_coroutine_t *zend_coroutine,
 			// we place the coroutine in the queue with a status of ignored,
 			// so that the flow is executed correctly.
 			//
+			// The only reference of a Fiber's coroutine belongs to the Fiber or to a handle
+			// taken from it, so the queue needs one of its own.
+			//
+			if (ZEND_COROUTINE_IS_FIBER(zend_coroutine)) {
+				ZEND_ASYNC_EVENT_ADD_REF(&zend_coroutine->event);
+			}
+
 			async_scheduler_coroutine_enqueue(zend_coroutine);
 		}
 

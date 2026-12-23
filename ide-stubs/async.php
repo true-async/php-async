@@ -1823,6 +1823,9 @@ final class TaskSet implements Awaitable, \Countable, \IteratorAggregate
      * Return a Future that resolves or rejects with the first settled task.
      *
      * The completed entry is automatically removed from the set.
+     * Each task goes to one Future, in the order of the calls. A Future that got no task
+     * waits for the next spawn(), and is rejected with an {@see AsyncException} when the set
+     * is closed and has no tasks left.
      * Remaining tasks continue running.
      *
      * @return Future<mixed>
@@ -1835,6 +1838,9 @@ final class TaskSet implements Awaitable, \Countable, \IteratorAggregate
      *
      * Errors are skipped. If all tasks fail, rejects with {@see CompositeException}.
      * The completed entry is automatically removed from the set.
+     * Each task goes to one Future, in the order of the calls. A Future that got no task
+     * waits for the next spawn(), and is rejected with an {@see AsyncException} when the set
+     * is closed and has no tasks left.
      * Remaining tasks continue running.
      *
      * @return Future<mixed>
