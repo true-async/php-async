@@ -544,7 +544,16 @@ static void async_waiting_callback(zend_async_event_t *event,
 	}
 
 	if (exception != NULL && false == await_context->ignore_errors) {
-		ZEND_ASYNC_RESUME_WITH_ERROR(await_callback->callback.coroutine, exception, false);
+		zend_coroutine_t *coroutine = await_callback->callback.coroutine;
+
+		/* An iterated event that had failed already is replayed without a coroutine. */
+		if (coroutine == NULL && await_context->await_iterator != NULL) {
+			coroutine = await_context->await_iterator->waiting_coroutine;
+		}
+
+		if (coroutine != NULL) {
+			ZEND_ASYNC_RESUME_WITH_ERROR(coroutine, exception, false);
+		}
 
 		callback->dispose(callback, NULL);
 		return;
@@ -659,6 +668,11 @@ static zend_result await_iterator_handler(async_iterator_t *iterator, zval *curr
 {
 	async_await_iterator_t *await_iterator = ((async_await_iterator_iterator_t *) iterator)->await_iterator;
 
+	// The await has ended with an error, a cancellation or enough results: nobody collects any more
+	if (await_iterator->waiting_coroutine == NULL) {
+		return FAILURE;
+	}
+
 	// An array element can be either an object implementing
 	// the Awaitable interface
 	// or an internal structure zend_async_event_t.
@@ -679,14 +693,15 @@ static zend_result await_iterator_handler(async_iterator_t *iterator, zval *curr
 		return FAILURE;
 	}
 
-	/* Intentionally raw ecalloc here, NOT zend_async_coroutine_callback_new:
-	 * this handler runs inside iterator_coroutine while the awaiter is
-	 * waiting_coroutine. With coroutine pre-bound, a synchronous REPLAY of
-	 * an already-closed event would call RESUME(waiting_coroutine) from
-	 * iterator_coroutine — current != target → short path skipped, full
-	 * enqueue runs and the awaiter may wake before the iterator finishes
-	 * the rest of the elements. Leaving callback->coroutine == NULL keeps
-	 * the existing "no resume on closed in iterator path" behaviour. */
+	ZEND_ASYNC_EVENT_SET_RESULT_USED(awaitable);
+
+	// The exception of a pending one is caught when it comes: the wait may have ended by then
+	if (ZEND_ASYNC_EVENT_IS_CLOSED(awaitable)) {
+		ZEND_ASYNC_EVENT_SET_EXC_CAUGHT(awaitable);
+	}
+
+	/* Without a coroutine, unlike zend_async_coroutine_callback_new(): an event that is over is replayed here,
+	 * and this handler decides itself whether that wakes the waiting coroutine. */
 	async_await_callback_t *callback = ecalloc(1, sizeof(async_await_callback_t));
 	callback->callback.base.callback = async_waiting_callback;
 	async_await_context_t *await_context = await_iterator->await_context;
@@ -738,9 +753,20 @@ static zend_result await_iterator_handler(async_iterator_t *iterator, zval *curr
 		}
 
 		callback->callback.base.dispose = async_waiting_callback_dispose;
+		await_context->accepted_count++;
 		awaitable->replay(awaitable, &callback->callback.base, NULL, NULL);
 
-		if (UNEXPECTED(EG(exception))) {
+		if (UNEXPECTED(EG(exception) || await_iterator->waiting_coroutine == NULL
+					   || await_iterator->waiting_coroutine->waker->error != NULL)) {
+			return FAILURE;
+		}
+
+		// Enough results: what follows is not asked for, and must not change the outcome
+		if (AWAIT_ITERATOR_IS_FINISHED(await_context)) {
+			if (false == ZEND_ASYNC_WAKER_IN_QUEUE(await_iterator->waiting_coroutine->waker)) {
+				ZEND_ASYNC_RESUME(await_iterator->waiting_coroutine);
+			}
+
 			return FAILURE;
 		}
 
@@ -757,9 +783,12 @@ static zend_result await_iterator_handler(async_iterator_t *iterator, zval *curr
 	callback->prev_dispose = callback->callback.base.dispose;
 	callback->callback.base.dispose = async_waiting_callback_dispose;
 
-	await_context->futures_count++;
+	await_context->accepted_count++;
 
-	return SUCCESS;
+	// The waiting coroutine sleeps already: ZEND_ASYNC_SUSPEND() has started the events it had then, a timer among them
+	awaitable->start(awaitable);
+
+	return EG(exception) ? FAILURE : SUCCESS;
 }
 
 /**
@@ -771,41 +800,83 @@ static zend_result await_iterator_handler(async_iterator_t *iterator, zval *curr
  */
 static void await_iterator_dispose(async_await_iterator_t *iterator, async_iterator_t *concurrent_iterator)
 {
+	async_await_context_t *await_context = iterator->await_context;
+	zend_coroutine_t *waiting_coroutine = iterator->waiting_coroutine;
+	zend_object_iterator *zend_iterator = iterator->zend_iterator;
+	zend_object *exception = NULL;
+
+	if (concurrent_iterator != NULL) {
+		exception = concurrent_iterator->exception;
+		concurrent_iterator->exception = NULL;
+
+		// A cancellation ends this coroutine only, see async_apply_exception(). But when it has cut the source off,
+		// a timeout() of its own for example, the items so far must not pass for all of them.
+		if (exception == NULL && waiting_coroutine != NULL && EG(exception) != NULL &&
+			instanceof_function(EG(exception)->ce, async_ce_cancellation_exception)) {
+			exception = EG(exception);
+			GC_ADDREF(exception);
+		}
+	}
+
+	// The generator may wait below, in a finally block: from here on nobody can reach the iterator.
+	await_context->await_iterator = NULL;
+	efree(iterator);
+
 	// If the iterator was completed with an exception,
 	// pass that exception to the coroutine that is waiting.
-	if (concurrent_iterator != NULL && concurrent_iterator->exception != NULL) {
-		zend_object *exception = concurrent_iterator->exception;
-		concurrent_iterator->exception = NULL;
-		ZEND_ASYNC_RESUME_WITH_ERROR(iterator->waiting_coroutine, exception, true);
+	if (exception != NULL && waiting_coroutine != NULL) {
+		ZEND_ASYNC_RESUME_WITH_ERROR(waiting_coroutine, exception, true);
+		exception = NULL;
 	}
 
-	if (iterator->zend_iterator != NULL) {
-		zend_object_iterator *zend_iterator = iterator->zend_iterator;
-		iterator->zend_iterator = NULL;
+	// When the iterator has finished, it’s now possible to specify the exact number of elements since it’s known.
+	await_context->total = await_context->accepted_count;
 
-		// When the iterator has finished, it’s now possible to specify the exact number of elements since it’s known.
-		iterator->await_context->total =
-				iterator->await_context->futures_count + iterator->await_context->resolved_count;
-
-		// Scenario: the iterator has already finished, and there’s nothing left to await.
-		// In that case, the coroutine needs to be terminated.
-		if ((AWAIT_ITERATOR_IS_FINISHED(iterator->await_context) || iterator->await_context->total == 0) &&
-			iterator->waiting_coroutine != NULL &&
-			false == ZEND_ASYNC_WAKER_IN_QUEUE(iterator->waiting_coroutine->waker)) {
-			ZEND_ASYNC_RESUME(iterator->waiting_coroutine);
-		}
-
-		if (zend_iterator->funcs->invalidate_current) {
-			zend_iterator->funcs->invalidate_current(zend_iterator);
-		}
-		zend_iterator_dtor(zend_iterator);
+	// Scenario: the iterator has already finished, and there’s nothing left to await.
+	// In that case, the coroutine needs to be terminated.
+	if ((AWAIT_ITERATOR_IS_FINISHED(await_context) || await_context->total == 0) && waiting_coroutine != NULL &&
+		false == ZEND_ASYNC_WAKER_IN_QUEUE(waiting_coroutine->waker)) {
+		ZEND_ASYNC_RESUME(waiting_coroutine);
 	}
 
-	efree(iterator);
+	await_context->dtor(await_context);
+
+	if (zend_iterator->funcs->invalidate_current) {
+		zend_iterator->funcs->invalidate_current(zend_iterator);
+	}
+	zend_iterator_dtor(zend_iterator);
+
+	// The wait has ended before: the exception ends this coroutine, and goes to its scope.
+	if (exception != NULL) {
+		zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
+
+		// async_iterator_apply_exception() has cancelled this coroutine too, because of this very exception
+		if (coroutine != NULL && coroutine->exception != NULL) {
+			OBJ_RELEASE(coroutine->exception);
+			coroutine->exception = NULL;
+		}
+
+		async_rethrow_exception(exception);
+	}
 }
 
 /**
- * This function is called when the internal concurrent iterator is finished.
+ * The awaiting coroutine leaves: what still runs must not touch it, nor the result arrays, which belong to it.
+ */
+static void await_context_leave(async_await_context_t *await_context)
+{
+	await_context->results = NULL;
+	await_context->errors = NULL;
+
+	if (await_context->await_iterator != NULL) {
+		await_context->await_iterator->waiting_coroutine = NULL;
+	}
+
+	await_context->dtor(await_context);
+}
+
+/**
+ * This function is called by the last coroutine of the internal concurrent iterator.
  * It disposes of the await_iterator and cleans up the internal state.
  *
  * @param internal_iterator
@@ -861,15 +932,17 @@ static void iterator_coroutine_first_entry(void)
 																   ZEND_COROUTINE_NORMAL,
 																   sizeof(async_await_iterator_iterator_t));
 
-	iterator->await_iterator = await_iterator;
-	iterator->iterator.extended_dtor = await_iterator_finish_callback;
-
 	if (UNEXPECTED(iterator == NULL)) {
 		await_iterator_dispose(await_iterator, NULL);
 		return;
 	}
 
+	iterator->await_iterator = await_iterator;
+	iterator->iterator.last_coroutine_dtor = await_iterator_finish_callback;
+	iterator->iterator.active_coroutines++;
+
 	async_iterator_run(&iterator->iterator);
+	async_iterator_release_coroutine(&iterator->iterator);
 	iterator->iterator.microtask.dtor(&iterator->iterator.microtask);
 }
 
@@ -984,7 +1057,6 @@ static void async_cancel_awaited_futures(async_await_context_t *await_context, H
 		zend_async_resume_when(this_coroutine, awaitable, false, NULL, &callback->callback);
 
 		if (UNEXPECTED(EG(exception))) {
-			await_context->dtor(await_context);
 			return;
 		}
 
@@ -1087,7 +1159,7 @@ void async_await_futures(zval *iterable,
 
 	await_context = ecalloc(1, sizeof(async_await_context_t));
 	await_context->total = futures != NULL ? (int) zend_hash_num_elements(futures) : 0;
-	await_context->futures_count = 0;
+	await_context->accepted_count = 0;
 	await_context->waiting_count = count > 0 ? count : await_context->total;
 	await_context->resolved_count = 0;
 	await_context->success_count = 0;
@@ -1123,8 +1195,7 @@ void async_await_futures(zval *iterable,
 			zend_async_event_t *awaitable = zval_to_event(current);
 
 			if (UNEXPECTED(EG(exception))) {
-				await_context->dtor(await_context);
-				return;
+				goto leave;
 			}
 
 			if (awaitable == NULL) {
@@ -1182,13 +1253,7 @@ void async_await_futures(zval *iterable,
 			zend_async_resume_when(coroutine, awaitable, false, NULL, &callback->callback);
 
 			if (UNEXPECTED(EG(exception))) {
-				if (tmp_results != NULL) {
-					zend_array_destroy(tmp_results);
-					tmp_results = NULL;
-				}
-
-				await_context->dtor(await_context);
-				return;
+				goto leave;
 			}
 
 			callback->prev_dispose = callback->callback.base.dispose;
@@ -1207,17 +1272,15 @@ void async_await_futures(zval *iterable,
 
 		if (UNEXPECTED(scope == NULL)) {
 			zend_iterator_dtor(zend_iterator);
-			await_context->dtor(await_context);
-			return;
+			goto leave;
 		}
 
 		zend_coroutine_t *iterator_coroutine = ZEND_ASYNC_SPAWN_WITH_SCOPE_EX(scope, ZEND_COROUTINE_NORMAL);
 
 		if (UNEXPECTED(iterator_coroutine == NULL)) {
 			zend_iterator_dtor(zend_iterator);
-			await_context->dtor(await_context);
 			scope->try_to_dispose(scope);
-			return;
+			goto leave;
 		}
 
 		await_context->scope = scope;
@@ -1228,6 +1291,8 @@ void async_await_futures(zval *iterable,
 		iterator->waiting_coroutine = coroutine;
 		iterator->iterator_coroutine = iterator_coroutine;
 		iterator->await_context = await_context;
+		await_context->await_iterator = iterator;
+		await_context->ref_count++;
 
 		iterator_coroutine->extended_data = iterator;
 		iterator_coroutine->extended_dispose = async_await_iterator_coroutine_dispose;
@@ -1237,7 +1302,7 @@ void async_await_futures(zval *iterable,
 		if (UNEXPECTED(EG(exception))) {
 			// At this point, we don’t free the iterator
 			// because it now belongs to the coroutine and must be destroyed there.
-			return;
+			goto leave;
 		}
 	}
 
@@ -1295,11 +1360,16 @@ void async_await_futures(zval *iterable,
 		}
 		ZEND_HASH_FOREACH_END();
 
-		await_context->results = NULL;
-		zend_array_release(tmp_results);
 	}
 
-	await_context->dtor(await_context);
+leave:
+	// Nothing that still runs may resume this coroutine, or write into the results it takes with it
+	zend_async_waker_clean(coroutine);
+	await_context_leave(await_context);
+
+	if (tmp_results != NULL) {
+		zend_array_release(tmp_results);
+	}
 }
 
 static zend_async_channel_t *

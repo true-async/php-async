@@ -44,6 +44,8 @@ async_iterator_t *async_iterator_new(zval *array,
 #define ASYNC_ITERATOR_DTOR zend_async_iterator_method_t
 
 void async_iterator_run(async_iterator_t *iterator);
+/* Gives back a slot of active_coroutines; the last one completes the iterator. */
+void async_iterator_release_coroutine(async_iterator_t *iterator);
 void async_iterator_run_in_coroutine(async_iterator_t *iterator, int32_t priority, bool throw_exception);
 void async_iterator_apply_exception(async_iterator_t *iterator);
 zend_async_event_t *async_iterator_completion_event_create(void);
@@ -56,7 +58,7 @@ struct _async_iterator_t
 	/* Handler slots in use. Reserved when a coroutine is spawned, not when it starts running, so that
 	 * the concurrency gate cannot admit a worker past the limit while a spawn is still in flight. */
 	unsigned int active_coroutines;
-	/* The iterate() call has ended first: the last coroutine calls this on its own stack, where a destructor may wait. */
+	/* The last coroutine calls this on its own stack, where a destructor may wait. */
 	void (*last_coroutine_dtor)(zend_async_iterator_t *iterator);
 	/* The internal handler */
 	async_iterator_handler_t handler;
