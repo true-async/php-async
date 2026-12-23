@@ -264,8 +264,8 @@ static void future_iterator_dtor(zend_object_iterator *iter)
 
 /**
  * Settles a child whose callback will not be called any more, because the coroutine for it was cancelled
- * or could not be started: whoever awaits the child would wait forever. A cancellation takes nothing from a
- * child whose callback was not to be called: it gets the outcome of its source.
+ * or could not be started: whoever awaits the child would wait forever. A cancellation does not hide the
+ * failure of the source from a map() child, whose callback was not to be called.
  *
  * @param reason What to reject it with, NULL for a cancellation
  */
@@ -281,8 +281,8 @@ static void future_child_reject_left(
 	async_exception_stash_t stash;
 	async_exception_stash(&stash);
 
-	if (reason == NULL
-		&& child->mapper_type == (source->exception != NULL ? ASYNC_FUTURE_MAPPER_SUCCESS : ASYNC_FUTURE_MAPPER_CATCH)) {
+	/* A failure goes on, somebody behind may take it. A value does not: callbacks of a cancelled scope would work on. */
+	if (reason == NULL && source->exception != NULL && child->mapper_type == ASYNC_FUTURE_MAPPER_SUCCESS) {
 		process_future_mapper(source, child, NULL);
 		async_exception_unstash(&stash);
 		return;

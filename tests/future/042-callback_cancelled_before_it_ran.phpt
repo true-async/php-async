@@ -61,6 +61,14 @@ $state->error(new RuntimeException('source failed'));
 $scope->cancel();
 show('mapped', $mapped);
 
+echo "catch() has nothing to call for a value, but the cancelled scope does not work on with it\n";
+$state = new FutureState();
+$scope = new Scope();
+$mapped = await($scope->spawn(static fn() => (new Future($state))->catch($callback)->map($callback)));
+$state->complete(1);
+$scope->cancel();
+show('mapped', $mapped);
+
 echo "end\n";
 
 ?>
@@ -75,4 +83,6 @@ finally of the mapped
 chained: Async\AsyncCancellation, cancelled
 map() has nothing to call for a failed source
 mapped: RuntimeException, not cancelled
+catch() has nothing to call for a value, but the cancelled scope does not work on with it
+mapped: Async\AsyncCancellation, cancelled
 end

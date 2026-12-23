@@ -23,7 +23,7 @@ typedef struct _async_future_state_s async_future_state_t;
 typedef struct _async_future_s async_future_t;
 typedef struct _zend_future_shared_state_s zend_future_shared_state_t;
 
-/* An await function has ended with its results, without this Future: a failure that comes later is nobody's. Beside
+/* An await function has ended without this Future, with its results or the failure of another item: a failure that comes later is nobody's. Beside
  * the ZEND_FUTURE_F_* flags. Goes when somebody awaits the Future again. */
 #define ASYNC_FUTURE_F_NOT_NEEDED (1u << 15)
 

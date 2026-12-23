@@ -491,7 +491,7 @@ await_ignore_late_errors(async_await_context_t *await_context, const zend_corout
 	ZEND_HASH_FOREACH_END();
 }
 
-/** Marks the pending Futures of the awaited array: the wait has its results without them. */
+/** Marks the pending Futures of the awaited array: the wait has its results, or its failure, without them. */
 static void await_mark_not_needed(const HashTable *futures)
 {
 	const zval *current;
@@ -503,6 +503,11 @@ static void await_mark_not_needed(const HashTable *futures)
 		}
 
 		zend_async_event_t *event = ZEND_ASYNC_OBJECT_TO_EVENT(Z_OBJ_P(current));
+
+		/* Somebody else still waits for it. */
+		if (event != NULL && event->callbacks.length > 0) {
+			continue;
+		}
 
 		if (event != NULL && false == ZEND_ASYNC_EVENT_IS_CLOSED(event)) {
 			/* The loop over the array may have stopped before it came to this one. */
@@ -607,6 +612,7 @@ static void async_waiting_callback(zend_async_event_t *event,
 	}
 
 	if (exception != NULL && false == await_context->ignore_errors) {
+		await_context->item_failed = true;
 		zend_coroutine_t *coroutine = await_callback->callback.coroutine;
 
 		/* An iterated event that had failed already is replayed without a coroutine. */
@@ -1298,7 +1304,9 @@ void async_await_futures(zval *iterable,
 leave:
 	if (UNEXPECTED(EG(exception) != NULL)) {
 		await_ignore_late_errors(await_context, coroutine, false);
-	} else if (futures != NULL) {
+	}
+
+	if (futures != NULL && (EG(exception) == NULL || await_context->item_failed)) {
 		await_mark_not_needed(futures);
 	}
 

@@ -26,6 +26,21 @@ function race(): array
 $state->error(new RuntimeException('nobody needs it'));
 unset($future, $state);
 
+echo "the race is lost\n";
+$first = new FutureState();
+$second = new FutureState();
+$futures = [new Future($first), new Future($second)];
+Async\spawn(static fn() => $first->error(new RuntimeException('first is down')));
+
+try {
+    Async\await_any_or_fail($futures);
+} catch (RuntimeException $e) {
+    echo $e->getMessage(), "\n";
+}
+
+$second->error(new RuntimeException('second is down'));
+unset($futures, $first, $second);
+
 echo "awaited again, in vain\n";
 [$future, $state] = race();
 
@@ -41,6 +56,8 @@ echo "end\n";
 ?>
 --EXPECTF--
 won
+the race is lost
+first is down
 awaited again, in vain
 won
 
