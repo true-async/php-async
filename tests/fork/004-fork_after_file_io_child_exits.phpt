@@ -7,8 +7,12 @@ posix
 <?php
 if (PHP_OS_FAMILY === 'Windows') echo "skip Unix-only test";
 ?>
+--ENV--
+LSAN_OPTIONS=detect_leaks=0
 --FILE--
 <?php
+
+// LeakSanitizer is off: in a child of a child it prints a warning for every thread of the parent that the fork left out.
 
 $file = __DIR__ . '/004-fork_after_file_io_child_exits.tmp';
 

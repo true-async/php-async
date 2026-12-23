@@ -30,9 +30,8 @@ struct _async_await_context_t
 	unsigned int ref_count;
 	/* The total number of futures to wait for */
 	unsigned int total;
-	/* The current number of futures being awaited.
-	 * This counter is used in the case of a zend_iterator, since the total number of elements is unknown. */
-	unsigned int futures_count;
+	/* The number of futures taken from a zend_iterator so far: the total, once it has ended. */
+	unsigned int accepted_count;
 	/* The number of futures that are currently waiting */
 	unsigned int waiting_count;
 	/* The number of futures that have been resolved */
@@ -58,6 +57,8 @@ struct _async_await_context_t
 	zend_async_scope_t *scope;
 	HashTable *results;
 	HashTable *errors;
+	/* The iteration that collects the futures of a Traversable, while it lives. It holds a reference here. */
+	struct _async_await_iterator_t *await_iterator;
 };
 
 typedef struct
@@ -69,7 +70,7 @@ typedef struct
 	zend_async_event_callback_dispose_fn prev_dispose;
 } async_await_callback_t;
 
-typedef struct
+typedef struct _async_await_iterator_t
 {
 	zend_object_iterator *zend_iterator;
 	HashTable *futures;

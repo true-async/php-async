@@ -71,6 +71,5 @@ Processing item 2
 Current item at position: 0
 Processing item 3
 Current item at position: 1
-Current item at position: 2
 Result: fast
 end

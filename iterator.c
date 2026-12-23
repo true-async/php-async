@@ -79,7 +79,7 @@ zend_async_event_t *async_iterator_completion_event_create(void)
  * iterated, or coroutine_extended_dispose() if it was cancelled before it ever started.
  * The last coroutine to leave completes the iterator, so completion cannot hang off the entry path alone.
  */
-static void iterator_release_coroutine(async_iterator_t *iterator)
+void async_iterator_release_coroutine(async_iterator_t *iterator)
 {
 	if (iterator->active_coroutines > 1) {
 		iterator->active_coroutines--;
@@ -116,7 +116,7 @@ void coroutine_extended_dispose(zend_coroutine_t *coroutine)
 	coroutine->extended_data = NULL;
 
 	// Before the dtor: it may drop the last reference and free the iterator.
-	iterator_release_coroutine(iterator);
+	async_iterator_release_coroutine(iterator);
 	iterator->microtask.dtor(&iterator->microtask);
 }
 
@@ -550,7 +550,7 @@ static void coroutine_entry(void)
 
 	async_iterator_run(iterator);
 
-	iterator_release_coroutine(iterator);
+	async_iterator_release_coroutine(iterator);
 	iterator->microtask.dtor(&iterator->microtask);
 }
 
