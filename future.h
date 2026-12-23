@@ -138,6 +138,10 @@ typedef struct _zend_future_shared_state_s {
 	/** Transferred exception in persistent memory (UNDEF if success) */
 	zval transferred_exception;
 
+	/** Completed by nobody: the FutureState of the other thread went without complete() or error().
+	 *  Written under the mutex, before the trigger fires. */
+	bool abandoned;
+
 	/** Trigger event bound to the destination thread's event loop */
 	zend_async_trigger_event_t *trigger;
 
@@ -189,6 +193,14 @@ bool async_future_shared_state_bind(zend_future_shared_state_t *state, zend_futu
  * @param result  The result value (will be deep-copied to persistent memory).
  */
 void async_future_shared_state_complete(zend_future_shared_state_t *state, zval *result);
+
+/**
+ * @brief Tell the destination thread that nobody can complete the shared state any more. Thread-safe.
+ *
+ * The target future is rejected there. Takes no exception, so that it can be called while the objects
+ * of the thread are being destroyed. No-op if already completed.
+ */
+void async_future_shared_state_abandon(zend_future_shared_state_t *state);
 
 /**
  * @brief Reject a shared state with an exception. Thread-safe.

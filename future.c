@@ -741,17 +741,44 @@ static zend_always_inline void init_zend_future(zend_async_event_t *event)
 /// FutureState object lifecycle
 ///////////////////////////////////////////////////////////
 
+/** The event of a FutureState, which another thread may complete. */
+typedef struct
+{
+	zend_future_t future;
+	/* Set while the trigger of a transferred FutureState can still fire, not a reference. */
+	zend_future_shared_state_t *shared_state;
+} future_state_event_t;
+
+/* The trigger keeps the script alive only while somebody waits for the result of the other thread. */
+static bool future_state_event_start(zend_async_event_t *event)
+{
+	const zend_future_shared_state_t *shared_state = ((future_state_event_t *) event)->shared_state;
+
+	return shared_state == NULL || shared_state->trigger == NULL
+			|| shared_state->trigger->base.start(&shared_state->trigger->base);
+}
+
+static bool future_state_event_stop(zend_async_event_t *event)
+{
+	const zend_future_shared_state_t *shared_state = ((future_state_event_t *) event)->shared_state;
+
+	return shared_state == NULL || shared_state->trigger == NULL
+			|| shared_state->trigger->base.stop(&shared_state->trigger->base);
+}
+
 static zend_object *async_future_state_object_create(zend_class_entry *ce)
 {
 	async_future_state_t *state = zend_object_alloc(sizeof(async_future_state_t), ce);
 
 	// Internal future object
-	zend_future_t *future = ecalloc(1, sizeof(zend_future_t));
+	zend_future_t *future = ecalloc(1, sizeof(future_state_event_t));
 	zend_async_event_t *event = &future->event;
 	ZVAL_UNDEF(&future->result);
 
 	/* Set event handlers */
 	init_zend_future(event);
+	event->start = future_state_event_start;
+	event->stop = future_state_event_stop;
 
 	/* Record where the Future was created */
 	zend_apply_current_filename_and_line(&future->filename, &future->lineno);
@@ -775,6 +802,7 @@ static void async_future_state_object_free(zend_object *object)
 		/* Owner tears down the cross-thread trigger on its own thread. */
 		if (ASYNC_FUTURE_STATE_IS_OWNER(state)) {
 			zend_async_trigger_event_t *trigger_to_dispose = NULL;
+			((future_state_event_t *) state->event)->shared_state = NULL;
 
 			ASYNC_MUTEX_LOCK(state->shared_state->mutex);
 			if (state->shared_state->trigger != NULL) {
@@ -789,6 +817,8 @@ static void async_future_state_object_free(zend_object *object)
 			if (trigger_to_dispose != NULL) {
 				trigger_to_dispose->base.dispose(&trigger_to_dispose->base);
 			}
+		} else {
+			async_future_shared_state_abandon(state->shared_state);
 		}
 
 		async_future_shared_state_delref(state->shared_state);
@@ -827,6 +857,7 @@ static zend_object *async_future_state_transfer_obj(
 		async_future_state_t *shell = FUTURE_STATE_FROM_OBJ(object);
 
 		if (shell->shared_state != NULL) {
+			async_future_shared_state_abandon(shell->shared_state);
 			async_future_shared_state_delref(shell->shared_state);
 			shell->shared_state = NULL;
 		}
@@ -845,7 +876,20 @@ static zend_object *async_future_state_transfer_obj(
 		}
 
 		zend_future_shared_state_t *shared = async_future_shared_state_create();
-		async_future_shared_state_bind(shared, (zend_future_t *) src->event);
+
+		if (UNEXPECTED(false == async_future_shared_state_bind(shared, (zend_future_t *) src->event))) {
+			async_future_shared_state_destroy(shared);
+			return NULL;
+		}
+
+		((future_state_event_t *) src->event)->shared_state = shared;
+
+		/* Those who wait already have started the event before there was a trigger. */
+		const zend_future_t *future = (zend_future_t *) src->event;
+
+		for (uint32_t i = future->event.callbacks.length + future->resolve_callbacks.length; i > 0; i--) {
+			future_state_event_start(src->event);
+		}
 
 		/* Mark original future as used — it will be completed via trigger */
 		ZEND_FUTURE_SET_USED((zend_future_t *) src->event);
@@ -2243,11 +2287,19 @@ static void shared_state_trigger_cb(zend_async_event_t *event,
 	zend_future_shared_state_t *state = cb->state;
 	zend_future_t *future = state->target_future;
 
+	/* The Future may go as soon as it is settled, and its FutureState with it. */
+	async_future_shared_state_addref(state);
+
 	if (!Z_ISUNDEF(state->transferred_exception)) {
 		zend_object *exception = async_thread_load_exception(&state->transferred_exception);
 		async_thread_release_transferred_zval(&state->transferred_exception);
 		ZVAL_UNDEF(&state->transferred_exception);
 
+		ZEND_FUTURE_REJECT(future, exception);
+		OBJ_RELEASE(exception);
+	} else if (state->abandoned) {
+		zend_object *exception = async_new_exception(
+				async_ce_async_exception, "The FutureState given to another thread was dropped without being completed");
 		ZEND_FUTURE_REJECT(future, exception);
 		OBJ_RELEASE(exception);
 	} else {
@@ -2269,8 +2321,16 @@ static void shared_state_trigger_cb(zend_async_event_t *event,
 		zval_ptr_dtor(&loaded);
 	}
 
-	/* Deactivate trigger — result delivered, no longer needed in event loop */
-	state->trigger->base.stop(&state->trigger->base);
+	/* Deactivate trigger — result delivered, no longer needed in event loop. A map() has started it for good. */
+	if (state->trigger != NULL) {
+		if (state->trigger->base.loop_ref_count > 1) {
+			state->trigger->base.loop_ref_count = 1;
+		}
+
+		state->trigger->base.stop(&state->trigger->base);
+	}
+
+	async_future_shared_state_delref(state);
 }
 
 /**
@@ -2329,6 +2389,7 @@ zend_future_shared_state_t *async_future_shared_state_create(void)
 	ZEND_ATOMIC_INT_INIT(&state->ref_count, 0);
 	ASYNC_MUTEX_INIT(state->mutex);
 	ZEND_ATOMIC_INT_INIT(&state->cancel_requested, 0);
+	state->abandoned = false;
 	state->trigger = NULL;
 	state->target_future = NULL;
 	state->cancel_trigger = NULL;
@@ -2356,10 +2417,6 @@ bool async_future_shared_state_bind(zend_future_shared_state_t *state, zend_futu
 	trigger_cb->state = state;
 
 	state->trigger->base.add_callback(&state->trigger->base, &trigger_cb->base);
-
-	/* Activate trigger immediately — we're expecting a result from another thread,
-	 * so the event loop must stay alive until the trigger fires. */
-	state->trigger->base.start(&state->trigger->base);
 
 	return true;
 }
@@ -2394,6 +2451,27 @@ void async_future_shared_state_complete(zend_future_shared_state_t *state, zval 
 	/* Owner may have already torn down the trigger — nobody to notify. */
 	if (state->trigger != NULL) {
 		state->trigger->trigger(state->trigger);
+	}
+
+	ASYNC_MUTEX_UNLOCK(state->mutex);
+}
+
+/** @copydoc async_future_shared_state_abandon */
+void async_future_shared_state_abandon(zend_future_shared_state_t *state)
+{
+	if (zend_atomic_int_load(&state->completed)) {
+		return;
+	}
+
+	ASYNC_MUTEX_LOCK(state->mutex);
+
+	if (false == zend_atomic_int_load(&state->completed)) {
+		zend_atomic_int_store(&state->completed, 1);
+		state->abandoned = true;
+
+		if (state->trigger != NULL) {
+			state->trigger->trigger(state->trigger);
+		}
 	}
 
 	ASYNC_MUTEX_UNLOCK(state->mutex);
@@ -2667,7 +2745,11 @@ zend_future_remote_t *async_new_remote_future(zend_future_shared_state_t *state)
 	async_future_shared_state_addref(state);
 
 	/* Bind trigger + target on current thread */
-	async_future_shared_state_bind(state, future);
+	if (EXPECTED(async_future_shared_state_bind(state, future))) {
+		/* Activate trigger immediately — we're expecting a result from another thread,
+		 * so the event loop must stay alive until the trigger fires. */
+		state->trigger->base.start(&state->trigger->base);
+	}
 
 	return remote;
 }
