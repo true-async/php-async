@@ -150,6 +150,8 @@ void async_scope_drain_after_cancellation(
 		zend_async_event_t *cancellation);
 
 void async_scope_notify_coroutine_finished(async_coroutine_t *coroutine);
+/* Takes the coroutine out of its scope and nothing else: no handler runs, nobody is notified. */
+void async_scope_forget_coroutine(async_coroutine_t *coroutine);
 
 /* A weak reference to the scope and to those around it. The caller owns one count of it. */
 async_scope_weak_t *async_scope_weak_get(zend_async_scope_t *scope);
