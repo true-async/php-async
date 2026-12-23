@@ -70,6 +70,11 @@ struct _async_scope_s
 	 * freed, so a finished scope does not keep the event loop alive. */
 	zend_async_event_t *dispose_timer;
 
+	/* A timer of disposeAfterTimeout() fired, and scope_dispose() has not started the finally handlers since:
+	 * the coroutine of the timer may still cancel the scope. Handlers started by a cancellation leave it set:
+	 * their scope is closed or cancelled by then, and a further cancellation does not reach them. */
+	bool dispose_timeout_fired;
+
 	/* TaskGroups the scope is lent to and iterators that run finally handlers for it: both use the
 	 * scope until they are destroyed, so it is not disposed before. A reference alone does not
 	 * prevent that, each attempt to dispose takes one. */

@@ -123,6 +123,7 @@ scope_replay(zend_async_event_t *event, zend_async_event_callback_t *callback, z
 static zend_string *scope_info(zend_async_event_t *event);
 static bool scope_dispose(zend_async_event_t *scope_event);
 static void scope_cancel_by_user(zend_async_scope_t *scope, zend_object *cancellation, bool transfer_error);
+static bool scope_is_usable(const zend_async_scope_t *scope);
 static bool scope_must_stay_open(const async_scope_t *scope);
 static void scope_close_those_over(async_scope_t *scope);
 
@@ -778,24 +779,29 @@ static void scope_stop_dispose_timer(async_scope_t *scope)
 static void scope_timeout_coroutine_entry(void)
 {
 	zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
-	async_scope_t *scope = (async_scope_t *) coroutine->extended_data;
+	const async_scope_weak_t *weak = (const async_scope_weak_t *) coroutine->extended_data;
+	zend_async_scope_t *scope = weak->scope;
 
-	if (scope == NULL) {
+	// Other coroutines ran since the timer fired: the scope may have ended by itself.
+	if (false == scope_is_usable(scope) || false == ((async_scope_t *) scope)->dispose_timeout_fired) {
 		return;
 	}
-
-	coroutine->extended_data = NULL;
 
 	zend_object *exception =
 			async_new_exception(async_ce_cancellation_exception, "Scope has been disposed due to timeout");
 
 	/* transfer_error = true: this exception is freshly created and owned here;
 	 * hand ownership to the cancel path so it is not leaked. */
-	scope_cancel_by_user(&scope->scope, exception, true);
+	scope_cancel_by_user(scope, exception, true);
+}
 
-	/* Release the ref added in disposeAfterTimeout() and transferred to this
-	 * coroutine via scope_timeout_callback(). */
-	ZEND_ASYNC_EVENT_RELEASE(&scope->scope.event);
+/* Also runs for a coroutine that was cancelled before it started. */
+static void scope_timeout_coroutine_dispose(zend_coroutine_t *coroutine)
+{
+	async_scope_weak_t *weak = (async_scope_weak_t *) coroutine->extended_data;
+
+	coroutine->extended_data = NULL;
+	async_scope_weak_release(weak);
 }
 
 static void scope_timeout_callback(zend_async_event_t *event,
@@ -829,10 +835,11 @@ static void scope_timeout_callback(zend_async_event_t *event,
 		return;
 	}
 
-	/* Released by scope_timeout_coroutine_entry(), which uses the scope. */
-	ZEND_ASYNC_EVENT_ADD_REF(&scope->scope.event);
+	/* Weak: a scope that ends before the coroutine runs must end as it does without a timer. */
 	coroutine->internal_entry = scope_timeout_coroutine_entry;
-	coroutine->extended_data = scope;
+	coroutine->extended_dispose = scope_timeout_coroutine_dispose;
+	coroutine->extended_data = async_scope_weak_get(&scope->scope);
+	scope->dispose_timeout_fired = true;
 }
 
 /* Starts the scope's dispose timer for timeout_ms, replacing a running one.
@@ -1393,7 +1400,7 @@ void async_scope_weak_release(async_scope_weak_t *weak)
 	}
 }
 
-static zend_always_inline bool scope_is_usable(const zend_async_scope_t *scope)
+static bool scope_is_usable(const zend_async_scope_t *scope)
 {
 	return scope != NULL && false == ZEND_ASYNC_SCOPE_IS_DISPOSING(scope) &&
 		false == ((const async_scope_t *) scope)->is_over;
@@ -1482,6 +1489,8 @@ static bool scope_dispose(zend_async_event_t *scope_event)
 		async_scope_call_finally_handlers(scope)) {
 		// Finally handlers spawned coroutines — scope stays alive.
 		// Guard ref is already in place (ref_count was kept at 1).
+		scope->dispose_timeout_fired = false;
+
 		if (critical_exception) {
 			async_spawn_and_throw(critical_exception, &scope->scope, 0);
 		}
