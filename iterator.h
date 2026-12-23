@@ -56,6 +56,8 @@ struct _async_iterator_t
 	/* Handler slots in use. Reserved when a coroutine is spawned, not when it starts running, so that
 	 * the concurrency gate cannot admit a worker past the limit while a spawn is still in flight. */
 	unsigned int active_coroutines;
+	/* The iterate() call has ended first: the last coroutine calls this on its own stack, where a destructor may wait. */
+	void (*last_coroutine_dtor)(zend_async_iterator_t *iterator);
 	/* The internal handler */
 	async_iterator_handler_t handler;
 	/* Callback and info / cache to be used when coroutine is started. */
@@ -67,6 +69,8 @@ struct _async_iterator_t
 	uint32_t hash_iterator;
 	/* The iterator object, which may be NULL if there is no iterator. */
 	zend_object_iterator *zend_iterator;
+	/* For the coroutines of the iterator, see async_coroutine_t. */
+	bool runs_finally_handlers;
 };
 
 #endif // ITERATOR_H

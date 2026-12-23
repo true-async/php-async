@@ -488,6 +488,9 @@ static bool zend_future_resolve(zend_async_event_t *event, void *iterator)
 
 	zend_future_t *future = (zend_future_t *) event;
 
+	/* An awaiter that it resumes may hold the last reference. */
+	ZEND_ASYNC_EVENT_ADD_REF(event);
+
 	/* Record where the Future was completed */
 	zend_apply_current_filename_and_line(&future->completed_filename, &future->completed_lineno);
 
@@ -507,6 +510,8 @@ static bool zend_future_resolve(zend_async_event_t *event, void *iterator)
 	if (ZEND_ASYNC_EVENT_IS_EXCEPTION_HANDLED(event)) {
 		ZEND_FUTURE_SET_EXCEPTION_CAUGHT(future);
 	}
+
+	ZEND_ASYNC_EVENT_RELEASE(event);
 
 	return true;
 }
@@ -598,12 +603,8 @@ static bool zend_future_dispose(zend_async_event_t *event)
 
 	// Check for unhandled exception
 	if (future->exception != NULL && !ZEND_FUTURE_IS_EXCEPTION_CAUGHT(future) && !ZEND_FUTURE_IS_IGNORED(future)) {
-		// Get exception message
-		zval rv;
-		zval *message =
-				zend_read_property_ex(future->exception->ce, future->exception, ZSTR_KNOWN(ZEND_STR_MESSAGE), 1, &rv);
-		const char *msg_str =
-				(message != NULL && Z_TYPE_P(message) == IS_STRING) ? Z_STRVAL_P(message) : "Unknown error";
+		zend_string *const message = async_exception_get_message(future->exception);
+		const char *msg_str = ZSTR_VAL(message);
 
 		if (future->filename != NULL && future->completed_filename != NULL) {
 			async_warning("Unhandled exception in Future: %s; "
@@ -626,6 +627,8 @@ static bool zend_future_dispose(zend_async_event_t *event)
 						  "use catch() or ignore() to handle",
 						  msg_str);
 		}
+
+		zend_string_release(message);
 	}
 
 	zval_ptr_dtor(&future->result);
@@ -1557,6 +1560,44 @@ static zend_result future_mappers_handler(async_iterator_t *async_iter, zval *cu
 ///////////////////////////////////////////////////////////
 /// Future callback implementation
 ///////////////////////////////////////////////////////////
+
+bool async_future_is_abandoned(const zend_future_t *future)
+{
+	if (future->event.callbacks.length > 0) {
+		return false;
+	}
+
+	if (future->resolve_callbacks.length == 0) {
+		return ZEND_FUTURE_IS_EXCEPTION_CAUGHT(future);
+	}
+
+	for (uint32_t i = 0; i < future->resolve_callbacks.length; i++) {
+		const zend_async_event_callback_t *callback = future->resolve_callbacks.data[i];
+
+		if (callback->callback != async_future_callback_handler) {
+			return false;
+		}
+
+		const HashTable *children = ((const async_future_callback_t *) callback)->future_obj->child_futures;
+		zval *child;
+
+		if (children == NULL) {
+			continue;
+		}
+
+		ZEND_HASH_FOREACH_VAL(children, child)
+		{
+			const async_future_t *child_future = ASYNC_FUTURE_FROM_OBJ(Z_OBJ_P(child));
+
+			if (child_future->event == NULL || false == async_future_is_abandoned((zend_future_t *) child_future->event)) {
+				return false;
+			}
+		}
+		ZEND_HASH_FOREACH_END();
+	}
+
+	return true;
+}
 
 /**
  * Callback handler invoked when parent future completes.

@@ -3,8 +3,8 @@ Coroutine: cancelled before it started, it keeps the exception of an argument's 
 --FILE--
 <?php
 /*
- * The destructor throws, then the scope the object owns goes and cancels the coroutine again, its
- * cancellation merged with the exception of the destructor. That exception must not be dropped.
+ * The destructor throws, then the scope the object owns goes and cancels the coroutine again. The
+ * exception of the destructor must not be dropped; the first cancellation is its previous one.
  */
 use Async\AsyncCancellation;
 use Async\Coroutine;
@@ -70,13 +70,10 @@ show($coroutine->getException());
 --EXPECT--
 start_with_argument
   Exception: start_with_argument: flush failed
-  Async\AsyncCancellation: Scope is being disposed due to object destruction
   Async\AsyncCancellation: mine
 start_with_closure
   Exception: start_with_closure: flush failed
-  Async\AsyncCancellation: Scope is being disposed due to object destruction
   Async\AsyncCancellation: mine
 graceful shutdown
   Exception: shutdown: flush failed
-  Async\AsyncCancellation: Scope is being disposed due to object destruction
   Async\AsyncCancellation: Graceful shutdown

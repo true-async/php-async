@@ -22,6 +22,7 @@
 
 #include "exceptions_arginfo.h"
 #include "zend_common.h"
+#include "zend_smart_str.h"
 
 zend_class_entry *async_ce_async_exception = NULL;
 zend_class_entry *async_ce_cancellation_exception = NULL;
@@ -259,6 +260,94 @@ PHP_ASYNC_API ZEND_COLD zend_object *async_new_composite_exception(void)
 	return Z_OBJ(composite);
 }
 
+zend_string *async_exception_get_message(zend_object *exception)
+{
+	zval rv;
+	const zval *message = zend_read_property_ex(exception->ce, exception, ZSTR_KNOWN(ZEND_STR_MESSAGE), 1, &rv);
+	const bool is_composite = instanceof_function(exception->ce, async_ce_composite_exception);
+
+	if (Z_TYPE_P(message) == IS_STRING && (Z_STRLEN_P(message) > 0 || false == is_composite)) {
+		return zend_string_copy(Z_STR_P(message));
+	}
+
+	const zval *exceptions = is_composite && false == GC_IS_RECURSIVE(exception)
+			? zend_read_property(async_ce_composite_exception, exception, "exceptions", sizeof("exceptions") - 1, 1, NULL)
+			: NULL;
+
+	if (exceptions == NULL || Z_TYPE_P(exceptions) != IS_ARRAY) {
+		return ZSTR_INIT_LITERAL("Unknown error", 0);
+	}
+
+	smart_str messages = { 0 };
+	zval *item;
+
+	GC_PROTECT_RECURSION(exception);
+
+	ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(exceptions), item)
+	{
+		if (Z_TYPE_P(item) != IS_OBJECT) {
+			continue;
+		}
+
+		zend_string *item_message = async_exception_get_message(Z_OBJ_P(item));
+
+		if (messages.s != NULL) {
+			smart_str_appends(&messages, ", ");
+		}
+
+		smart_str_append(&messages, item_message);
+		zend_string_release(item_message);
+	}
+	ZEND_HASH_FOREACH_END();
+
+	GC_UNPROTECT_RECURSION(exception);
+
+	return smart_str_extract(&messages);
+}
+
+zend_object *async_find_only_cancellation(zend_object *exception)
+{
+	if (instanceof_function(exception->ce, async_ce_cancellation_exception)) {
+		return exception;
+	}
+
+	/* A CompositeException can hold itself. */
+	if (false == instanceof_function(exception->ce, async_ce_composite_exception) || GC_IS_RECURSIVE(exception)) {
+		return NULL;
+	}
+
+	const zval *exceptions = zend_read_property(
+			async_ce_composite_exception, exception, "exceptions", sizeof("exceptions") - 1, 1, NULL);
+
+	if (Z_TYPE_P(exceptions) != IS_ARRAY) {
+		return NULL;
+	}
+
+	zend_object *first = NULL;
+	zval *item;
+
+	GC_PROTECT_RECURSION(exception);
+
+	ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(exceptions), item)
+	{
+		zend_object *cancellation = Z_TYPE_P(item) == IS_OBJECT ? async_find_only_cancellation(Z_OBJ_P(item)) : NULL;
+
+		if (cancellation == NULL) {
+			first = NULL;
+			break;
+		}
+
+		if (first == NULL) {
+			first = cancellation;
+		}
+	}
+	ZEND_HASH_FOREACH_END();
+
+	GC_UNPROTECT_RECURSION(exception);
+
+	return first;
+}
+
 PHP_ASYNC_API void
 async_composite_exception_add_exception(zend_object *composite, zend_object *exception, bool transfer)
 {
@@ -314,6 +403,20 @@ static void exception_coroutine_dispose(zend_coroutine_t *coroutine)
 	if (coroutine->extended_data != NULL) {
 		zend_object *exception_obj = coroutine->extended_data;
 		coroutine->extended_data = NULL;
+
+		/* Another failure has cancelled the scope before the exception was thrown: it still goes to the handlers
+		 * of the scopes above. */
+		if (coroutine->scope != NULL && false == ZEND_ASYNC_GRACEFUL_SHUTDOWN
+			&& ZEND_ASYNC_SCOPE_CATCH(coroutine->scope,
+									  coroutine,
+									  NULL,
+									  exception_obj,
+									  false,
+									  ZEND_ASYNC_SCOPE_IS_DISPOSE_SAFELY(coroutine->scope))) {
+			OBJ_RELEASE(exception_obj);
+			return;
+		}
+
 		async_rethrow_exception(exception_obj);
 	}
 }

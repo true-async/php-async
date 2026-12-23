@@ -44,6 +44,11 @@
 
 static zend_function root_function = { ZEND_INTERNAL_FUNCTION };
 
+bool async_is_root_frame(const zend_execute_data *execute_data)
+{
+	return execute_data != NULL && execute_data->func == &root_function;
+}
+
 typedef enum
 {
 	COROUTINE_NOT_EXISTS,
@@ -99,6 +104,7 @@ static void fiber_context_cleanup(zend_fiber_context *context);
 
 static zend_always_inline void process_resumed_coroutines(void);
 static void shutdown_timer_start(void);
+static zend_object *new_shutdown_cancellation(zend_string *filename, zend_long lineno);
 
 static void async_reactor_tick(void)
 {
@@ -1064,9 +1070,15 @@ static bool resolve_deadlocks(void)
  * that is only the zombies cancel_zombies() cancelled. */
 typedef struct {
 	zend_async_event_callback_t base;
-	/* How many times the timer has fired: the warning goes out on the first. */
+	/* How many times the timer has terminated coroutines: the warning goes out on the first. */
 	uint32_t fires;
 } shutdown_timer_callback_t;
+
+/* The shutdown has spared these: they are told to end when the grace is over, and terminated after another one. */
+static bool is_spared_by_shutdown(const async_coroutine_t *coroutine)
+{
+	return coroutine->runs_finally_handlers && false == coroutine->cancellation_thrown;
+}
 
 static void shutdown_timer_callback(zend_async_event_t *event,
 									zend_async_event_callback_t *callback,
@@ -1074,15 +1086,29 @@ static void shutdown_timer_callback(zend_async_event_t *event,
 									zend_object *exception)
 {
 	const bool zombies_only = false == ZEND_ASYNC_GRACEFUL_SHUTDOWN;
-	const uint32_t count = zombies_only ? ASYNC_G(orphan_cancelled_count) : zend_hash_num_elements(&ASYNC_G(coroutines));
+	uint32_t count = zombies_only ? ASYNC_G(orphan_cancelled_count) : zend_hash_num_elements(&ASYNC_G(coroutines));
 
 	if (count == 0) {
 		return;
 	}
 
+	zval *current;
+
+	if (false == zombies_only) {
+		ASYNC_G(shutdown_grace_over) = true;
+
+		ZEND_HASH_FOREACH_VAL(&ASYNC_G(coroutines), current)
+		{
+			if (is_spared_by_shutdown(Z_PTR_P(current))) {
+				count--;
+			}
+		}
+		ZEND_HASH_FOREACH_END();
+	}
+
 	shutdown_timer_callback_t *timer_callback = (shutdown_timer_callback_t *) callback;
 
-	if (timer_callback->fires++ == 0) {
+	if (count > 0 && timer_callback->fires++ == 0) {
 		async_warning("%u %s(s) did not end within async.shutdown_grace after the %s cancellation "
 					  "and are terminated",
 					  count,
@@ -1099,7 +1125,6 @@ static void shutdown_timer_callback(zend_async_event_t *event,
 	const bool prev_scheduler_context = ZEND_ASYNC_SCHEDULER_CONTEXT;
 	ZEND_ASYNC_SCHEDULER_CONTEXT = true;
 
-	zval *current;
 	ZEND_HASH_FOREACH_VAL(&ASYNC_G(coroutines), current)
 	{
 		async_coroutine_t *coroutine = Z_PTR_P(current);
@@ -1108,7 +1133,25 @@ static void shutdown_timer_callback(zend_async_event_t *event,
 			continue;
 		}
 
-		async_coroutine_terminate(&coroutine->coroutine, exit_token);
+		if (false == zombies_only && is_spared_by_shutdown(coroutine)) {
+			/* One that has not started yet is in the queue and gets its turn first. */
+			if (false == ZEND_COROUTINE_IS_STARTED(&coroutine->coroutine)) {
+				continue;
+			}
+
+			zend_object *cancellation = ASYNC_G(shutdown_cancellation);
+
+			if (cancellation != NULL) {
+				GC_ADDREF(cancellation);
+			} else {
+				cancellation = new_shutdown_cancellation(NULL, 0);
+			}
+
+			ZEND_COROUTINE_CLR_PROTECTED(&coroutine->coroutine);
+			ZEND_ASYNC_CANCEL(&coroutine->coroutine, cancellation, true);
+		} else {
+			async_coroutine_terminate(&coroutine->coroutine, exit_token);
+		}
 
 		if (*exception_ptr) {
 			zend_exception_save_fast(exception_ptr, prev_exception);
@@ -1174,6 +1217,12 @@ void async_shutdown_timer_stop(void)
 
 	ASYNC_G(shutdown_timer) = NULL;
 	timer->base.dispose(&timer->base);
+
+	if (ASYNC_G(shutdown_cancellation) != NULL) {
+		zend_object *cancellation = ASYNC_G(shutdown_cancellation);
+		ASYNC_G(shutdown_cancellation) = NULL;
+		OBJ_RELEASE(cancellation);
+	}
 }
 
 /* A cancellation for one coroutine, as if thrown at the given place. No backtrace: the shutdown makes
@@ -1229,6 +1278,13 @@ static void cancel_queued_coroutines(zend_object *cancellation, const bool only_
 		}
 
 		if (only_new && ((async_coroutine_t *) coroutine)->cancellation_thrown) {
+			continue;
+		}
+
+		/* Those that already waited when the shutdown began are cancelled like any coroutine. Nothing may run on
+		 * after a fatal error. */
+		if (((async_coroutine_t *) coroutine)->runs_finally_handlers && false == CG(unclean_shutdown) &&
+			(only_new || false == ZEND_COROUTINE_IS_STARTED(coroutine))) {
 			continue;
 		}
 
@@ -1370,6 +1426,11 @@ bool start_graceful_shutdown_with(zend_object *cancellation)
 	// A grace started for zombies is partly spent: the shutdown gets a full one.
 	async_shutdown_timer_stop();
 	shutdown_timer_start();
+
+	if (cancellation != NULL && ASYNC_G(shutdown_timer) != NULL) {
+		ASYNC_G(shutdown_cancellation) = cancellation;
+		GC_ADDREF(cancellation);
+	}
 
 	// After exiting this function, EG(exception) must be 100% clean.
 	return true;
@@ -1560,6 +1621,7 @@ bool async_scheduler_launch(void)
 	fiber_pool_init();
 
 	ZEND_ASYNC_GRACEFUL_SHUTDOWN = false;
+	ASYNC_G(shutdown_grace_over) = false;
 
 	if (UNEXPECTED(EG(exception) != NULL)) {
 		return false;

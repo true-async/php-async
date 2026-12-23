@@ -149,6 +149,10 @@ uint32_t orphan_cancelled_count;
  * cancelled zombies; NULL while neither waits. Started and stopped by scheduler.c;
  * async_coroutine_finalize() stops it when the last coroutine it waits for ends. */
 zend_async_timer_event_t *shutdown_timer;
+/* The cancellation given to graceful_shutdown(), for those the shutdown cancels later. Goes with the timer. */
+zend_object *shutdown_cancellation;
+/* The grace of a graceful shutdown has ended once. */
+bool shutdown_grace_over;
 
 /* Soft-timer channels currently in potential-deadlock state.
  * Closed in bulk by async_channel_resolve_deadlocks() when the scheduler

@@ -14,8 +14,10 @@
   +----------------------------------------------------------------------+
 */
 #include "iterator.h"
+#include "coroutine.h"
 
 #include "exceptions.h"
+#include "task_group.h"
 #include "php_async.h"
 #include "zend_exceptions.h"
 
@@ -87,6 +89,12 @@ static void iterator_release_coroutine(async_iterator_t *iterator)
 	iterator->active_coroutines = 0;
 	iterator->state = ASYNC_ITERATOR_FINISHED;
 
+	if (iterator->last_coroutine_dtor != NULL) {
+		void (*dtor)(zend_async_iterator_t *) = iterator->last_coroutine_dtor;
+		iterator->last_coroutine_dtor = NULL;
+		dtor((zend_async_iterator_t *) iterator);
+	}
+
 	if (iterator->completion_event != NULL) {
 		zend_async_event_t *event = iterator->completion_event;
 		iterator->completion_event = NULL;
@@ -152,6 +160,7 @@ void iterator_microtask(zend_async_microtask_t *microtask)
 	ZEND_ASYNC_MICROTASK_ADD_REF(microtask);
 	iterator->active_coroutines++;
 	coroutine->internal_entry = coroutine_entry;
+	((async_coroutine_t *) coroutine)->runs_finally_handlers = iterator->runs_finally_handlers;
 	coroutine->extended_data = iterator;
 	coroutine->extended_dispose = coroutine_extended_dispose;
 }
@@ -259,6 +268,8 @@ async_iterator_t *async_iterator_new(zval *array,
 
 	iterator->concurrency = concurrency;
 	iterator->priority = priority;
+	/* Its microtask starts coroutines outside the one that made the iterator. */
+	iterator->runs_finally_handlers = async_in_finally_handlers();
 
 	if (scope == NULL) {
 		scope = ZEND_ASYNC_CURRENT_SCOPE;
@@ -291,7 +302,7 @@ async_iterator_t *async_iterator_new(zval *array,
 	if (UNEXPECTED(EG(exception))) { \
 		iterator->state = ASYNC_ITERATOR_FINISHED; \
 		iterator->microtask.is_cancelled = true; \
-		return; \
+		goto cleanup; \
 	}
 
 #define RETURN_IF_EXCEPTION_AND(iterator, and) \
@@ -299,7 +310,7 @@ async_iterator_t *async_iterator_new(zval *array,
 		iterator->state = ASYNC_ITERATOR_FINISHED; \
 		iterator->microtask.is_cancelled = true; \
 		and; \
-		return; \
+		goto cleanup; \
 	}
 
 static zend_always_inline void iterate(async_iterator_t *iterator)
@@ -420,7 +431,7 @@ static zend_always_inline void iterate(async_iterator_t *iterator)
 				} else {
 
 					if (iterator->state == ASYNC_ITERATOR_MOVING) {
-						return;
+						goto cleanup;
 					}
 
 					ITERATOR_SAFE_MOVING_START(iterator)
@@ -465,7 +476,9 @@ static zend_always_inline void iterate(async_iterator_t *iterator)
 			}
 			ITERATOR_SAFE_MOVING_END(iterator);
 
-			RETURN_IF_EXCEPTION_AND(iterator, zval_ptr_dtor(&current_item); zval_ptr_dtor(&key));
+			RETURN_IF_EXCEPTION_AND(iterator, async_task_group_iterator_item_dropped(iterator->zend_iterator, &current_item);
+									zval_ptr_dtor(&current_item);
+									zval_ptr_dtor(&key));
 		}
 
 		if (iterator->fcall != NULL) {
@@ -514,6 +527,7 @@ static zend_always_inline void iterate(async_iterator_t *iterator)
 		}
 	}
 
+cleanup:
 	if (fci.params != NULL) {
 
 		for (uint32_t i = 0; i < fci.param_count; i++) {
@@ -605,6 +619,7 @@ void async_iterator_run_in_coroutine(async_iterator_t *iterator, int32_t priorit
 
 	iterator_coroutine->extended_data = iterator;
 	iterator_coroutine->internal_entry = coroutine_entry;
+	((async_coroutine_t *) iterator_coroutine)->runs_finally_handlers = iterator->runs_finally_handlers;
 	iterator_coroutine->extended_dispose =
 			throw_exception ? coroutine_extended_dispose_with_exception : coroutine_extended_dispose;
 }

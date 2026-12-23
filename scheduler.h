@@ -38,6 +38,9 @@ bool start_graceful_shutdown(void);
  */
 bool start_graceful_shutdown_with(zend_object *cancellation);
 
+/* Whether the frame is the one below the function of a coroutine. */
+bool async_is_root_frame(const zend_execute_data *execute_data);
+
 bool async_scheduler_launch(void);
 /**
  * A function that is called when control needs to be transferred from a coroutine to the Scheduler.

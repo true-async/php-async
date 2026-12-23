@@ -18,6 +18,7 @@
 #include "task_group_arginfo.h"
 #include "task_set_arginfo.h"
 #include "exceptions.h"
+#include "future.h"
 #include "zend_exceptions.h"
 #include "zend_interfaces.h"
 
@@ -32,6 +33,7 @@ typedef enum
 typedef struct
 {
 	task_state_t state;
+	bool error_handled; /* nothing to report: given to the script, suppressed by it, or the task was cancelled */
 
 	union
 	{
@@ -216,7 +218,10 @@ static bool task_group_has_errors(const async_task_group_t *group);
 static bool task_group_all_settled(const async_task_group_t *group);
 static bool task_group_has_pending(const async_task_group_t *group);
 static HashTable *task_group_collect_results(const async_task_group_t *group);
-static zend_object *task_group_collect_composite_exception(const async_task_group_t *group);
+static bool
+task_group_waiter_takes_error(const async_task_group_t *group, task_group_waiter_event_t *waiter, bool is_handled);
+static void task_group_waiter_reject_all(async_task_group_t *group, task_group_waiter_event_t *waiter);
+static bool task_group_waiter_is_over(const task_group_waiter_event_t *waiter);
 static void task_group_on_coroutine_complete(zend_async_event_t *event,
 											 zend_async_event_callback_t *callback,
 											 void *result,
@@ -232,6 +237,7 @@ static task_entry_t *task_entry_new_pending(zend_fcall_t *fcall)
 {
 	task_entry_t *entry = emalloc(sizeof(task_entry_t));
 	entry->state = TASK_STATE_PENDING;
+	entry->error_handled = false;
 	entry->fcall = fcall;
 	return entry;
 }
@@ -240,6 +246,7 @@ static task_entry_t *task_entry_new_running(zend_object *coroutine)
 {
 	task_entry_t *entry = emalloc(sizeof(task_entry_t));
 	entry->state = TASK_STATE_RUNNING;
+	entry->error_handled = false;
 	entry->coroutine = coroutine;
 	GC_ADDREF(coroutine);
 	return entry;
@@ -259,6 +266,19 @@ static void task_entry_free(task_entry_t *entry)
 			break;
 	}
 	efree(entry);
+}
+
+static void task_group_mark_errors_handled(async_task_group_t *group)
+{
+	zval *zv;
+
+	ZEND_HASH_FOREACH_VAL(&group->tasks, zv)
+	{
+		if (Z_TYPE_P(zv) == IS_PTR && ((task_entry_t *) Z_PTR_P(zv))->state == TASK_STATE_ERROR) {
+			((task_entry_t *) Z_PTR_P(zv))->error_handled = true;
+		}
+	}
+	ZEND_HASH_FOREACH_END();
 }
 
 /* Custom dtor for tasks HashTable elements */
@@ -468,6 +488,8 @@ static void task_group_mark_scope_closed(const async_task_group_t *group, async_
 static void task_group_dtor_object(zend_object *object)
 {
 	async_task_group_t *group = ASYNC_TASK_GROUP_FROM_OBJ(object);
+	async_exception_stash_t stash;
+	async_exception_stash(&stash);
 
 	/* Wake all spawn() waiters before scope teardown.
 	 * After dtor runs, group->scope is cleared and do_spawn's resume path would
@@ -478,26 +500,32 @@ static void task_group_dtor_object(zend_object *object)
 		task_group_fire_all_slot_waiters(group);
 	}
 
-	/* Report unhandled errors to scope exception handler */
-	if (!ZEND_ASYNC_EVENT_IS_EXCEPTION_HANDLED(&group->event) && group->scope != NULL) {
-		bool has_errors = false;
+	/* Report the errors nobody was given to the scope */
+	if (group->scope != NULL) {
 		zend_object *composite = NULL;
 		zval *zv;
 
 		ZEND_HASH_FOREACH_VAL(&group->tasks, zv)
 		{
-			if (task_is_error(zv)) {
-				if (!has_errors) {
-					composite = async_new_composite_exception();
-					has_errors = true;
-				}
-
-				async_composite_exception_add_exception(composite, ((task_entry_t *) Z_PTR_P(zv))->exception, false);
+			if (false == task_is_error(zv)) {
+				continue;
 			}
+
+			const task_entry_t *entry = (task_entry_t *) Z_PTR_P(zv);
+
+			if (entry->error_handled) {
+				continue;
+			}
+
+			if (composite == NULL) {
+				composite = async_new_composite_exception();
+			}
+
+			async_composite_exception_add_exception(composite, entry->exception, false);
 		}
 		ZEND_HASH_FOREACH_END();
 
-		if (has_errors) {
+		if (composite != NULL) {
 			ZEND_ASYNC_SCOPE_CATCH(&group->scope->scope, NULL, NULL, composite, true, false);
 		}
 	}
@@ -540,6 +568,7 @@ static void task_group_dtor_object(zend_object *object)
 		OBJ_RELEASE(scope_object);
 	}
 
+	async_exception_unstash(&stash);
 	zend_object_std_dtor(object);
 }
 
@@ -691,20 +720,23 @@ static void task_group_try_complete(async_task_group_t *group)
 	}
 
 	/* Resolve future waiters when all tasks are settled.
-	 * Use index-based iteration — resolve/remove may shift the vector. */
-	const bool has_errors = task_group_has_errors(group);
-	uint32_t i = 0;
+	 * Removing a waiter moves another one to its index. */
+	bool resolved_all = false;
+	group->waiter_notify_index = 0;
+	while (group->waiter_notify_index < group->waiter_events_length) {
+		task_group_waiter_event_t *waiter = group->waiter_events[group->waiter_notify_index];
 
-	while (i < group->waiter_events_length) {
-		task_group_waiter_event_t *waiter = group->waiter_events[i];
+		if (UNEXPECTED(task_group_waiter_is_over(waiter))) {
+			task_group_waiter_event_remove(waiter);
+			continue;
+		}
 
 		switch (waiter->type) {
 			case WAITER_TYPE_ALL:
-				if (has_errors) {
-					zend_object *composite = task_group_collect_composite_exception(group);
-					ZEND_FUTURE_REJECT(&waiter->future, composite);
-					// ZEND_FUTURE_SET_EXCEPTION_CAUGHT(&waiter->future);
-					OBJ_RELEASE(composite);
+				task_group_waiter_event_remove(waiter);
+
+				if (task_group_has_errors(group)) {
+					task_group_waiter_reject_all(group, waiter);
 				} else {
 					HashTable *results = task_group_collect_results(group);
 					zval results_zv;
@@ -712,41 +744,39 @@ static void task_group_try_complete(async_task_group_t *group)
 					ZEND_FUTURE_COMPLETE(&waiter->future, &results_zv);
 					zval_ptr_dtor(&results_zv);
 				}
-				task_set_remove_all_entries(group);
-				task_group_waiter_event_remove(waiter);
-				break;
+				resolved_all = true;
+				continue;
 
 			case WAITER_TYPE_ALL_IGNORE_ERRORS: {
+				task_group_waiter_event_remove(waiter);
+
 				HashTable *results = task_group_collect_results(group);
 				zval results_zv;
 				ZVAL_ARR(&results_zv, results);
 				ZEND_FUTURE_COMPLETE(&waiter->future, &results_zv);
 				zval_ptr_dtor(&results_zv);
-				task_set_remove_all_entries(group);
-				task_group_waiter_event_remove(waiter);
+				resolved_all = true;
 				continue;
 			}
 
-			case WAITER_TYPE_ANY: {
-				zend_object *composite = task_group_collect_composite_exception(group);
-				ZEND_FUTURE_REJECT(&waiter->future, composite);
-				// ZEND_FUTURE_SET_EXCEPTION_CAUGHT(&waiter->future);
-				OBJ_RELEASE(composite);
+			case WAITER_TYPE_ANY:
 				task_group_waiter_event_remove(waiter);
-				break;
-			}
+				task_group_waiter_reject_all(group, waiter);
+				continue;
 
 			case WAITER_TYPE_ITERATOR:
+				group->waiter_notify_index++;
 				ZEND_ASYNC_CALLBACKS_NOTIFY(&waiter->event, NULL, NULL);
-				i++;
-				break;
+				continue;
 
 			case WAITER_TYPE_RACE:
-				i++;
-				break;
+				group->waiter_notify_index++;
+				continue;
 		}
+	}
 
-		i++;
+	if (resolved_all) {
+		task_set_remove_all_entries(group);
 	}
 
 	if (ASYNC_TASK_GROUP_IS_SEALED(group)) {
@@ -929,6 +959,7 @@ static void task_group_on_coroutine_complete(zend_async_event_t *event,
 	async_task_group_t *group = group_callback->group;
 	zval *slot;
 	task_entry_t *old_entry;
+	task_entry_t *failed_entry = NULL;
 
 	/* Find the slot in tasks HashTable */
 	if (Z_TYPE(group_callback->key) == IS_STRING) {
@@ -951,10 +982,10 @@ static void task_group_on_coroutine_complete(zend_async_event_t *event,
 		OBJ_RELEASE(old_entry->coroutine);
 		old_entry->state = TASK_STATE_ERROR;
 		old_entry->exception = exception;
+		old_entry->error_handled = async_coroutine_is_told_to_end((zend_coroutine_t *) event)
+				&& async_find_only_cancellation(exception) != NULL;
+		failed_entry = old_entry;
 		GC_ADDREF(exception);
-
-		/* New error → reset EXCEPTION_HANDLED on group */
-		ZEND_ASYNC_EVENT_CLR_EXCEPTION_HANDLED(&group->event);
 	} else {
 		/* Transition: RUNNING → success (replace IS_PTR with result zval) */
 		const zval *result_zv = (zval *) result;
@@ -987,26 +1018,42 @@ done:
 	while (group->waiter_notify_index < group->waiter_events_length) {
 		task_group_waiter_event_t *waiter = group->waiter_events[group->waiter_notify_index];
 
+		if (UNEXPECTED(task_group_waiter_is_over(waiter))) {
+			task_group_waiter_event_remove(waiter);
+			continue;
+		}
+
 		switch (waiter->type) {
 			case WAITER_TYPE_RACE:
 				/* Resolve future with first completion (success or error) */
+				task_group_waiter_event_remove(waiter); /* the index stays: another waiter has moved to it */
+
 				if (is_success) {
+					task_set_remove_entry_by_zval(group, &group_callback->key);
 					ZEND_FUTURE_COMPLETE(&waiter->future, result_zval);
-				} else {
-					ZEND_FUTURE_REJECT(&waiter->future, exception);
-					// ZEND_FUTURE_SET_EXCEPTION_CAUGHT(&waiter->future);
+					continue;
 				}
-				task_set_remove_entry_by_zval(group, &group_callback->key);
-				task_group_waiter_event_remove(waiter);
-				continue; /* don't increment — remove shifted vector */
+
+				if (failed_entry != NULL && task_group_waiter_takes_error(group, waiter, failed_entry->error_handled)) {
+					failed_entry->error_handled = true;
+
+					/* A TaskSet frees the entry here. */
+					if (ASYNC_TASK_GROUP_IS_TASK_SET(group)) {
+						failed_entry = NULL;
+						task_set_remove_entry_by_zval(group, &group_callback->key);
+					}
+				}
+
+				ZEND_FUTURE_REJECT(&waiter->future, exception);
+				continue;
 
 			case WAITER_TYPE_ANY:
 				if (!is_success) {
 					group->waiter_notify_index++;
 					continue; /* skip errors, wait for success */
 				}
-				ZEND_FUTURE_COMPLETE(&waiter->future, result_zval);
 				task_group_waiter_event_remove(waiter);
+				ZEND_FUTURE_COMPLETE(&waiter->future, result_zval);
 				continue;
 
 			case WAITER_TYPE_ALL:
@@ -1070,20 +1117,55 @@ static bool task_group_has_errors(const async_task_group_t *group)
 	return false;
 }
 
-static zend_object *task_group_collect_composite_exception(const async_task_group_t *group)
+/* Whether the Future takes over an error. One whose await() ended early, by a timeout for example, leaves it with
+ * the group. A TaskSet gives each error once, so its Future takes it all the same, and warns if nobody comes back. */
+static bool
+task_group_waiter_takes_error(const async_task_group_t *group, task_group_waiter_event_t *waiter, const bool is_handled)
+{
+	if (false == async_future_is_abandoned(&waiter->future)) {
+		return true;
+	}
+
+	if (false == ASYNC_TASK_GROUP_IS_TASK_SET(group)) {
+		return false;
+	}
+
+	if (false == is_handled) {
+		ZEND_ASYNC_EVENT_CLR_EXC_CAUGHT(&waiter->event);
+	}
+
+	return true;
+}
+
+/* The script has completed the Future itself, by Future::cancel(): it takes nothing from the group. */
+static bool task_group_waiter_is_over(const task_group_waiter_event_t *waiter)
+{
+	return waiter->type != WAITER_TYPE_ITERATOR && ZEND_FUTURE_IS_COMPLETED(&waiter->future);
+}
+
+/* Rejects with all errors of the group in one CompositeException. */
+static void task_group_waiter_reject_all(async_task_group_t *group, task_group_waiter_event_t *waiter)
 {
 	zend_object *composite = async_new_composite_exception();
+	bool is_handled = true;
 	zval *zv;
 
 	ZEND_HASH_FOREACH_VAL(&group->tasks, zv)
 	{
 		if (task_is_error(zv)) {
-			async_composite_exception_add_exception(composite, ((task_entry_t *) Z_PTR_P(zv))->exception, false);
+			const task_entry_t *entry = (task_entry_t *) Z_PTR_P(zv);
+			is_handled = is_handled && entry->error_handled;
+			async_composite_exception_add_exception(composite, entry->exception, false);
 		}
 	}
 	ZEND_HASH_FOREACH_END();
 
-	return composite;
+	if (task_group_waiter_takes_error(group, waiter, is_handled)) {
+		task_group_mark_errors_handled(group);
+	}
+
+	ZEND_FUTURE_REJECT(&waiter->future, composite);
+	OBJ_RELEASE(composite);
 }
 
 static HashTable *task_group_collect_errors(const async_task_group_t *group)
@@ -1129,7 +1211,18 @@ static zend_result task_group_iterator_valid(zend_object_iterator *iter)
 
 static zval *task_group_iterator_get_current_data(zend_object_iterator *iter)
 {
-	return &((task_group_iterator_t *) iter)->current;
+	task_group_iterator_t *iterator = (task_group_iterator_t *) iter;
+
+	/* An error is given to the script here, not when the iterator moves to it: iterate() moves one ahead. */
+	const zval *slot = Z_TYPE(iterator->current_key) == IS_STRING
+			? zend_hash_find(&iterator->group->tasks, Z_STR(iterator->current_key))
+			: zend_hash_index_find(&iterator->group->tasks, Z_LVAL(iterator->current_key));
+
+	if (slot != NULL && task_is_error(slot)) {
+		((task_entry_t *) Z_PTR_P(slot))->error_handled = true;
+	}
+
+	return &iterator->current;
 }
 
 static void task_group_iterator_get_current_key(zend_object_iterator *iter, zval *key)
@@ -1299,6 +1392,24 @@ static const zend_object_iterator_funcs task_group_iterator_funcs = {
 	.rewind = task_group_iterator_rewind,
 };
 
+void async_task_group_iterator_item_dropped(const zend_object_iterator *iter, const zval *item)
+{
+	if (iter->funcs != &task_group_iterator_funcs || Z_TYPE_P(item) != IS_ARRAY) {
+		return;
+	}
+
+	const zval *error = zend_hash_index_find(Z_ARRVAL_P(item), 1);
+	zval *zv;
+
+	ZEND_HASH_FOREACH_VAL(&((const task_group_iterator_t *) iter)->group->tasks, zv)
+	{
+		if (task_is_error(zv) && Z_TYPE_P(error) == IS_OBJECT && ((task_entry_t *) Z_PTR_P(zv))->exception == Z_OBJ_P(error)) {
+			((task_entry_t *) Z_PTR_P(zv))->error_handled = false;
+		}
+	}
+	ZEND_HASH_FOREACH_END();
+}
+
 static zend_object_iterator *task_group_get_iterator(zend_class_entry *ce, zval *object, int by_ref)
 {
 	if (UNEXPECTED(by_ref)) {
@@ -1318,8 +1429,10 @@ static zend_object_iterator *task_group_get_iterator(zend_class_entry *ce, zval 
 	iterator->valid = true;
 	iterator->started = false;
 
-	/* Mark errors as handled — user takes responsibility via iterator */
-	ZEND_ASYNC_EVENT_SET_EXCEPTION_HANDLED(&iterator->group->event);
+	/* A loop over a group that has ended answers for all its errors, also when it is left early. */
+	if (task_group_all_settled(iterator->group) && false == task_group_has_pending(iterator->group)) {
+		task_group_mark_errors_handled(iterator->group);
+	}
 
 	return &iterator->it;
 }
@@ -1603,10 +1716,7 @@ METHOD(all)
 	/* Already settled — resolve immediately */
 	if (task_group_all_settled(group) && !task_group_has_pending(group)) {
 		if (!ignore_errors && task_group_has_errors(group)) {
-			zend_object *composite = task_group_collect_composite_exception(group);
-			ZEND_FUTURE_REJECT(&waiter->future, composite);
-			// ZEND_FUTURE_SET_EXCEPTION_CAUGHT(&waiter->future);
-			OBJ_RELEASE(composite);
+			task_group_waiter_reject_all(group, waiter);
 		} else {
 			HashTable *results = task_group_collect_results(group);
 			zval results_zv;
@@ -1656,9 +1766,9 @@ METHOD(race)
 			goto return_future;
 		}
 		if (task_is_error(zv)) {
-			const task_entry_t *entry = (task_entry_t *) Z_PTR_P(zv);
+			task_entry_t *entry = (task_entry_t *) Z_PTR_P(zv);
+			entry->error_handled = true;
 			ZEND_FUTURE_REJECT(&waiter->future, entry->exception);
-			// ZEND_FUTURE_SET_EXCEPTION_CAUGHT(&waiter->future);
 			task_set_remove_entry(group, str_key, num_key);
 			/* Detach: see explanation in METHOD(all). */
 			task_group_waiter_event_remove(waiter);
@@ -1704,10 +1814,7 @@ METHOD(any)
 
 	/* All settled with errors only → reject immediately */
 	if (task_group_all_settled(group) && !task_group_has_pending(group)) {
-		zend_object *composite = task_group_collect_composite_exception(group);
-		ZEND_FUTURE_REJECT(&waiter->future, composite);
-		// ZEND_FUTURE_SET_EXCEPTION_CAUGHT(&waiter->future);
-		OBJ_RELEASE(composite);
+		task_group_waiter_reject_all(group, waiter);
 		/* Detach: see explanation in METHOD(all). */
 		task_group_waiter_event_remove(waiter);
 	}
@@ -1729,7 +1836,7 @@ METHOD(getErrors)
 	ZEND_PARSE_PARAMETERS_NONE();
 
 	async_task_group_t *group = THIS_GROUP();
-	ZEND_ASYNC_EVENT_SET_EXCEPTION_HANDLED(&group->event);
+	task_group_mark_errors_handled(group);
 	RETURN_ARR(task_group_collect_errors(group));
 }
 
@@ -1738,7 +1845,7 @@ METHOD(suppressErrors)
 	ZEND_PARSE_PARAMETERS_NONE();
 
 	async_task_group_t *group = THIS_GROUP();
-	ZEND_ASYNC_EVENT_SET_EXCEPTION_HANDLED(&group->event);
+	task_group_mark_errors_handled(group);
 }
 
 METHOD(cancel)
@@ -1757,7 +1864,6 @@ METHOD(cancel)
 	}
 
 	ASYNC_TASK_GROUP_SET_SEALED(group);
-	ZEND_ASYNC_EVENT_SET_EXCEPTION_HANDLED(&group->event);
 
 	/* Wake all spawn() waiters — they will rejoin do_spawn and see SEALED → throw. */
 	task_group_fire_all_slot_waiters(group);

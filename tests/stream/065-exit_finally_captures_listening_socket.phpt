@@ -27,4 +27,6 @@ exit(0);
 ?>
 --EXPECT--
 main exits
+finally
+finally
 process ends
