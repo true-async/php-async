@@ -1029,6 +1029,12 @@ void async_scope_notify_coroutine_finished(async_coroutine_t *coroutine)
 	scope->scope.try_to_dispose(&scope->scope);
 }
 
+void async_scope_forget_coroutine(async_coroutine_t *coroutine)
+{
+	async_scope_remove_coroutine((async_scope_t *) coroutine->coroutine.scope, coroutine);
+	coroutine->coroutine.scope = NULL;
+}
+
 void async_scope_mark_closed(zend_async_scope_t *zend_scope)
 {
 	const async_scope_t *scope = (async_scope_t *) zend_scope;
