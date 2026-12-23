@@ -788,10 +788,13 @@ exit:
 	 * the coroutine with an exit (EG(delayed_oom), zend_handle_delayed_oom)
 	 * and the error state lasts until request shutdown. Function calls fail
 	 * silently in that state, so the request ends here, as for a fatal error,
-	 * rather than leaving the other coroutines running with no effect. */
+	 * rather than leaving the other coroutines running with no effect. The
+	 * engine left the objects of those coroutines their destructors, in case
+	 * the error was to end this one alone. */
 	if (UNEXPECTED(ZEND_HAS_OOM())) {
 		/* The limit may have been passed in C code, and then nothing has reported it yet. */
 		zend_handle_delayed_oom();
+		zend_objects_store_mark_destructed(&EG(objects_store));
 		should_start_graceful_shutdown = true;
 		is_bailout = true;
 	}
