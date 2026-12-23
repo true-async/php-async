@@ -10,7 +10,10 @@ use function Async\spawn_with;
 $scope = new Scope();
 $scope->spawn(static fn() => null);
 $scope->cancel();
-delay(1);
+
+while (false === $scope->isClosed()) {
+    delay(1);
+}
 
 try {
     spawn_with($scope, static function (): void {
