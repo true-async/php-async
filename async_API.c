@@ -29,7 +29,9 @@
 #include "thread.h"
 #include "zend_common.h"
 
-zend_async_scope_t *async_provide_scope(zend_object *scope_provider)
+/* Returns the Scope object of the provider with a reference for the caller. NULL without an exception means that
+ * provideScope() returned null: the coroutine goes into the current scope. */
+static zend_object *provide_scope_object(zend_object *scope_provider)
 {
 	zval retval;
 
@@ -37,66 +39,66 @@ zend_async_scope_t *async_provide_scope(zend_object *scope_provider)
 		return NULL;
 	}
 
-	if (Z_TYPE(retval) == IS_OBJECT && instanceof_function(Z_OBJCE(retval), async_ce_scope)) {
-		zend_async_scope_t *scope = &((async_scope_object_t *) Z_OBJ(retval))->scope->scope;
+	if (UNEXPECTED(EG(exception))) {
 		zval_ptr_dtor(&retval);
-		return scope;
+		return NULL;
 	}
 
-	zval_ptr_dtor(&retval);
-
-	if (UNEXPECTED(EG(exception))) {
-		return NULL;
+	if (UNEXPECTED(Z_ISREF(retval))) {
+		zend_unwrap_reference(&retval);
 	}
 
 	if (Z_TYPE(retval) == IS_NULL) {
 		return NULL;
 	}
 
-	zend_async_throw(ZEND_ASYNC_EXCEPTION_DEFAULT, "Scope provider must return an instance of Async\\Scope");
+	if (UNEXPECTED(Z_TYPE(retval) != IS_OBJECT || false == instanceof_function(Z_OBJCE(retval), async_ce_scope))) {
+		zval_ptr_dtor(&retval);
+		zend_async_throw(ZEND_ASYNC_EXCEPTION_DEFAULT, "Scope provider must return an instance of Async\\Scope");
+		return NULL;
+	}
 
-	return NULL;
+	if (UNEXPECTED(((async_scope_object_t *) Z_OBJ(retval))->scope == NULL)) {
+		zval_ptr_dtor(&retval);
+		async_throw_error("Scope object has been disposed");
+		return NULL;
+	}
+
+	return Z_OBJ(retval);
 }
 
-zend_coroutine_t *spawn(zend_async_scope_t *scope, zend_object *scope_provider, int32_t priority)
+static bool spawn_prepare_scheduler(void)
 {
 	if (UNEXPECTED(ZEND_ASYNC_IS_OFF)) {
 		async_throw_error("Cannot spawn a coroutine when async is disabled");
-		return NULL;
-	} else if (UNEXPECTED(ZEND_ASYNC_IS_READY)) {
-		if (UNEXPECTED(!async_scheduler_launch())) {
-			return NULL;
-		}
+		return false;
 	}
 
-	if (scope == NULL && scope_provider != NULL) {
-		scope = async_provide_scope(scope_provider);
-		if (UNEXPECTED(EG(exception))) {
-			return NULL;
-		}
+	return EXPECTED(false == ZEND_ASYNC_IS_READY) || async_scheduler_launch();
+}
+
+/* The current scope, or the main one when the code runs outside any scope. */
+static zend_async_scope_t *spawn_default_scope(void)
+{
+	if (EXPECTED(ZEND_ASYNC_CURRENT_SCOPE != NULL)) {
+		return ZEND_ASYNC_CURRENT_SCOPE;
 	}
 
-	if (scope == NULL) {
-
-		zend_async_scope_t **main_scope_ptr = &ZEND_ASYNC_MAIN_SCOPE;
-
-		if (UNEXPECTED(ZEND_ASYNC_CURRENT_SCOPE == NULL && *main_scope_ptr == NULL)) {
-			*main_scope_ptr = ZEND_ASYNC_NEW_SCOPE(NULL);
-
-			if (UNEXPECTED(*main_scope_ptr == NULL)) {
-				return NULL;
-			}
-		}
-
-		if (EXPECTED(ZEND_ASYNC_CURRENT_SCOPE != NULL)) {
-			scope = ZEND_ASYNC_CURRENT_SCOPE;
-		} else {
-			scope = *main_scope_ptr;
-		}
+	if (UNEXPECTED(ZEND_ASYNC_MAIN_SCOPE == NULL)) {
+		ZEND_ASYNC_MAIN_SCOPE = ZEND_ASYNC_NEW_SCOPE(NULL);
 	}
 
+	return ZEND_ASYNC_MAIN_SCOPE;
+}
+
+/* Creates a coroutine in the scope, not in the queue yet. */
+static async_coroutine_t *spawn_create_coroutine(zend_async_scope_t *scope)
+{
 	if (UNEXPECTED(scope == NULL)) {
-		async_throw_error("Cannot spawn a coroutine without a scope");
+		if (EG(exception) == NULL) {
+			async_throw_error("Cannot spawn a coroutine without a scope");
+		}
+
 		return NULL;
 	}
 
@@ -111,43 +113,21 @@ zend_coroutine_t *spawn(zend_async_scope_t *scope, zend_object *scope_provider, 
 	}
 
 	async_coroutine_t *coroutine = (async_coroutine_t *) async_new_coroutine(scope);
-	if (UNEXPECTED(coroutine == NULL)) {
-		return NULL;
+
+	if (EXPECTED(coroutine != NULL)) {
+		zend_apply_current_filename_and_line(&coroutine->coroutine.filename, &coroutine->coroutine.lineno);
 	}
 
-	zend_apply_current_filename_and_line(&coroutine->coroutine.filename, &coroutine->coroutine.lineno);
+	return coroutine;
+}
 
-	const bool is_spawn_strategy =
-			scope_provider != NULL && instanceof_function(scope_provider->ce, async_ce_spawn_strategy);
-
-	zval options;
-	ZVAL_UNDEF(&options);
-
-	// call SpawnStrategy::beforeCoroutineEnqueue
-	if (is_spawn_strategy) {
-		zval coroutine_zval, scope_zval;
-		ZVAL_OBJ(&coroutine_zval, &coroutine->std);
-		ZVAL_OBJ(&scope_zval, scope->scope_object);
-
-		if (zend_call_method_with_2_params(scope_provider,
-										   scope_provider->ce,
-										   NULL,
-										   "beforeCoroutineEnqueue",
-										   &options,
-										   &coroutine_zval,
-										   &scope_zval) == NULL) {
-
-			coroutine->coroutine.event.dispose(&coroutine->coroutine.event);
-			return NULL;
-		}
-
-		zval_ptr_dtor(&options);
-	}
-
+static bool spawn_enqueue_coroutine(async_coroutine_t *coroutine, const int32_t priority)
+{
+	zend_async_scope_t *scope = coroutine->coroutine.scope;
 	zend_async_waker_t *waker = ZEND_ASYNC_WAKER_NEW(&coroutine->coroutine);
 	if (UNEXPECTED(waker == NULL)) {
 		coroutine->coroutine.event.dispose(&coroutine->coroutine.event);
-		return NULL;
+		return false;
 	}
 
 	waker->status = ZEND_ASYNC_WAKER_QUEUED;
@@ -165,13 +145,13 @@ zend_coroutine_t *spawn(zend_async_scope_t *scope, zend_object *scope_provider, 
 	if (UNEXPECTED(enqueue_result == FAILURE)) {
 		coroutine->coroutine.event.dispose(&coroutine->coroutine.event);
 		async_throw_error("Failed to enqueue coroutine");
-		return NULL;
+		return false;
 	}
 
 	if (UNEXPECTED(zend_hash_index_add_ptr(&ASYNC_G(coroutines), coroutine->std.handle, coroutine) == NULL)) {
 		waker->status = ZEND_ASYNC_WAKER_IGNORED;
 		async_throw_error("Failed to add coroutine to the list");
-		return NULL;
+		return false;
 	}
 
 	ZEND_ASYNC_INCREASE_COROUTINE_COUNT;
@@ -179,28 +159,179 @@ zend_coroutine_t *spawn(zend_async_scope_t *scope, zend_object *scope_provider, 
 	scope->after_coroutine_enqueue(&coroutine->coroutine, scope);
 	if (UNEXPECTED(EG(exception))) {
 		waker->status = ZEND_ASYNC_WAKER_IGNORED;
-		return NULL;
+		return false;
 	}
 
-	// call SpawnStrategy::afterCoroutineEnqueue
-	if (is_spawn_strategy) {
-		zval coroutine_zval, scope_zval;
-		ZVAL_OBJ(&coroutine_zval, &coroutine->std);
-		ZVAL_OBJ(&scope_zval, scope->scope_object);
+	return true;
+}
 
-		if (zend_call_method_with_2_params(scope_provider,
-										   scope_provider->ce,
-										   NULL,
-										   "afterCoroutineEnqueue",
-										   &options,
-										   &coroutine_zval,
-										   &scope_zval) == NULL) {
+/* Returns false when the hook threw. */
+static bool spawn_call_strategy_hook(zend_object *strategy,
+									 const char *hook,
+									 const size_t hook_len,
+									 async_coroutine_t *coroutine,
+									 zend_object *scope_object)
+{
+	zval retval, coroutine_zval, scope_zval;
+	ZVAL_UNDEF(&retval);
+	ZVAL_OBJ(&coroutine_zval, &coroutine->std);
+	ZVAL_OBJ(&scope_zval, scope_object);
 
-			waker->status = ZEND_ASYNC_WAKER_IGNORED;
+	zend_call_method(strategy, strategy->ce, NULL, hook, hook_len, &retval, 2, &coroutine_zval, &scope_zval);
+	zval_ptr_dtor(&retval);
+
+	return EXPECTED(EG(exception) == NULL);
+}
+
+/* For a coroutine whose strategy threw; takes over the reference. One that is not in the queue yet is put there by the
+ * cancellation, and ends as any other: whoever holds it or waits for its scope is told. */
+static void spawn_refuse_coroutine(async_coroutine_t *coroutine)
+{
+	zend_object *hook_exception = EG(exception);
+	EG(exception) = NULL;
+
+	/* One that is already ending is left alone: a second cancellation would break off its cleanup. */
+	if (false == coroutine->cancellation_thrown) {
+		ZEND_ASYNC_CANCEL(&coroutine->coroutine, NULL, false);
+	}
+
+	/* Throws the exception of the task when it has failed already and nobody else holds it. */
+	OBJ_RELEASE(&coroutine->std);
+
+	zend_object *task_exception = EG(exception);
+
+	if (EXPECTED(task_exception == NULL)) {
+		EG(exception) = hook_exception;
+		return;
+	}
+
+	const bool is_hook_first = false == zend_is_unwind_exit(task_exception) &&
+			false == zend_is_graceful_exit(hook_exception) &&
+			false == instanceof_function(hook_exception->ce, async_ce_cancellation_exception);
+
+	/* Nothing replaces an exit(), and an ordinary exception of the hook is what its caller expects. A cancellation is
+	 * never reported, so it must not hide the failure of the task. */
+	if (zend_is_unwind_exit(hook_exception) || is_hook_first) {
+		zend_exception_set_previous(hook_exception, task_exception);
+		EG(exception) = hook_exception;
+	} else {
+		zend_exception_set_previous(task_exception, hook_exception);
+	}
+}
+
+async_coroutine_t *async_spawn_with_provider(zend_object *scope_provider, zend_fcall_t *fcall, const int32_t priority)
+{
+	async_coroutine_t *coroutine = NULL;
+	zend_object *scope_object = NULL;
+
+	if (UNEXPECTED(false == spawn_prepare_scheduler())) {
+		goto finish;
+	}
+
+	scope_object = provide_scope_object(scope_provider);
+
+	if (UNEXPECTED(EG(exception))) {
+		goto finish;
+	}
+
+	zend_object *strategy = instanceof_function(scope_provider->ce, async_ce_spawn_strategy) ? scope_provider : NULL;
+	zend_async_scope_t *scope;
+
+	if (scope_object != NULL) {
+		scope = &((async_scope_object_t *) scope_object)->scope->scope;
+	} else {
+		scope = spawn_default_scope();
+
+		if (strategy != NULL && scope != NULL) {
+			if (UNEXPECTED(scope->scope_object == NULL)) {
+				async_throw_error("SpawnStrategy::provideScope() must return a Scope here: "
+								  "the current scope has no Scope object to pass to the strategy");
+				goto finish;
+			}
+
+			scope_object = scope->scope_object;
+			GC_ADDREF(scope_object);
+		}
+	}
+
+	coroutine = spawn_create_coroutine(scope);
+
+	if (UNEXPECTED(coroutine == NULL)) {
+		goto finish;
+	}
+
+	/* A hook may wait, and the coroutine may run and end meanwhile: it needs its function before the hooks,
+	 * and the reference it starts with goes to the queue, so the caller gets another one. */
+	coroutine->coroutine.fcall = fcall;
+	fcall = NULL;
+	GC_ADDREF(&coroutine->std);
+
+	bool hook_threw = strategy != NULL && false == spawn_call_strategy_hook(strategy,
+																				 ZEND_STRL("beforeCoroutineEnqueue"),
+																				 coroutine,
+																				 scope_object);
+
+	/* A coroutine that the hook cancelled, itself or with its scope, has been put into the queue by that. */
+	if (false == hook_threw && EXPECTED(false == ZEND_COROUTINE_IS_CANCELLED(&coroutine->coroutine)) &&
+		UNEXPECTED(false == spawn_enqueue_coroutine(coroutine, priority))) {
+		OBJ_RELEASE(&coroutine->std);
+		coroutine = NULL;
+		goto finish;
+	}
+
+	if (strategy != NULL && false == hook_threw) {
+		hook_threw = false == spawn_call_strategy_hook(strategy,
+															ZEND_STRL("afterCoroutineEnqueue"),
+															coroutine,
+															scope_object);
+	}
+
+	if (UNEXPECTED(hook_threw)) {
+		spawn_refuse_coroutine(coroutine);
+		coroutine = NULL;
+	}
+
+finish:
+	if (UNEXPECTED(fcall != NULL)) {
+		zend_fcall_release(fcall);
+	}
+
+	/* May be the last reference to the object: the scope is then disposed, and its coroutines are cancelled. */
+	if (scope_object != NULL) {
+		OBJ_RELEASE(scope_object);
+	}
+
+	return coroutine;
+}
+
+zend_coroutine_t *spawn(zend_async_scope_t *scope, zend_object *scope_provider, int32_t priority)
+{
+	if (scope == NULL && scope_provider != NULL) {
+		/* A hook may wait, and the coroutine would run before the caller has given it its function. */
+		if (UNEXPECTED(instanceof_function(scope_provider->ce, async_ce_spawn_strategy))) {
+			async_throw_error("A SpawnStrategy can only be used by spawn_with()");
 			return NULL;
 		}
 
-		zval_ptr_dtor(&options);
+		async_coroutine_t *coroutine = async_spawn_with_provider(scope_provider, NULL, priority);
+
+		if (UNEXPECTED(coroutine == NULL)) {
+			return NULL;
+		}
+
+		/* The queue holds the coroutine. */
+		OBJ_RELEASE(&coroutine->std);
+		return &coroutine->coroutine;
+	}
+
+	if (UNEXPECTED(false == spawn_prepare_scheduler())) {
+		return NULL;
+	}
+
+	async_coroutine_t *coroutine = spawn_create_coroutine(scope != NULL ? scope : spawn_default_scope());
+
+	if (UNEXPECTED(coroutine == NULL || false == spawn_enqueue_coroutine(coroutine, priority))) {
+		return NULL;
 	}
 
 	return &coroutine->coroutine;

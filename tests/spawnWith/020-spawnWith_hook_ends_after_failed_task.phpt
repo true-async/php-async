@@ -1,0 +1,73 @@
+--TEST--
+Async\spawn_with: the task has failed when the waiting hook is cancelled or calls exit()
+--FILE--
+<?php
+
+use Async\AsyncCancellation;
+use Async\Coroutine;
+use Async\Scope;
+use Async\SpawnStrategy;
+use function Async\delay;
+use function Async\spawn_with;
+
+final class Waits implements SpawnStrategy
+{
+    private Scope $scope;
+
+    public function __construct(private Closure $after)
+    {
+        $this->scope = new Scope();
+    }
+
+    public function provideScope(): ?Scope
+    {
+        return $this->scope;
+    }
+
+    public function beforeCoroutineEnqueue(Coroutine $coroutine, Scope $scope): array
+    {
+        return [];
+    }
+
+    public function afterCoroutineEnqueue(Coroutine $coroutine, Scope $scope): void
+    {
+        ($this->after)();
+    }
+}
+
+$fail = static fn() => throw new LogicException('from the task');
+
+$scope = new Scope();
+$scope->spawn(static function () use ($fail): void {
+    try {
+        spawn_with(new Waits(static fn() => delay(1000)), $fail);
+    } catch (LogicException $exception) {
+        echo $exception->getMessage(), ', previous: ', $exception->getPrevious()::class, "\n";
+    }
+});
+$scope->spawn(static function (): void {
+    try {
+        delay(1000);
+    } catch (AsyncCancellation $cancellation) {
+        echo 'neighbour, previous: ', get_debug_type($cancellation->getPrevious()), "\n";
+    }
+});
+delay(5);
+$scope->cancel();
+delay(5);
+
+try {
+    spawn_with(new Waits(static function (): void {
+        delay(5);
+        exit("exit\n");
+    }), $fail);
+} catch (LogicException) {
+    echo "must not run\n";
+}
+
+echo "must not run\n";
+?>
+--EXPECT--
+from the task, previous: Async\AsyncCancellation
+neighbour, previous: null
+exit
