@@ -53,15 +53,15 @@ $cases = [
         delay(1);
         await($group->race());
     },
-    'two race() of a TaskSet' => static function (): void {
-        $group = group(TaskSet::class);
-        $first = $group->joinNext();
-        $second = $group->joinNext();
-        try {
-            await($first);
-        } catch (RuntimeException) {
+    'two joinNext() of a TaskSet' => static function (): void {
+        $set = group(TaskSet::class, failures: 2);
+        foreach ([$set->joinNext(), $set->joinNext()] as $future) {
+            try {
+                await($future);
+            } catch (RuntimeException $e) {
+                echo '  caught: ', $e->getMessage(), "\n";
+            }
         }
-        await($second);
     },
     'foreach' => static function (): void {
         $group = group();
@@ -225,8 +225,9 @@ race()
   caught: RuntimeException
 race() of a settled group
   caught: RuntimeException
-two race() of a TaskSet
-  caught: RuntimeException
+two joinNext() of a TaskSet
+  caught: task 1
+  caught: task 2
 foreach
   caught: RuntimeException
 race(), another task failed

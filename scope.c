@@ -1408,7 +1408,7 @@ void async_scope_weak_release(async_scope_weak_t *weak)
 
 static bool scope_is_usable(const zend_async_scope_t *scope)
 {
-	return scope != NULL && false == ZEND_ASYNC_SCOPE_IS_DISPOSING(scope) &&
+	return scope != NULL && false == ZEND_ASYNC_SCOPE_IS_DISPOSING(scope) && false == ZEND_ASYNC_SCOPE_IS_CLOSED(scope) &&
 		false == ((const async_scope_t *) scope)->is_over;
 }
 

@@ -24,6 +24,7 @@
 #include "zend_common.h"
 #include "scheduler.h"
 #include "iterator.h"
+#include "scope.h"
 #include "zend_smart_str.h"
 #include "thread.h"
 
@@ -131,7 +132,7 @@ typedef struct
 {
 	zend_async_event_callback_t base;
 	async_future_t *future_obj;
-	zend_async_scope_t *scope;   /* Scope captured at map()/catch()/finally() call time */
+	async_scope_weak_t *scope;   /* Scope captured at map()/catch()/finally() call time */
 } async_future_callback_t;
 
 /**
@@ -1500,15 +1501,21 @@ process_future_mapper(zend_future_t *parent_future, async_future_t *child_future
 	}
 
 	if (fallback_exception != NULL) {
+		/* Passed on unchanged from a source whose failure nobody has to care for. */
+		if (fallback_exception == parent_future->exception && ZEND_FUTURE_IS_IGNORED(parent_future)) {
+			ZEND_FUTURE_SET_IGNORED(child_future);
+		}
+
 		ZEND_FUTURE_REJECT_WITH_ITERATOR(child_future, fallback_exception, iterator);
 
 		if (UNEXPECTED(EG(exception) != NULL)) {
 			zend_exception_set_previous(EG(exception), fallback_exception);
-		} else if (UNEXPECTED(false == ZEND_ASYNC_EVENT_IS_EXCEPTION_HANDLED(&child_future->event))) {
+		} else if (UNEXPECTED(false == ZEND_ASYNC_EVENT_IS_EXCEPTION_HANDLED(&child_future->event)
+							  && false == ZEND_FUTURE_IS_IGNORED(child_future))) {
 			// We throw the fallback_exception only if it was not handled by anyone.
 			EG(exception) = fallback_exception;
 		} else {
-			// Exception was handled, release our reference
+			// Exception was handled or is ignored, release our reference
 			OBJ_RELEASE(fallback_exception);
 			fallback_exception = NULL;
 		}
@@ -1645,7 +1652,9 @@ static void async_future_callback_handler(zend_async_event_t *event,
 													  &new_iterator->it,
 													  NULL,
 													  future_mappers_handler,
-													  future_callback->scope,
+													  future_callback->scope != NULL
+															  ? async_scope_weak_resolve(future_callback->scope)
+															  : NULL,
 													  0,                     /* concurrency: default */
 													  ZEND_COROUTINE_NORMAL, /* priority: default */
 													  0                      /* iterator size: default */
@@ -1675,6 +1684,7 @@ static void async_future_callback_dispose(zend_async_event_callback_t *callback,
 		future_callback->future_obj = NULL;
 	}
 
+	async_scope_weak_release(future_callback->scope);
 	efree(future_callback);
 }
 
@@ -1796,7 +1806,8 @@ static void async_future_create_mapper(INTERNAL_FUNCTION_PARAMETERS, async_futur
 		callback->base.callback = async_future_callback_handler;
 		callback->base.dispose = async_future_callback_dispose;
 		callback->future_obj = source;
-		callback->scope = ZEND_ASYNC_CURRENT_SCOPE;
+		// The scope may be over by the time the source settles: at the end of the script, for one.
+		callback->scope = ZEND_ASYNC_CURRENT_SCOPE != NULL ? async_scope_weak_get(ZEND_ASYNC_CURRENT_SCOPE) : NULL;
 		// Strong ref: the child futures live in source->child_futures, so source must outlive the
 		// subscription. Without it a temporary source (e.g. (new Future($s))->map(...)) is freed
 		// right after the call, its child table is destroyed, and the chain is silently lost.
@@ -1810,6 +1821,9 @@ static void async_future_create_mapper(INTERNAL_FUNCTION_PARAMETERS, async_futur
 			async_throw_error("Failed to subscribe to source future");
 			RETURN_THROWS();
 		}
+
+		// Tells the producer that somebody waits, as the waker of an awaiting coroutine does.
+		source_future->event.start(&source_future->event);
 	}
 
 	zval child_zval;
