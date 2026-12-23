@@ -1482,6 +1482,7 @@ process_future_mapper(zend_future_t *parent_future, async_future_t *child_future
 	// For finally, the result of the parent future is passed to the child unchanged.
 	if (child_future_obj->mapper_type == ASYNC_FUTURE_MAPPER_FINALLY) {
 		zval_ptr_dtor(&retval);
+		ZVAL_UNDEF(&retval);
 
 		if (!Z_ISUNDEF(parent_future->result)) {
 			ZVAL_COPY(&retval, &parent_future->result);

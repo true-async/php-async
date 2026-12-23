@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`Future::finally()` on a failed Future released an object or array that its callback returned twice**, a use after free. Evidence: `tests/future/039`.
 - **`await_all_or_fail()`, `await_any_or_fail()` and `await_any_of_or_fail()` crashed when a generator yielded something that had failed already.** They throw its exception now, as with an array, and take nothing more from the generator once there are enough results: a task it would start after that may never start. Evidence: `tests/await/101`.
 - **`await_all()` and `await_all_or_fail()` over a generator hung when an item ended while the generator still waited**, as with tasks started at intervals: it was counted twice. Evidence: `tests/await/103`.
 - **The await functions took a generator that a cancellation had cut off for a complete one**, as when an `await()` with a timeout in it gave up: they returned the items so far, or hung. They throw that cancellation now, as `foreach` does. Evidence: `tests/await/104`.
