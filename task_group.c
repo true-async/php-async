@@ -488,6 +488,8 @@ static void task_group_mark_scope_closed(const async_task_group_t *group, async_
 static void task_group_dtor_object(zend_object *object)
 {
 	async_task_group_t *group = ASYNC_TASK_GROUP_FROM_OBJ(object);
+	async_exception_stash_t stash;
+	async_exception_stash(&stash);
 
 	/* Wake all spawn() waiters before scope teardown.
 	 * After dtor runs, group->scope is cleared and do_spawn's resume path would
@@ -566,6 +568,7 @@ static void task_group_dtor_object(zend_object *object)
 		OBJ_RELEASE(scope_object);
 	}
 
+	async_exception_unstash(&stash);
 	zend_object_std_dtor(object);
 }
 

@@ -69,6 +69,8 @@ struct _async_iterator_t
 	uint32_t hash_iterator;
 	/* The iterator object, which may be NULL if there is no iterator. */
 	zend_object_iterator *zend_iterator;
+	/* For the coroutines of the iterator, see async_coroutine_t. */
+	bool runs_finally_handlers;
 };
 
 #endif // ITERATOR_H

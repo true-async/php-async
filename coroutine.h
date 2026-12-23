@@ -85,6 +85,15 @@ struct _async_coroutine_s
 	 * while the handle is kept. */
 	bool exception_unobserved;
 
+	/* Runs finally() handlers, or was started in a graceful shutdown by a coroutine that does. The shutdown lets it
+	 * start and gives it async.shutdown_grace before it is cancelled: the code that queued the handlers may be the
+	 * very code whose exception or exit() began the shutdown. */
+	bool runs_finally_handlers;
+
+	/* An object went while an exception unwound the coroutine, and cancelled it: a Scope or a TaskGroup. The
+	 * cancellation this left in `coroutine.exception` counts only if the exception is caught. */
+	bool cancelled_while_unwinding;
+
 	/* PHP object handle. */
 	zend_object std;
 };
@@ -147,6 +156,25 @@ bool async_coroutine_context_set(zend_coroutine_t *z_coroutine, zval *key, zval 
 bool async_coroutine_context_get(zend_coroutine_t *z_coroutine, zval *key, zval *result);
 bool async_coroutine_context_has(zend_coroutine_t *z_coroutine, zval *key);
 bool async_coroutine_context_delete(zend_coroutine_t *z_coroutine, zval *key);
+/* Whether what the current coroutine starts belongs to finally() handlers that a graceful shutdown lets run. Not once
+ * the grace is over: a chain of coroutines that start one another would never end. */
+bool async_in_finally_handlers(void);
+
+/* A scope that goes with its Scope object cancels the running coroutine too when that runs in the scope. The two calls
+ * enclose the disposal. The cancellation is dropped when the function of the coroutine is over or the coroutine has
+ * been cancelled before. */
+typedef struct
+{
+	zend_coroutine_t *coroutine;
+	zend_object *exception;
+	bool was_cancelled;
+	/* async_coroutine_t::cancelled_while_unwinding, which belongs to `exception`. */
+	bool was_marked;
+} async_coroutine_disposal_t;
+
+void async_coroutine_disposal_begin(async_coroutine_disposal_t *disposal);
+void async_coroutine_disposal_end(const async_coroutine_disposal_t *disposal);
+
 bool async_call_finally_handlers(HashTable *finally_handlers, finally_handlers_context_t *context, int32_t priority);
 
 #endif // COROUTINE_H

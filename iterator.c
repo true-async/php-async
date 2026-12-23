@@ -14,6 +14,7 @@
   +----------------------------------------------------------------------+
 */
 #include "iterator.h"
+#include "coroutine.h"
 
 #include "exceptions.h"
 #include "task_group.h"
@@ -159,6 +160,7 @@ void iterator_microtask(zend_async_microtask_t *microtask)
 	ZEND_ASYNC_MICROTASK_ADD_REF(microtask);
 	iterator->active_coroutines++;
 	coroutine->internal_entry = coroutine_entry;
+	((async_coroutine_t *) coroutine)->runs_finally_handlers = iterator->runs_finally_handlers;
 	coroutine->extended_data = iterator;
 	coroutine->extended_dispose = coroutine_extended_dispose;
 }
@@ -266,6 +268,8 @@ async_iterator_t *async_iterator_new(zval *array,
 
 	iterator->concurrency = concurrency;
 	iterator->priority = priority;
+	/* Its microtask starts coroutines outside the one that made the iterator. */
+	iterator->runs_finally_handlers = async_in_finally_handlers();
 
 	if (scope == NULL) {
 		scope = ZEND_ASYNC_CURRENT_SCOPE;
@@ -615,6 +619,7 @@ void async_iterator_run_in_coroutine(async_iterator_t *iterator, int32_t priorit
 
 	iterator_coroutine->extended_data = iterator;
 	iterator_coroutine->internal_entry = coroutine_entry;
+	((async_coroutine_t *) iterator_coroutine)->runs_finally_handlers = iterator->runs_finally_handlers;
 	iterator_coroutine->extended_dispose =
 			throw_exception ? coroutine_extended_dispose_with_exception : coroutine_extended_dispose;
 }

@@ -17,6 +17,7 @@
 #define ASYNC_EXCEPTIONS_H
 
 #include <zend_portability.h>
+#include <zend_exceptions.h>
 #include <zend_property_hooks.h>
 #include <Zend/zend_async_API.h>
 #include "php_async_api.h"
@@ -62,5 +63,72 @@ PHP_ASYNC_API void async_rethrow_exception(zend_object *exception);
 void async_apply_exception(zend_object **to_exception);
 
 END_EXTERN_C()
+
+/* An exception set aside while a destructor of ours runs code. */
+typedef struct
+{
+	zend_object *exception;
+	/* The opline of the current frame that the exception came from. */
+	const zend_op *opline;
+	/* The running coroutine, if it had no exception stored. */
+	zend_coroutine_t *coroutine;
+} async_exception_stash_t;
+
+/* What has cancelled the running coroutine came after the exception that unwinds it. */
+void async_coroutine_cancelled_while_unwinding(zend_coroutine_t *coroutine);
+
+/* An object may go while an exception unwinds the stack. The exception is no failure of what its destructor calls,
+ * and what they throw must find the current frame as if nothing were pending. After zend_objects_destroy_object(). */
+static zend_always_inline void async_exception_stash(async_exception_stash_t *stash)
+{
+	zend_execute_data *execute_data = EG(current_execute_data);
+
+	stash->exception = EG(exception);
+	stash->opline = NULL;
+	stash->coroutine = NULL;
+
+	if (EXPECTED(stash->exception == NULL)) {
+		return;
+	}
+
+	if (ZEND_ASYNC_CURRENT_COROUTINE != NULL && ZEND_ASYNC_CURRENT_COROUTINE->exception == NULL) {
+		stash->coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
+	}
+
+	if (execute_data != NULL) {
+		if (execute_data->func != NULL && ZEND_USER_CODE(execute_data->func->common.type)) {
+			/* When a function is left, its caller is the current frame and does not know of the exception yet. */
+			zend_rethrow_exception(execute_data);
+		}
+
+		execute_data->opline = EG(opline_before_exception);
+		stash->opline = EG(opline_before_exception);
+	}
+
+	EG(exception) = NULL;
+}
+
+/* An exception thrown meanwhile goes on instead, with the one set aside as its previous one. */
+static zend_always_inline void async_exception_unstash(const async_exception_stash_t *stash)
+{
+	if (EXPECTED(stash->exception == NULL)) {
+		return;
+	}
+
+	if (UNEXPECTED(stash->coroutine != NULL && stash->coroutine->exception != NULL)) {
+		async_coroutine_cancelled_while_unwinding(stash->coroutine);
+	}
+
+	if (EG(current_execute_data) != NULL) {
+		EG(current_execute_data)->opline = EG(exception_op);
+		EG(opline_before_exception) = stash->opline;
+	}
+
+	if (EG(exception) != NULL) {
+		zend_exception_set_previous(EG(exception), stash->exception);
+	} else {
+		EG(exception) = stash->exception;
+	}
+}
 
 #endif // ASYNC_EXCEPTIONS_H

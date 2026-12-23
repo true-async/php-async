@@ -3547,12 +3547,8 @@ static void thread_object_dtor(zend_object *object)
 			&& zend_hash_num_elements(thread->finally_handlers) > 0
 			&& ZEND_ASYNC_EVENT_IS_CLOSED(event)) {
 
-			/* The object may go while an exception unwinds the stack: it is not a failure of the calls below.
-			 * One that a destructor throws and catches there overwrites the opline the first came from. */
-			const zend_op *const opline_before_exception = EG(opline_before_exception);
-			const bool had_exception = EG(exception) != NULL;
-			zend_object *prev_exception = NULL;
-			zend_exception_save_fast(&EG(exception), &prev_exception);
+			async_exception_stash_t stash;
+			async_exception_stash(&stash);
 
 			HashTable *handlers = thread->finally_handlers;
 			thread->finally_handlers = NULL;
@@ -3582,11 +3578,7 @@ static void thread_object_dtor(zend_object *object)
 				}
 			}
 
-			zend_exception_restore_fast(&EG(exception), &prev_exception);
-
-			if (had_exception) {
-				EG(opline_before_exception) = opline_before_exception;
-			}
+			async_exception_unstash(&stash);
 		}
 
 		/* Dispose the underlying event (Thread object is the sole owner) */

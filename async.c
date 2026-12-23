@@ -1792,6 +1792,8 @@ static PHP_GINIT_FUNCTION(async)
 
 	async_globals->shutdown_grace = 5000;
 	async_globals->shutdown_timer = NULL;
+	async_globals->shutdown_cancellation = NULL;
+	async_globals->shutdown_grace_over = false;
 
 #ifdef PHP_WIN32
 	async_globals->watcherThread = NULL;
@@ -1943,6 +1945,8 @@ PHP_RINIT_FUNCTION(async) /* {{{ */
 
 	ASYNC_G(reactor_started) = false;
 	ASYNC_G(shutdown_timer) = NULL;
+	ASYNC_G(shutdown_cancellation) = NULL;
+	ASYNC_G(shutdown_grace_over) = false;
 
 #ifdef ZEND_ASYNC_FUZZ
 	async_fuzz_init(&ASYNC_G(fuzz));

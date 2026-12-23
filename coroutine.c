@@ -44,6 +44,7 @@ static zend_object_handlers coroutine_handlers;
 // Forward declarations for internal functions
 static void coroutine_call_finally_handlers(async_coroutine_t *coroutine);
 static void finally_context_dtor(finally_handlers_context_t *context);
+static void coroutine_clear_cancelled(async_coroutine_t *coroutine);
 
 // Forward declarations for event system
 static bool coroutine_event_start(zend_async_event_t *event);
@@ -553,6 +554,7 @@ zend_coroutine_t *async_new_coroutine(zend_async_scope_t *scope)
 	}
 
 	async_coroutine_t *coroutine = (async_coroutine_t *) ZEND_ASYNC_OBJECT_TO_EVENT(object);
+	coroutine->runs_finally_handlers = async_in_finally_handlers();
 
 	if (scope != NULL) {
 		// Add the coroutine to the scope before calling the enqueue hook
@@ -619,6 +621,7 @@ static void coroutine_release_unstarted(async_coroutine_t *coroutine)
 
 		zend_object *const later = coroutine->coroutine.exception;
 		coroutine->coroutine.exception = exception;
+		coroutine->cancelled_while_unwinding = false;
 
 		if (UNEXPECTED(later != NULL)) {
 			const bool is_cancellation =
@@ -630,7 +633,7 @@ static void coroutine_release_unstarted(async_coroutine_t *coroutine)
 			} else if (EG(exception) != NULL) {
 				zend_exception_set_previous(EG(exception), later);
 			} else {
-				/* The scope has merged an exception of the destructor into its cancellation. */
+				/* Nothing else has ended the coroutine. */
 				async_rethrow_exception(later);
 			}
 		}
@@ -864,6 +867,14 @@ void async_coroutine_finalize(async_coroutine_t *coroutine)
 				OBJ_RELEASE(exception);
 				exception = NULL;
 			}
+		}
+
+		// The exception or the exit() that ended the coroutine was on its way before the cancellation came.
+		if ((exception != NULL || exit_called) && coroutine->cancelled_while_unwinding &&
+			coroutine->coroutine.exception != NULL) {
+			OBJ_RELEASE(coroutine->coroutine.exception);
+			coroutine->coroutine.exception = NULL;
+			coroutine_clear_cancelled(coroutine);
 		}
 
 		// A cancelled coroutine that awaited the cancelled tasks of a TaskGroup ends by a cancellation too.
@@ -1193,6 +1204,85 @@ bool async_coroutine_resume(zend_coroutine_t *coroutine, zend_object *error, con
 	}
 
 	return true;
+}
+
+/* Whether the function of the running coroutine has ended, and only what it held is released: its variables, its
+ * closure, with the destructors that this runs. */
+static bool coroutine_is_body_over(const zend_coroutine_t *coroutine)
+{
+	if (coroutine->internal_entry != NULL || coroutine->fcall == NULL || false == ZEND_COROUTINE_IS_STARTED(coroutine)) {
+		return false;
+	}
+
+	const zend_execute_data *frame = EG(current_execute_data);
+
+	if (async_is_root_frame(frame)) {
+		return true;
+	}
+
+	while (frame != NULL && false == async_is_root_frame(frame->prev_execute_data)) {
+		frame = frame->prev_execute_data;
+	}
+
+	/* There is no handler to compare with for a call through __call(). */
+	const zend_function *const function = coroutine->fcall->fci_cache.function_handler;
+
+	return frame != NULL && function != NULL && frame->func != function;
+}
+
+void async_coroutine_disposal_begin(async_coroutine_disposal_t *disposal)
+{
+	zend_coroutine_t *const coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
+
+	disposal->coroutine = coroutine;
+
+	if (coroutine != NULL) {
+		disposal->exception = coroutine->exception;
+		disposal->was_cancelled = ZEND_COROUTINE_IS_CANCELLED(coroutine);
+		disposal->was_marked = ((async_coroutine_t *) coroutine)->cancelled_while_unwinding;
+		coroutine->exception = NULL;
+	}
+}
+
+/* Unless something else has cancelled the coroutine: a thrown cancellation, or the safe one that makes a zombie. */
+static void coroutine_clear_cancelled(async_coroutine_t *coroutine)
+{
+	if (false == coroutine->cancellation_thrown && false == ZEND_COROUTINE_IS_ZOMBIE(&coroutine->coroutine)) {
+		coroutine->coroutine.event.flags &= ~ZEND_COROUTINE_F_CANCELLED;
+	}
+}
+
+void async_coroutine_cancelled_while_unwinding(zend_coroutine_t *coroutine)
+{
+	((async_coroutine_t *) coroutine)->cancelled_while_unwinding = true;
+}
+
+void async_coroutine_disposal_end(const async_coroutine_disposal_t *disposal)
+{
+	async_coroutine_t *const coroutine = (async_coroutine_t *) disposal->coroutine;
+
+	if (coroutine == NULL) {
+		return;
+	}
+
+	zend_object *const cancellation = coroutine->coroutine.exception;
+
+	if (EXPECTED(cancellation == NULL)) {
+		coroutine->coroutine.exception = disposal->exception;
+		return;
+	}
+
+	if (disposal->exception == NULL && false == coroutine_is_body_over(&coroutine->coroutine)) {
+		return;
+	}
+
+	coroutine->coroutine.exception = disposal->exception;
+	coroutine->cancelled_while_unwinding = disposal->was_marked;
+	OBJ_RELEASE(cancellation);
+
+	if (false == disposal->was_cancelled) {
+		coroutine_clear_cancelled(coroutine);
+	}
 }
 
 bool async_coroutine_cancel(zend_coroutine_t *zend_coroutine,
@@ -1662,6 +1752,13 @@ static void finally_handlers_iterator_dtor(zend_async_iterator_t *zend_iterator)
 	//
 }
 
+bool async_in_finally_handlers(void)
+{
+	return ZEND_ASYNC_GRACEFUL_SHUTDOWN && false == ASYNC_G(shutdown_grace_over) &&
+			ZEND_ASYNC_CURRENT_COROUTINE != NULL &&
+			((async_coroutine_t *) ZEND_ASYNC_CURRENT_COROUTINE)->runs_finally_handlers;
+}
+
 bool async_call_finally_handlers(HashTable *finally_handlers, finally_handlers_context_t *context, int32_t priority)
 {
 	if (finally_handlers == NULL || zend_hash_num_elements(finally_handlers) == 0) {
@@ -1690,6 +1787,7 @@ bool async_call_finally_handlers(HashTable *finally_handlers, finally_handlers_c
 	context->composite_exception = NULL;
 	iterator->extended_data = context;
 	iterator->extended_dtor = finally_handlers_iterator_dtor;
+	iterator->runs_finally_handlers = false == ASYNC_G(shutdown_grace_over);
 	async_iterator_run_in_coroutine(iterator, priority, false);
 
 	//
