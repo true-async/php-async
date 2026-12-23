@@ -5,7 +5,14 @@ Future: the warning about an exception in a garbage cycle reads no freed memory
 
 use Async\Future;
 use Async\FutureState;
-use function Async\delay;
+use function Async\suspend;
+
+function settle(): void
+{
+    for ($i = 0; $i < 5; $i++) {
+        suspend();
+    }
+}
 
 class Service
 {
@@ -27,10 +34,10 @@ for ($i = 1; $i <= 3; $i++) {
     $service->start($i)->complete(1);
 }
 
-delay(1);
+settle();
 unset($service);
 gc_collect_cycles();
-delay(1);
+settle();
 echo "end\n";
 
 ?>

@@ -8,7 +8,15 @@ use Async\FutureState;
 use Async\OperationCanceledException;
 use function Async\await;
 use function Async\delay;
+use function Async\suspend;
 use function Async\timeout;
+
+function settle(): void
+{
+    for ($i = 0; $i < 5; $i++) {
+        suspend();
+    }
+}
 
 echo "await() timed out before the callback failed\n";
 $state = new FutureState();
@@ -20,7 +28,7 @@ try {
 }
 
 $state->complete(1);
-delay(1);
+settle();
 unset($job);
 
 echo "The source is still in use\n";
@@ -28,7 +36,7 @@ $state = new FutureState();
 $source = new Future($state);
 $source->map(static fn() => throw new RuntimeException('source kept'))->finally(static fn() => null);
 $state->complete(1);
-delay(1);
+settle();
 
 echo "Cancelled while the callback waits\n";
 $state = new FutureState();
@@ -37,7 +45,7 @@ $mapped = (new Future($state))->map(static function (): void {
     throw new RuntimeException('nobody listens');
 });
 $state->complete(1);
-delay(1);
+settle();
 $mapped->cancel();
 
 try {
