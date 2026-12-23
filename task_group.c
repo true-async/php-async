@@ -68,10 +68,15 @@ struct _task_group_waiter_event_s
 	async_task_group_t *group;
 	task_group_waiter_type_t type;
 	zend_async_event_dispose_t original_dispose;
+	zend_async_event_add_callback_t original_add_callback;
 };
 
 /* Forward declarations */
 static void task_group_waiter_event_remove(task_group_waiter_event_t *waiter);
+static bool task_set_has_settled_for(const async_task_group_t *group, const task_group_waiter_event_t *waiter);
+static bool task_set_is_done(const async_task_group_t *group);
+static void task_set_settle_waiter(async_task_group_t *group, task_group_waiter_event_t *waiter);
+static zend_always_inline bool task_group_waiter_is_left(const task_group_waiter_event_t *waiter);
 
 ///////////////////////////////////////////////////////////
 /// Waiter event vtable (ITERATOR only — lightweight event)
@@ -119,6 +124,60 @@ static bool waiter_future_dispose(zend_async_event_t *event)
 
 	/* Call original zend_future_t dispose (frees callbacks, result, etc.) */
 	return waiter->original_dispose(event);
+}
+
+typedef struct
+{
+	zend_async_microtask_t microtask;
+	task_group_waiter_event_t *waiter;
+} waiter_catch_up_t;
+
+static void waiter_catch_up_run(zend_async_microtask_t *microtask)
+{
+	task_group_waiter_event_t *waiter = ((waiter_catch_up_t *) microtask)->waiter;
+
+	/* The awaiter may be gone again. */
+	if (waiter->group != NULL && false == task_group_waiter_is_left(waiter)) {
+		task_set_settle_waiter(waiter->group, waiter);
+	}
+}
+
+static void waiter_catch_up_dtor(zend_async_microtask_t *microtask)
+{
+	ZEND_ASYNC_EVENT_RELEASE(&((waiter_catch_up_t *) microtask)->waiter->event);
+	efree(microtask);
+}
+
+/* The Future is awaited again: a task that ended while nobody awaited it stayed in the TaskSet, and is given to it as
+ * soon as the scheduler runs, when the new awaiter is in place. So is the news that no task is left. */
+static void task_set_waiter_catch_up(task_group_waiter_event_t *waiter)
+{
+	if (EXPECTED(waiter->group == NULL
+			|| (false == task_set_has_settled_for(waiter->group, waiter) && false == task_set_is_done(waiter->group)))) {
+		return;
+	}
+
+	waiter_catch_up_t *catch_up = ecalloc(1, sizeof(waiter_catch_up_t));
+	catch_up->microtask.handler = waiter_catch_up_run;
+	catch_up->microtask.dtor = waiter_catch_up_dtor;
+	catch_up->waiter = waiter;
+	ZEND_ASYNC_EVENT_ADD_REF(&waiter->event);
+	ZEND_ASYNC_ADD_MICROTASK(&catch_up->microtask);
+}
+
+static bool waiter_future_add_callback(zend_async_event_t *event, zend_async_event_callback_t *callback)
+{
+	task_group_waiter_event_t *waiter = (task_group_waiter_event_t *) event;
+
+	task_set_waiter_catch_up(waiter);
+	return waiter->original_add_callback(event, callback);
+}
+
+/* Called by map(), catch() and finally() too, which have callbacks of their own. */
+static bool waiter_future_start(zend_async_event_t *event)
+{
+	task_set_waiter_catch_up((task_group_waiter_event_t *) event);
+	return true;
 }
 
 ///////////////////////////////////////////////////////////
@@ -169,6 +228,9 @@ static task_group_waiter_event_t *task_group_waiter_future_new(async_task_group_
 	/* Intercept dispose to remove from group vector */
 	waiter->original_dispose = future->event.dispose;
 	future->event.dispose = waiter_future_dispose;
+	waiter->original_add_callback = future->event.add_callback;
+	future->event.add_callback = waiter_future_add_callback;
+	future->event.start = waiter_future_start;
 
 	task_group_waiter_add_to_vector(group, waiter);
 
@@ -185,8 +247,11 @@ static void task_group_waiter_event_remove(task_group_waiter_event_t *waiter)
 
 	for (uint32_t i = 0; i < group->waiter_events_length; i++) {
 		if (group->waiter_events[i] == waiter) {
-			/* Swap with last */
-			group->waiter_events[i] = group->waiter_events[--group->waiter_events_length];
+			/* The order stays: a TaskSet serves its waiters in the order in which they came. */
+			group->waiter_events_length--;
+			memmove(&group->waiter_events[i],
+					&group->waiter_events[i + 1],
+					(group->waiter_events_length - i) * sizeof(group->waiter_events[0]));
 
 			/* Adjust active iterator */
 			if (i < group->waiter_notify_index) {
@@ -214,6 +279,7 @@ static zend_object_handlers task_set_handlers;
 /* Forward declarations */
 static void task_group_try_complete(async_task_group_t *group);
 static void task_group_drain(async_task_group_t *group);
+static void task_set_reject_waiters(async_task_group_t *group);
 static bool task_group_has_errors(const async_task_group_t *group);
 static bool task_group_all_settled(const async_task_group_t *group);
 static bool task_group_has_pending(const async_task_group_t *group);
@@ -500,6 +566,12 @@ static void task_group_dtor_object(zend_object *object)
 		task_group_fire_all_slot_waiters(group);
 	}
 
+	/* The Futures that got no task outlive the group. With tasks still running, at the end of the request,
+	 * the last of them settles the Futures. */
+	if (group->active_coroutines == 0) {
+		task_set_reject_waiters(group);
+	}
+
 	/* Report the errors nobody was given to the scope */
 	if (group->scope != NULL) {
 		zend_object *composite = NULL;
@@ -583,13 +655,12 @@ static void task_group_free_object(zend_object *object)
 
 	zend_hash_destroy(&group->tasks);
 
-	/* Dispose remaining waiter events */
+	/* The waiters belong to whoever awaits them: the Future objects and the waker of an iterating coroutine. */
 	if (group->waiter_events != NULL) {
 		for (uint32_t i = 0; i < group->waiter_events_length; i++) {
-			task_group_waiter_event_t *waiter = group->waiter_events[i];
-			waiter->group = NULL; /* detach so dispose won't try to remove from vector */
-			waiter->event.dispose(&waiter->event);
+			group->waiter_events[i]->group = NULL;
 		}
+
 		efree(group->waiter_events);
 		group->waiter_events = NULL;
 		group->waiter_events_length = 0;
@@ -713,6 +784,231 @@ static zend_always_inline void task_set_remove_all_entries(async_task_group_t *g
 	}
 }
 
+/* Ends the queued tasks without starting them: to the group each is a task that was cancelled. Returns their
+ * callables, *count of them, for task_group_release_calls(). */
+static zend_fcall_t **task_group_cancel_pending(async_task_group_t *group, zend_object *cancellation, uint32_t *count)
+{
+	*count = 0;
+
+	if (EXPECTED(group->pending_count == 0)) {
+		return NULL;
+	}
+
+	zend_fcall_t **fcalls = safe_emalloc(group->pending_count, sizeof(zend_fcall_t *), 0);
+	zval *zv;
+
+	ZEND_HASH_FOREACH_VAL(&group->tasks, zv)
+	{
+		if (false == task_is_pending(zv)) {
+			continue;
+		}
+
+		task_entry_t *entry = (task_entry_t *) Z_PTR_P(zv);
+
+		fcalls[(*count)++] = entry->fcall;
+		entry->state = TASK_STATE_ERROR;
+		entry->exception = cancellation;
+		entry->error_handled = true;
+		GC_ADDREF(cancellation);
+	}
+	ZEND_HASH_FOREACH_END();
+
+	ZEND_ASSERT(*count == group->pending_count);
+	group->pending_count = 0;
+
+	return fcalls;
+}
+
+static void task_group_release_calls(zend_fcall_t **fcalls, const uint32_t count)
+{
+	for (uint32_t i = 0; i < count; i++) {
+		zend_fcall_release(fcalls[i]);
+	}
+
+	if (fcalls != NULL) {
+		efree(fcalls);
+	}
+}
+
+/* Nobody waits for the Future any more, though somebody did: its await() ended early, by a timeout or because
+ * another item of await_any() came first. */
+static zend_always_inline bool task_group_waiter_is_left(const task_group_waiter_event_t *waiter)
+{
+	return waiter->event.callbacks.length == 0 && waiter->future.resolve_callbacks.length == 0
+			&& ZEND_FUTURE_IS_EXCEPTION_CAUGHT(&waiter->future);
+}
+
+/* Gives the first settled task, in spawn order, to the Future: any for race(), a successful one for any().
+ * Returns false when there is none. Resolving comes last, it may drop the last reference to the Future. */
+static bool task_group_waiter_take_settled(async_task_group_t *group, task_group_waiter_event_t *waiter)
+{
+	zval *zv;
+	zend_string *str_key;
+	zend_ulong num_key;
+
+	ZEND_HASH_FOREACH_KEY_VAL(&group->tasks, num_key, str_key, zv)
+	{
+		if (task_is_completed(zv)) {
+			zval value;
+			ZVAL_COPY(&value, zv);
+			task_set_remove_entry(group, str_key, num_key);
+			/* Detach: see explanation in METHOD(all). */
+			task_group_waiter_event_remove(waiter);
+			ZEND_FUTURE_COMPLETE(&waiter->future, &value);
+			zval_ptr_dtor(&value);
+			return true;
+		}
+
+		if (task_is_error(zv) && waiter->type == WAITER_TYPE_RACE) {
+			task_entry_t *entry = (task_entry_t *) Z_PTR_P(zv);
+			zend_object *error = entry->exception;
+			GC_ADDREF(error);
+
+			if (task_group_waiter_takes_error(group, waiter, entry->error_handled)) {
+				entry->error_handled = true;
+			}
+
+			task_set_remove_entry(group, str_key, num_key);
+			task_group_waiter_event_remove(waiter);
+			ZEND_FUTURE_REJECT(&waiter->future, error);
+			OBJ_RELEASE(error);
+			return true;
+		}
+	}
+	ZEND_HASH_FOREACH_END();
+
+	return false;
+}
+
+/* Whether the set holds a task that the Future of joinNext() or joinAny() can take. */
+static bool task_set_has_settled_for(const async_task_group_t *group, const task_group_waiter_event_t *waiter)
+{
+	const zval *zv;
+
+	if (false == ASYNC_TASK_GROUP_IS_TASK_SET(group) || ZEND_FUTURE_IS_COMPLETED(&waiter->future)
+			|| (waiter->type != WAITER_TYPE_RACE && waiter->type != WAITER_TYPE_ANY)) {
+		return false;
+	}
+
+	ZEND_HASH_FOREACH_VAL(&group->tasks, zv)
+	{
+		if (task_is_completed(zv) || (waiter->type == WAITER_TYPE_RACE && task_is_error(zv))) {
+			return true;
+		}
+	}
+	ZEND_HASH_FOREACH_END();
+
+	return false;
+}
+
+/* No task is to be expected any more. */
+static bool task_group_is_over(const async_task_group_t *group)
+{
+	return ASYNC_TASK_GROUP_IS_SEALED(group) || group->scope == NULL
+			|| ZEND_ASYNC_SCOPE_IS_CLOSED(&group->scope->scope) || ZEND_ASYNC_SCOPE_IS_CANCELLED(&group->scope->scope);
+}
+
+/* The Future of joinNext() or joinAny() that no task is left for. */
+static void task_set_waiter_reject(task_group_waiter_event_t *waiter)
+{
+	zend_object *error = async_new_exception(async_ce_async_exception, "The TaskSet is closed and has no tasks left");
+	task_group_waiter_event_remove(waiter);
+
+	/* No task has failed: whoever awaits the Future, or what map() made of it, is told, and nobody else is warned. */
+	ZEND_FUTURE_SET_IGNORED(&waiter->future);
+
+	if (EXPECTED(error != NULL)) {
+		ZEND_FUTURE_REJECT(&waiter->future, error);
+		OBJ_RELEASE(error);
+	}
+}
+
+/* Nothing runs, nothing is queued, and nothing can be spawned any more. */
+static bool task_set_is_done(const async_task_group_t *group)
+{
+	return ASYNC_TASK_GROUP_IS_TASK_SET(group) && group->active_coroutines == 0 && group->pending_count == 0
+			&& task_group_is_over(group);
+}
+
+/* Gives a task of the set to the Future of joinNext() or joinAny(), or the news that there will be none. */
+static void task_set_settle_waiter(async_task_group_t *group, task_group_waiter_event_t *waiter)
+{
+	if (waiter->type != WAITER_TYPE_RACE && waiter->type != WAITER_TYPE_ANY) {
+		return;
+	}
+
+	if (task_group_waiter_is_over(waiter) || task_group_waiter_take_settled(group, waiter)
+			|| false == task_set_is_done(group)) {
+		return;
+	}
+
+	if (waiter->type == WAITER_TYPE_ANY && task_group_has_errors(group)) {
+		task_group_waiter_event_remove(waiter);
+		task_group_waiter_reject_all(group, waiter);
+	} else {
+		task_set_waiter_reject(waiter);
+	}
+}
+
+/* Settles the Futures of joinNext() and joinAny() that are left when the set goes or its scope closes. */
+static void task_set_reject_waiters(async_task_group_t *group)
+{
+	if (false == ASYNC_TASK_GROUP_IS_TASK_SET(group)) {
+		return;
+	}
+
+	group->waiter_notify_index = 0;
+
+	while (group->waiter_notify_index < group->waiter_events_length) {
+		task_group_waiter_event_t *waiter = group->waiter_events[group->waiter_notify_index];
+
+		if (waiter->type != WAITER_TYPE_RACE && waiter->type != WAITER_TYPE_ANY) {
+			group->waiter_notify_index++;
+		} else if (UNEXPECTED(task_group_waiter_is_over(waiter))) {
+			task_group_waiter_event_remove(waiter);
+		} else if (false == task_group_waiter_take_settled(group, waiter)) {
+			task_set_waiter_reject(waiter);
+		}
+	}
+}
+
+/* Gives the tasks that cancel() has ended to the Futures of joinNext(), in the order of the calls. */
+static void task_set_serve_waiters(async_task_group_t *group)
+{
+	if (false == ASYNC_TASK_GROUP_IS_TASK_SET(group)) {
+		return;
+	}
+
+	group->waiter_notify_index = 0;
+
+	while (group->waiter_notify_index < group->waiter_events_length) {
+		task_group_waiter_event_t *waiter = group->waiter_events[group->waiter_notify_index];
+
+		if (waiter->type != WAITER_TYPE_RACE || task_group_waiter_is_over(waiter) || task_group_waiter_is_left(waiter)
+				|| false == task_group_waiter_take_settled(group, waiter)) {
+			group->waiter_notify_index++;
+		}
+	}
+}
+
+/* The Futures of joinNext() and joinAny() may outnumber the tasks. One that got none waits for the next
+ * spawn(), and is rejected when the closed set cannot give it a task any more. Returns true when that is
+ * the case, with the waiter dealt with and waiter_notify_index at the next one. */
+static bool task_set_waiter_has_nothing(async_task_group_t *group, task_group_waiter_event_t *waiter)
+{
+	if (false == ASYNC_TASK_GROUP_IS_TASK_SET(group) || zend_hash_num_elements(&group->tasks) > 0) {
+		return false;
+	}
+
+	if (task_group_is_over(group)) {
+		task_set_waiter_reject(waiter);
+	} else {
+		group->waiter_notify_index++;
+	}
+
+	return true;
+}
+
 static void task_group_try_complete(async_task_group_t *group)
 {
 	if (group->active_coroutines > 0 || task_group_has_pending(group)) {
@@ -760,6 +1056,16 @@ static void task_group_try_complete(async_task_group_t *group)
 			}
 
 			case WAITER_TYPE_ANY:
+				if (task_set_waiter_has_nothing(group, waiter)) {
+					continue;
+				}
+
+				/* A success that waits in the set until the Future is awaited again. */
+				if (UNEXPECTED(task_set_has_settled_for(group, waiter))) {
+					group->waiter_notify_index++;
+					continue;
+				}
+
 				task_group_waiter_event_remove(waiter);
 				task_group_waiter_reject_all(group, waiter);
 				continue;
@@ -770,7 +1076,11 @@ static void task_group_try_complete(async_task_group_t *group)
 				continue;
 
 			case WAITER_TYPE_RACE:
-				group->waiter_notify_index++;
+				if (false == task_set_waiter_has_nothing(group, waiter)
+						&& (task_group_waiter_is_left(waiter) || false == task_group_waiter_take_settled(group, waiter))) {
+					group->waiter_notify_index++;
+				}
+
 				continue;
 		}
 	}
@@ -950,6 +1260,27 @@ static void task_group_drain(async_task_group_t *group)
 	}
 }
 
+static void task_set_left_waiter_takes_error(async_task_group_t *group, const task_entry_t *entry, const zval *key)
+{
+	for (uint32_t i = 0; i < group->waiter_events_length; i++) {
+		task_group_waiter_event_t *waiter = group->waiter_events[i];
+
+		if (waiter->type != WAITER_TYPE_RACE || false == task_group_waiter_is_left(waiter)
+				|| task_group_waiter_is_over(waiter)) {
+			continue;
+		}
+
+		zend_object *error = entry->exception;
+		GC_ADDREF(error);
+		task_group_waiter_takes_error(group, waiter, entry->error_handled);
+		task_group_waiter_event_remove(waiter);
+		task_set_remove_entry_by_zval(group, key);
+		ZEND_FUTURE_REJECT(&waiter->future, error);
+		OBJ_RELEASE(error);
+		return;
+	}
+}
+
 static void task_group_on_coroutine_complete(zend_async_event_t *event,
 											 zend_async_event_callback_t *callback,
 											 void *result,
@@ -1013,6 +1344,9 @@ done:
 	 * Use waiter_notify_index for safe iteration — remove may shift vector. */
 	const bool is_success = (exception == NULL);
 	const zval *result_zval = (zval *) result;
+	/* A TaskSet gives each task to one Future; in a TaskGroup all of them get it. */
+	const bool is_task_set = ASYNC_TASK_GROUP_IS_TASK_SET(group);
+	bool is_taken = false;
 
 	group->waiter_notify_index = 0;
 	while (group->waiter_notify_index < group->waiter_events_length) {
@@ -1025,6 +1359,13 @@ done:
 
 		switch (waiter->type) {
 			case WAITER_TYPE_RACE:
+				if (is_taken || (is_task_set && task_group_waiter_is_left(waiter))) {
+					group->waiter_notify_index++;
+					continue;
+				}
+
+				is_taken = is_task_set;
+
 				/* Resolve future with first completion (success or error) */
 				task_group_waiter_event_remove(waiter); /* the index stays: another waiter has moved to it */
 
@@ -1048,11 +1389,14 @@ done:
 				continue;
 
 			case WAITER_TYPE_ANY:
-				if (!is_success) {
+				if (!is_success || is_taken || (is_task_set && task_group_waiter_is_left(waiter))) {
 					group->waiter_notify_index++;
 					continue; /* skip errors, wait for success */
 				}
+
+				is_taken = is_task_set;
 				task_group_waiter_event_remove(waiter);
+				task_set_remove_entry_by_zval(group, &group_callback->key);
 				ZEND_FUTURE_COMPLETE(&waiter->future, result_zval);
 				continue;
 
@@ -1067,6 +1411,12 @@ done:
 				ZEND_ASYNC_CALLBACKS_NOTIFY(&waiter->event, result, NULL);
 				continue;
 		}
+	}
+
+	/* A TaskSet gives each error once: with nobody else to take it, a Future that is not awaited any more does,
+	 * and warns if nobody comes back. A result stays in the set instead, there is no warning for it. */
+	if (is_task_set && failed_entry != NULL && false == is_taken) {
+		task_set_left_waiter_takes_error(group, failed_entry, &group_callback->key);
 	}
 
 	/* Check terminal state */
@@ -1752,32 +2102,8 @@ METHOD(race)
 	task_group_waiter_event_t *waiter = task_group_waiter_future_new(group, WAITER_TYPE_RACE);
 
 	/* Check already settled (first in spawn order) — resolve immediately */
-	zval *zv;
-	zend_string *str_key;
-	zend_ulong num_key;
+	task_group_waiter_take_settled(group, waiter);
 
-	ZEND_HASH_FOREACH_KEY_VAL(&group->tasks, num_key, str_key, zv)
-	{
-		if (task_is_completed(zv)) {
-			ZEND_FUTURE_COMPLETE(&waiter->future, zv);
-			task_set_remove_entry(group, str_key, num_key);
-			/* Detach: see explanation in METHOD(all). */
-			task_group_waiter_event_remove(waiter);
-			goto return_future;
-		}
-		if (task_is_error(zv)) {
-			task_entry_t *entry = (task_entry_t *) Z_PTR_P(zv);
-			entry->error_handled = true;
-			ZEND_FUTURE_REJECT(&waiter->future, entry->exception);
-			task_set_remove_entry(group, str_key, num_key);
-			/* Detach: see explanation in METHOD(all). */
-			task_group_waiter_event_remove(waiter);
-			goto return_future;
-		}
-	}
-	ZEND_HASH_FOREACH_END();
-
-return_future:
 	RETURN_OBJ(ZEND_ASYNC_NEW_FUTURE_OBJ(&waiter->future));
 }
 
@@ -1859,34 +2185,46 @@ METHOD(cancel)
 
 	async_task_group_t *group = THIS_GROUP();
 
-	if (ASYNC_TASK_GROUP_IS_SEALED(group)) {
+	/* A second cancellation would break off the cleanup of the tasks. */
+	if (ASYNC_TASK_GROUP_IS_CANCELLED(group) || ASYNC_TASK_GROUP_IS_COMPLETED(group)) {
 		return;
 	}
 
+	ASYNC_TASK_GROUP_SET_CANCELLED(group);
 	ASYNC_TASK_GROUP_SET_SEALED(group);
 
 	/* Wake all spawn() waiters — they will rejoin do_spawn and see SEALED → throw. */
 	task_group_fire_all_slot_waiters(group);
 
+	zend_object *exception;
+
+	if (cancellation_obj != NULL) {
+		exception = cancellation_obj;
+		GC_ADDREF(exception);
+	} else {
+		exception = async_new_exception(async_ce_cancellation_exception, "TaskGroup cancelled");
+	}
+
+	/* Before the running tasks end: each of them would start a queued one. */
+	uint32_t calls_count;
+	zend_fcall_t **const calls = task_group_cancel_pending(group, exception, &calls_count);
+	task_set_serve_waiters(group);
+
 	/* Cancel running coroutines via scope.
 	 * Note: CLOSED is NOT set here — coroutines may still be running.
 	 * task_group_try_complete() will set CLOSED when all coroutines finish. */
 	if (group->scope != NULL && false == group->scope->scope.try_to_dispose(&group->scope->scope)) {
-		zend_object *exception;
-
-		if (cancellation_obj != NULL) {
-			exception = cancellation_obj;
-			GC_ADDREF(exception);
-		} else {
-			exception = async_new_exception(async_ce_cancellation_exception, "TaskGroup cancelled");
-		}
-
 		task_group_mark_scope_closed(group, group->scope);
 		ZEND_ASYNC_SCOPE_CANCEL(
-				&group->scope->scope, exception, true, ZEND_ASYNC_SCOPE_IS_DISPOSE_SAFELY(&group->scope->scope));
+				&group->scope->scope, exception, false, ZEND_ASYNC_SCOPE_IS_DISPOSE_SAFELY(&group->scope->scope));
 	}
 
+	OBJ_RELEASE(exception);
+
 	task_group_try_complete(group);
+
+	/* Last: a destructor of an argument may wait, throw or use the group. */
+	task_group_release_calls(calls, calls_count);
 }
 
 METHOD(close)
@@ -1920,6 +2258,11 @@ METHOD(dispose)
 		task_group_mark_scope_closed(group, group->scope);
 		ZEND_ASYNC_SCOPE_CANCEL(
 				&group->scope->scope, exception, true, ZEND_ASYNC_SCOPE_IS_DISPOSE_SAFELY(&group->scope->scope));
+	}
+
+	/* The scope of an idle set is closed: nothing can be spawned for the Futures that wait. */
+	if (group->active_coroutines == 0 && task_group_is_over(group)) {
+		task_set_reject_waiters(group);
 	}
 }
 

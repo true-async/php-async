@@ -25,6 +25,7 @@
 #define ASYNC_TASK_GROUP_F_COMPLETED (1u << 11)
 #define ASYNC_TASK_GROUP_F_SEALED (1u << 12)
 #define ASYNC_TASK_GROUP_F_TASK_SET (1u << 13)
+#define ASYNC_TASK_GROUP_F_CANCELLED (1u << 14)
 
 #define ASYNC_TASK_GROUP_IS_COMPLETED(group) (((group)->event.flags & ASYNC_TASK_GROUP_F_COMPLETED) != 0)
 #define ASYNC_TASK_GROUP_SET_COMPLETED(group) ((group)->event.flags |= ASYNC_TASK_GROUP_F_COMPLETED)
@@ -35,6 +36,9 @@
 #define ASYNC_TASK_GROUP_IS_TASK_SET(group) (((group)->event.flags & ASYNC_TASK_GROUP_F_TASK_SET) != 0)
 #define ASYNC_TASK_GROUP_SET_TASK_SET(group) ((group)->event.flags |= ASYNC_TASK_GROUP_F_TASK_SET)
 
+#define ASYNC_TASK_GROUP_IS_CANCELLED(group) (((group)->event.flags & ASYNC_TASK_GROUP_F_CANCELLED) != 0)
+#define ASYNC_TASK_GROUP_SET_CANCELLED(group) ((group)->event.flags |= ASYNC_TASK_GROUP_F_CANCELLED)
+
 typedef struct _async_task_group_s async_task_group_t;
 typedef struct _task_group_waiter_event_s task_group_waiter_event_t;
 
@@ -44,6 +48,7 @@ struct _async_task_group_s
 	 * group->event == all() semantics.
 	 * Flags used:
 	 *   ASYNC_TASK_GROUP_F_SEALED          — sealed for new tasks (spawn rejected)
+	 *   ASYNC_TASK_GROUP_F_CANCELLED       — cancel() was called; close() alone only seals
 	 *   ASYNC_TASK_GROUP_F_COMPLETED       — terminal: all tasks done, event CLOSED */
 	zend_async_event_t event;
 
