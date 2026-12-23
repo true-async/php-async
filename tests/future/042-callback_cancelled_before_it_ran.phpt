@@ -30,7 +30,9 @@ $state = new FutureState();
 $scope = new Scope();
 [$first, $chained] = await($scope->spawn(static function () use ($state, $callback): array {
     $first = (new Future($state))->map($callback);
-    return [$first, $first->finally($callback)];
+    return [$first, $first->finally(static function (): void {
+        echo "finally of the first\n";
+    })];
 }));
 $state->complete(1);
 $scope->cancel();
@@ -42,10 +44,14 @@ $scope = new Scope();
 $holder = new stdClass();
 $scope->spawn(static function () use ($scope, $holder, $callback): void {
     $holder->mapped = Future::completed(1)->map($callback);
+    $holder->chained = $holder->mapped->finally(static function (): void {
+        echo "finally of the mapped\n";
+    });
     $scope->cancel();
 });
 suspend();
 show('mapped', $holder->mapped);
+show('chained', $holder->chained);
 
 echo "end\n";
 
@@ -53,7 +59,10 @@ echo "end\n";
 --EXPECT--
 The source settles, then the scope is cancelled
 first: Async\AsyncCancellation, cancelled
+finally of the first
 chained: Async\AsyncCancellation, cancelled
 The source was settled already
 mapped: Async\AsyncCancellation, cancelled
+finally of the mapped
+chained: Async\AsyncCancellation, cancelled
 end

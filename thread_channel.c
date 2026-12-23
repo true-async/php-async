@@ -640,8 +640,18 @@ static void async_thread_channel_free_object(zend_object *object)
 	}
 
 	if (obj->channel != NULL) {
-		obj->channel->channel.event.dispose(&obj->channel->channel.event);
+		async_thread_channel_t *channel = obj->channel;
+		HashTable *channels = &ASYNC_G(thread_channels);
+		const zend_ulong index = (zend_ulong) (uintptr_t) channel;
+
 		obj->channel = NULL;
+		channel->channel.event.dispose(&channel->channel.event);
+
+		/* Its messages may be what others wait for: a FutureState nobody can receive any more. The registry of this
+		 * thread holds a reference, so the channel is alive when it is in there. */
+		if (zend_hash_num_elements(channels) > 0 && zend_hash_index_exists(channels, index)) {
+			thread_channel_registry_drop_unused(channels, index, channel);
+		}
 	}
 }
 

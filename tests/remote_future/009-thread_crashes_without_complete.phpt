@@ -40,5 +40,5 @@ spawn(function() {
 --EXPECT--
 Thread crashed: thread crashed
 After thread
-isCompleted: no
+isCompleted: yes
 Done

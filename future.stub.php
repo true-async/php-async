@@ -37,7 +37,7 @@ final class FutureState
     public function isCompleted(): bool {}
 
     /**
-     * Suppress the exception thrown to the loop error handler if and operation error is not handled by a callback.
+     * Suppress the warning about an error that nobody has handled, and about a Future that was never used.
      */
     public function ignore(): void {}
 
@@ -108,7 +108,7 @@ final class Future implements Completable
     public function cancel(?AsyncCancellation $cancellation = null): void {}
 
     /**
-     * Do not forward unhandled errors to the event loop handler.
+     * Suppress the warning about an error that nobody has handled, and about a Future that was never used.
      *
      * @return Future<T>
      */

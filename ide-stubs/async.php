@@ -780,8 +780,8 @@ final class FutureState
     public function isCompleted(): bool {}
 
     /**
-     * Suppress error forwarding to the event-loop error handler when no
-     * consumer handles the error.
+     * Suppress the warning about an error that nobody has handled, and about
+     * a Future that was never used.
      */
     public function ignore(): void {}
 

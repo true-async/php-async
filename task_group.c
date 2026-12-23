@@ -1485,15 +1485,14 @@ task_group_waiter_takes_error(const async_task_group_t *group, task_group_waiter
 		return true;
 	}
 
-	if (false == ASYNC_TASK_GROUP_IS_TASK_SET(group)) {
-		return false;
+	const bool is_task_set = ASYNC_TASK_GROUP_IS_TASK_SET(group);
+
+	/* Reported by the group, or known to the script: the Future has nothing to warn about. */
+	if (false == is_task_set || is_handled) {
+		ZEND_FUTURE_SET_IGNORED(&waiter->future);
 	}
 
-	if (false == is_handled) {
-		ZEND_ASYNC_EVENT_CLR_EXC_CAUGHT(&waiter->event);
-	}
-
-	return true;
+	return is_task_set;
 }
 
 /* The script has completed the Future itself, by Future::cancel(): it takes nothing from the group. */
