@@ -452,6 +452,46 @@ static zend_always_inline zend_async_event_t *zval_to_event(const zval *current)
 }
 
 /**
+ * Marks the coroutines of the awaited array that have not ended: once there are enough results, an error that one of
+ * them still throws is nobody's failure, because a function that collects errors has promised not to throw them.
+ * The mark is set as soon as the results are complete, the coroutine that waits may run much later. It is taken back
+ * when the wait ends with an exception after all, a cancellation that came in between. The waiting coroutine itself may
+ * be an item too: it is never marked.
+ */
+static void
+await_ignore_late_errors(async_await_context_t *await_context, const zend_coroutine_t *waiting, const bool ignore)
+{
+	if (await_context->futures == NULL || false == await_context->ignore_errors ||
+		await_context->late_errors_ignored == ignore) {
+		return;
+	}
+
+	await_context->late_errors_ignored = ignore;
+
+	zval *current;
+
+	ZEND_HASH_FOREACH_VAL(await_context->futures, current)
+	{
+		if (Z_TYPE_P(current) != IS_OBJECT || Z_OBJCE_P(current) != async_ce_coroutine) {
+			continue;
+		}
+
+		async_coroutine_t *coroutine = (async_coroutine_t *) ZEND_ASYNC_OBJECT_TO_EVENT(Z_OBJ_P(current));
+
+		if (&coroutine->coroutine == waiting || ZEND_ASYNC_EVENT_IS_CLOSED(&coroutine->coroutine.event)) {
+			continue;
+		}
+
+		if (ignore) {
+			coroutine->late_error_ignored++;
+		} else {
+			coroutine->late_error_ignored--;
+		}
+	}
+	ZEND_HASH_FOREACH_END();
+}
+
+/**
  * The function is called to release resources for the callback structure.
  *
  * @param callback
@@ -593,67 +633,11 @@ static void async_waiting_callback(zend_async_event_t *event,
 	}
 
 	if (UNEXPECTED(AWAIT_ITERATOR_IS_FINISHED(await_context) && await_callback->callback.coroutine != NULL)) {
+		await_ignore_late_errors(await_context, await_callback->callback.coroutine, true);
 		ZEND_ASYNC_RESUME(await_callback->callback.coroutine);
 	}
 
 	ZEND_ASYNC_EVENT_CALLBACK_RELEASE(callback);
-}
-
-/**
- * This callback is used only for awaiting cancelled coroutines.
- * It resumes the target coroutine only after
- * all coroutines awaiting cancellation have fully completed.
- *
- * @param event
- * @param callback
- * @param result
- * @param exception
- */
-static void async_waiting_cancellation_callback(zend_async_event_t *event,
-												zend_async_event_callback_t *callback,
-												void *result,
-												zend_object *exception)
-{
-	async_await_callback_t *await_callback = (async_await_callback_t *) callback;
-	async_await_context_t *await_context = await_callback->await_context;
-
-	await_context->resolved_count++;
-	ZEND_ASYNC_EVENT_CALLBACK_ADD_REF(callback);
-	if (!event->del_callback(event, callback)) {
-		// Optimized: ignore del_callback failure in callback context
-	}
-	ZEND_ASYNC_EVENT_CALLBACK_DEC_REF(callback);
-
-	if (exception != NULL) {
-		ZEND_ASYNC_EVENT_SET_EXCEPTION_HANDLED(event);
-	}
-
-	if (await_context->errors != NULL && exception != NULL) {
-		const zval *success = NULL;
-		zval exception_obj;
-		ZVAL_OBJ(&exception_obj, exception);
-
-		if (Z_TYPE(await_callback->key) == IS_STRING) {
-			success = zend_hash_update(await_context->errors, Z_STR(await_callback->key), &exception_obj);
-		} else if (Z_TYPE(await_callback->key) == IS_LONG) {
-			success = zend_hash_index_update(await_context->errors, Z_LVAL(await_callback->key), &exception_obj);
-		} else if (Z_TYPE(await_callback->key) == IS_NULL || Z_TYPE(await_callback->key) == IS_UNDEF) {
-			success = zend_hash_next_index_insert_new(await_context->errors, &exception_obj);
-			ZVAL_LONG(&await_callback->key, await_context->errors->nNextFreeElement - 1);
-		} else {
-			ZEND_ASSERT("Invalid key type: must be string, long or null");
-		}
-
-		if (success != NULL) {
-			GC_ADDREF(exception);
-		}
-	}
-
-	if (await_context->total != 0 && await_context->resolved_count >= await_context->total) {
-		ZEND_ASYNC_RESUME(await_callback->callback.coroutine);
-	}
-
-	callback->dispose(callback, NULL);
 }
 
 /**
@@ -1002,80 +986,6 @@ static void await_context_dtor(async_await_context_t *context)
 	efree(context);
 }
 
-static void async_cancel_awaited_futures(async_await_context_t *await_context, HashTable *futures)
-{
-	zend_coroutine_t *this_coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
-
-	if (UNEXPECTED(ZEND_ASYNC_WAKER_NEW(this_coroutine) == NULL)) {
-		return;
-	}
-
-	if (futures == NULL) {
-		// TODO: Write code to await the coroutine Scope.
-		return;
-	}
-
-	zend_ulong index;
-	zend_string *key;
-	zval *current;
-
-	bool not_need_wait = true;
-
-	ZEND_HASH_FOREACH_KEY_VAL(futures, index, key, current)
-	{
-
-		// Handle only the Coroutine objects
-		if (Z_TYPE_P(current) != IS_OBJECT || false == instanceof_function(Z_OBJCE_P(current), async_ce_coroutine)) {
-			continue;
-		}
-
-		zend_async_event_t *awaitable = zval_to_event(current);
-
-		if (UNEXPECTED(EG(exception))) {
-			return;
-		}
-
-		if (awaitable == NULL || ZEND_ASYNC_EVENT_IS_CLOSED(awaitable)) {
-			continue;
-		}
-
-		async_await_callback_t *callback = (async_await_callback_t *)
-			zend_async_coroutine_callback_new(this_coroutine,
-				async_waiting_cancellation_callback, sizeof(async_await_callback_t));
-		callback->await_context = await_context;
-
-		ZEND_ASYNC_EVENT_SET_RESULT_USED(awaitable);
-		ZEND_ASYNC_EVENT_SET_EXC_CAUGHT(awaitable);
-
-		if (key != NULL) {
-			ZVAL_STR(&callback->key, key);
-			zval_add_ref(&callback->key);
-		} else {
-			ZVAL_LONG(&callback->key, index);
-		}
-
-		zend_async_resume_when(this_coroutine, awaitable, false, NULL, &callback->callback);
-
-		if (UNEXPECTED(EG(exception))) {
-			return;
-		}
-
-		not_need_wait = false;
-
-		callback->prev_dispose = callback->callback.base.dispose;
-		callback->callback.base.dispose = async_waiting_callback_dispose;
-		await_context->ref_count++;
-	}
-	ZEND_HASH_FOREACH_END();
-
-	if (not_need_wait) {
-		return;
-	}
-
-	ZEND_ASYNC_SUSPEND();
-	zend_async_waker_clean(ZEND_ASYNC_CURRENT_COROUTINE);
-}
-
 /**
  * This function is used to await multiple futures concurrently.
  * It takes an iterable of futures, a count of futures to wait for,
@@ -1091,7 +1001,6 @@ static void async_cancel_awaited_futures(async_await_context_t *await_context, H
  * @param errors HashTable to store errors.
  * @param fill_missing_with_null Whether to fill missing results with null.
  * @param preserve_key_order Whether to preserve the order of keys in results.
- * @param cancel_on_exit Whether to cancel awaiting on exit.
  */
 void async_await_futures(zval *iterable,
 						 int count,
@@ -1102,8 +1011,7 @@ void async_await_futures(zval *iterable,
 						 HashTable *results,
 						 HashTable *errors,
 						 bool fill_missing_with_null,
-						 bool preserve_key_order,
-						 bool cancel_on_exit)
+						 bool preserve_key_order)
 {
 	HashTable *futures = NULL;
 	zend_object_iterator *zend_iterator = NULL;
@@ -1167,7 +1075,6 @@ void async_await_futures(zval *iterable,
 	await_context->concurrency = concurrency;
 	await_context->fill_missing_with_null = fill_missing_with_null;
 	await_context->preserve_key_order = preserve_key_order;
-	await_context->cancel_on_exit = cancel_on_exit;
 
 	if (preserve_key_order && false == fill_missing_with_null) {
 		tmp_results = zend_new_array(await_context->total);
@@ -1177,6 +1084,7 @@ void async_await_futures(zval *iterable,
 	}
 
 	await_context->errors = errors;
+	await_context->futures = futures;
 	await_context->dtor = await_context_dtor;
 	await_context->ref_count = 1;
 
@@ -1198,7 +1106,14 @@ void async_await_futures(zval *iterable,
 				goto leave;
 			}
 
-			if (awaitable == NULL) {
+			// Nothing will ever resolve a null, or an event that is over and cannot say how it ended
+			if (awaitable == NULL || (ZEND_ASYNC_EVENT_IS_CLOSED(awaitable) && awaitable->replay == NULL)) {
+				await_context->total--;
+
+				if (count <= 0) {
+					await_context->waiting_count--;
+				}
+
 				continue;
 			}
 
@@ -1324,17 +1239,12 @@ void async_await_futures(zval *iterable,
 		 * left that would wake us up, only stale callbacks on the unresolved
 		 * triggers. Skip SUSPEND but still clean the waker so those stale
 		 * callbacks are removed and reference counts decremented. */
-		if (!AWAIT_ITERATOR_IS_FINISHED(await_context)) {
+		const bool nothing_to_await = futures != NULL && await_context->total == 0;
+
+		if (!nothing_to_await && !AWAIT_ITERATOR_IS_FINISHED(await_context)) {
 			ZEND_ASYNC_SUSPEND();
 		}
 		zend_async_waker_clean(ZEND_ASYNC_CURRENT_COROUTINE);
-	}
-
-	// If the await on futures has completed and
-	// the automatic cancellation mode for pending coroutines is active.
-	// !Note! that at this point we are finally awaiting the completion of all cancelled Futures.
-	if (await_context->cancel_on_exit) {
-		async_cancel_awaited_futures(await_context, futures);
 	}
 
 	// Remove all undefined buckets from the results array.
@@ -1363,6 +1273,13 @@ void async_await_futures(zval *iterable,
 	}
 
 leave:
+	if (UNEXPECTED(EG(exception) != NULL)) {
+		await_ignore_late_errors(await_context, coroutine, false);
+	}
+
+	// The array belongs to the caller
+	await_context->futures = NULL;
+
 	// Nothing that still runs may resume this coroutine, or write into the results it takes with it
 	zend_async_waker_clean(coroutine);
 	await_context_leave(await_context);
