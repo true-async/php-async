@@ -27,6 +27,7 @@
 #include "exceptions.h"
 #include "scope.h"
 #include "channel.h"
+#include "zend_call_marks.h"
 #include "zend_common.h"
 #include "zend_observer.h"
 #include "main/php_output.h"
@@ -2387,11 +2388,23 @@ bool async_scheduler_coroutine_suspend(void)
 		serialize_state_park(&serialize_state);
 	}
 
+	zend_call_mark *const call_marks = EG(call_marks);
+
+	if (UNEXPECTED(call_marks != NULL)) {
+		zend_call_marks_park();
+	}
+
 	const bool is_bailout = scheduler_next_tick();
 
-	/* A bailout does not return to the call. */
-	if (UNEXPECTED(is_serialize_parked) && false == is_bailout) {
-		serialize_state_unpark(&serialize_state);
+	/* A bailout does not return to the calls. */
+	if (EXPECTED(false == is_bailout)) {
+		if (UNEXPECTED(call_marks != NULL)) {
+			zend_call_marks_unpark(call_marks);
+		}
+
+		if (UNEXPECTED(is_serialize_parked)) {
+			serialize_state_unpark(&serialize_state);
+		}
 	}
 
 	if (UNEXPECTED(is_class_loading)) {
