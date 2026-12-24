@@ -30,6 +30,7 @@
 #include "zend_common.h"
 #include "zend_observer.h"
 #include "main/php_output.h"
+#include "ext/standard/basic_functions.h"
 
 ///////////////////////////////////////////////////////////
 /// STATIC DECLARATIONS AND CONSTANTS
@@ -2196,6 +2197,60 @@ static void delayed_oom_unpark(const zend_oom_info *parked)
 	*info = *parked;
 }
 
+#ifdef ZTS
+#define PHP_BASIC_GLOBALS TSRMG_BULK_STATIC(basic_globals_id, php_basic_globals *)
+#else
+#define PHP_BASIC_GLOBALS (&basic_globals)
+#endif
+
+/* What serialize() and unserialize() keep per thread: the table of back references of the running call, for the calls
+ * nested in it, and the lock that gives a call from a magic method a table of its own. */
+typedef struct
+{
+	struct php_serialize_data *serialize_data;
+	struct php_unserialize_data *unserialize_data;
+	unsigned serialize_level;
+	unsigned unserialize_level;
+	unsigned lock;
+} serialize_state_t;
+
+static zend_always_inline bool serialize_is_running(void)
+{
+	const php_basic_globals *const basic = PHP_BASIC_GLOBALS;
+
+	return (basic->serialize_lock | basic->serialize.level | basic->unserialize.level) != 0;
+}
+
+static void serialize_state_park(serialize_state_t *parked)
+{
+	php_basic_globals *const basic = PHP_BASIC_GLOBALS;
+
+	*parked = (serialize_state_t) {
+		.serialize_data = basic->serialize.data,
+		.unserialize_data = basic->unserialize.data,
+		.serialize_level = basic->serialize.level,
+		.unserialize_level = basic->unserialize.level,
+		.lock = basic->serialize_lock,
+	};
+
+	basic->serialize.data = NULL;
+	basic->unserialize.data = NULL;
+	basic->serialize.level = 0;
+	basic->unserialize.level = 0;
+	basic->serialize_lock = 0;
+}
+
+static void serialize_state_unpark(const serialize_state_t *parked)
+{
+	php_basic_globals *const basic = PHP_BASIC_GLOBALS;
+
+	basic->serialize.data = parked->serialize_data;
+	basic->unserialize.data = parked->unserialize_data;
+	basic->serialize.level = parked->serialize_level;
+	basic->unserialize.level = parked->unserialize_level;
+	basic->serialize_lock = parked->lock;
+}
+
 bool async_scheduler_coroutine_suspend(void)
 {
 	//
@@ -2325,7 +2380,19 @@ bool async_scheduler_coroutine_suspend(void)
 		async_class_linking_park(&linking);
 	}
 
+	serialize_state_t serialize_state;
+	const bool is_serialize_parked = serialize_is_running();
+
+	if (UNEXPECTED(is_serialize_parked)) {
+		serialize_state_park(&serialize_state);
+	}
+
 	const bool is_bailout = scheduler_next_tick();
+
+	/* A bailout does not return to the call. */
+	if (UNEXPECTED(is_serialize_parked) && false == is_bailout) {
+		serialize_state_unpark(&serialize_state);
+	}
 
 	if (UNEXPECTED(is_class_loading)) {
 		async_class_linking_unpark(&linking);
