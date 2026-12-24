@@ -1,5 +1,5 @@
 --TEST--
-Future: the warning about an exception in a garbage cycle reads no freed memory
+Future: the warning about an exception in a garbage cycle comes once and reads no freed memory
 --FILE--
 <?php
 
@@ -42,4 +42,16 @@ echo "end\n";
 
 ?>
 --EXPECTF--
-%A
+
+Warning: Future was never used; %s
+
+Warning: Unhandled exception in Future: job %d %s; use catch() or ignore() to handle. Created at %s
+
+Warning: Future was never used; %s
+
+Warning: Unhandled exception in Future: job %d %s; use catch() or ignore() to handle. Created at %s
+
+Warning: Future was never used; %s
+
+Warning: Unhandled exception in Future: job %d %s; use catch() or ignore() to handle. Created at %s
+end

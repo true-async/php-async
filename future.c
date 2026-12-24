@@ -534,6 +534,7 @@ static void future_iterator_rewind(zend_object_iterator *iter)
 
 /* Forward declarations */
 static void shared_state_deliver(zend_future_shared_state_t *state);
+static void future_message_keep(const zend_future_t *future);
 static void future_warn_unhandled(const zend_future_t *future, zend_object *exception);
 static zend_result future_mappers_handler(async_iterator_t *iterator, zval *current, zval *key);
 static void async_future_callback_handler(zend_async_event_t *event,
@@ -604,6 +605,11 @@ static bool zend_future_resolve(zend_async_event_t *event, void *iterator)
 
 	if (ZEND_ASYNC_EVENT_IS_EXCEPTION_HANDLED(event)) {
 		ZEND_FUTURE_SET_EXCEPTION_CAUGHT(future);
+	}
+
+	if (future->exception != NULL && false == ZEND_FUTURE_IS_EXCEPTION_CAUGHT(future)
+		&& false == ZEND_FUTURE_IS_IGNORED(future)) {
+		future_message_keep(future);
 	}
 
 	ZEND_ASYNC_EVENT_RELEASE(event);
@@ -680,10 +686,33 @@ static zend_string *zend_future_info(zend_async_event_t *event)
 	return zend_strpprintf(0, "FutureState(%s)", ZEND_FUTURE_IS_COMPLETED(future) ? "completed" : "pending");
 }
 
+/**
+ * Keeps the message of a failure that nobody has taken yet. The event holds the exception, but the garbage collector and
+ * the end of the script destroy its properties, and what a CompositeException holds, in any order: before the event is
+ * released and reports it.
+ */
+static void future_message_keep(const zend_future_t *future)
+{
+	zval message;
+
+	ZVAL_STR(&message, async_exception_get_message(future->exception));
+	zend_hash_index_update(&ASYNC_G(future_messages), async_ptr_to_index((void *) future), &message);
+}
+
+/** The message for the warning, with a reference for the caller: the kept one for the exception of the Future itself. */
+static zend_string *future_message(const zend_future_t *future, zend_object *exception)
+{
+	const zval *kept = exception == future->exception
+			? zend_hash_index_find(&ASYNC_G(future_messages), async_ptr_to_index((void *) future))
+			: NULL;
+
+	return kept != NULL ? zend_string_copy(Z_STR_P(kept)) : async_exception_get_message(exception);
+}
+
 /** The warning about an exception that nobody has taken. */
 static void future_warn_unhandled(const zend_future_t *future, zend_object *exception)
 {
-	zend_string *const message = async_exception_get_message(exception);
+	zend_string *const message = future_message(future, exception);
 	const char *msg_str = ZSTR_VAL(message);
 
 	if (future->filename != NULL && future->completed_filename != NULL) {
@@ -737,6 +766,7 @@ static bool zend_future_dispose(zend_async_event_t *event)
 	zval_ptr_dtor(&future->result);
 
 	if (future->exception != NULL) {
+		zend_hash_index_del(&ASYNC_G(future_messages), async_ptr_to_index((void *) future));
 		OBJ_RELEASE(future->exception);
 		future->exception = NULL;
 	}
@@ -1050,8 +1080,7 @@ static zend_object *async_future_object_create(zend_class_entry *ce)
  */
 static void future_event_add_gc(const zend_future_t *future, zend_get_gc_buffer *gc_buffer, const bool with_subscriptions)
 {
-	/* Not while the warning about it is still to come: the collector destroys an exception before the event reads it. */
-	if (future->exception != NULL && (ZEND_FUTURE_IS_EXCEPTION_CAUGHT(future) || ZEND_FUTURE_IS_IGNORED(future))) {
+	if (future->exception != NULL) {
 		zend_get_gc_buffer_add_obj(gc_buffer, future->exception);
 	}
 

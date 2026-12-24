@@ -352,6 +352,7 @@ static bool engine_shutdown(void)
 	async_coroutine_unobserved_exceptions_dtor();
 	zend_hash_destroy(&ASYNC_G(deadlock_channels));
 	zend_hash_destroy(&ASYNC_G(thread_channels));
+	zend_hash_destroy(&ASYNC_G(future_messages));
 
 	// async_host_name_list_dtor();
 	return true;
