@@ -448,6 +448,24 @@ static zend_always_inline void process_resumed_coroutines(void)
 	}
 }
 
+bool async_scheduler_notify_begin(void)
+{
+	const bool was_in_scheduler_context = ZEND_ASYNC_SCHEDULER_CONTEXT;
+	ZEND_ASYNC_SCHEDULER_CONTEXT = true;
+
+	return was_in_scheduler_context;
+}
+
+void async_scheduler_notify_end(const bool was_in_scheduler_context)
+{
+	ZEND_ASYNC_SCHEDULER_CONTEXT = was_in_scheduler_context;
+
+	/* Before one of them runs. The scheduler does this itself after its own notifications. */
+	if (false == was_in_scheduler_context) {
+		process_resumed_coroutines();
+	}
+}
+
 static zend_always_inline async_coroutine_t *next_coroutine(void)
 {
 	async_coroutine_t *coroutine;

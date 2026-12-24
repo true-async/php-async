@@ -148,8 +148,11 @@ typedef struct _zend_future_shared_state_s {
 	 *  Written under the mutex, before the trigger fires. */
 	bool abandoned;
 
-	/** Set by the destination thread, when it starts to load the value. */
+	/** Set by the destination thread, when it starts to load the value. The trigger is idle from then on. */
 	bool is_delivering;
+
+	/** The coroutine that loads the value in the destination thread, not owned. NULL when none does. */
+	zend_coroutine_t *load_coroutine;
 
 	/** Trigger event bound to the destination thread's event loop */
 	zend_async_trigger_event_t *trigger;

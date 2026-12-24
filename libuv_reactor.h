@@ -163,6 +163,8 @@ struct _async_thread_event_t
 /* Thread event is launched (OS thread created). Shares event.base.flags;
  * thread bits 13/14 are taken, so this uses 15. */
 #define ASYNC_THREAD_F_LAUNCHED (1u << 15)
+/* Set on a thread event while a coroutine loads its result, and afterwards */
+#define ASYNC_THREAD_F_LOADING (1u << 16)
 
 struct _async_exec_event_t
 {

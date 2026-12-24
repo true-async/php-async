@@ -25,6 +25,7 @@
 #include "scheduler.h"
 #include "iterator.h"
 #include "scope.h"
+#include "release.h"
 #include "zend_smart_str.h"
 #include "thread.h"
 
@@ -533,7 +534,8 @@ static void future_iterator_rewind(zend_object_iterator *iter)
 }
 
 /* Forward declarations */
-static void shared_state_deliver(zend_future_shared_state_t *state, zend_object **cancellation);
+static void shared_state_deliver(zend_future_shared_state_t *state);
+static void shared_state_await_load(const zend_future_shared_state_t *state);
 static bool future_failure_is_untaken(const zend_future_t *future);
 static void future_failure_throw(const zend_future_t *future, zend_object *exception);
 static zend_result future_mappers_handler(async_iterator_t *iterator, zval *current, zval *key);
@@ -1072,12 +1074,13 @@ static bool future_state_event_start(zend_async_event_t *event)
 {
 	const zend_future_shared_state_t *shared_state = ((future_state_event_t *) event)->shared_state;
 
-	return shared_state == NULL || shared_state->trigger == NULL
+	return shared_state == NULL || shared_state->trigger == NULL || shared_state->is_delivering
 			|| shared_state->trigger->base.start(&shared_state->trigger->base);
 }
 
 /* Whether it is settled. Takes a result that another thread has left already: with nobody waiting, the event loop
- * may not run and deliver it. Throws when the coroutine is cancelled meanwhile: an autoloader may wait. */
+ * may not run and deliver it. Waits while a coroutine loads the value, and throws when it is cancelled meanwhile; the
+ * load goes on for the others. */
 static bool future_state_event_is_settled(zend_async_event_t *event)
 {
 	if (ZEND_FUTURE_IS_COMPLETED((zend_future_t *) event)) {
@@ -1100,15 +1103,16 @@ static bool future_state_event_is_settled(zend_async_event_t *event)
 	ASYNC_MUTEX_LOCK(shared_state->mutex);
 	ASYNC_MUTEX_UNLOCK(shared_state->mutex);
 
-	zend_object *cancellation = NULL;
-	shared_state_deliver(shared_state, &cancellation);
+	shared_state_deliver(shared_state);
 
-	/* It ended the load, and the Future with it, but it was meant for the coroutine that asks. */
-	if (UNEXPECTED(cancellation != NULL)) {
-		async_rethrow_exception(cancellation);
-	}
+	/* Whoever asks may drop the last reference while he waits. */
+	ZEND_ASYNC_EVENT_ADD_REF(event);
+	shared_state_await_load(shared_state);
 
-	return ZEND_FUTURE_IS_COMPLETED((zend_future_t *) event);
+	const bool is_settled = ZEND_FUTURE_IS_COMPLETED((zend_future_t *) event);
+	ZEND_ASYNC_EVENT_RELEASE(event);
+
+	return is_settled;
 }
 
 static bool future_state_event_stop(zend_async_event_t *event)
@@ -2715,64 +2719,94 @@ void async_future_shared_state_destroy(zend_future_shared_state_t *state)
 static void shared_state_trigger_cb(zend_async_event_t *event,
 	zend_async_event_callback_t *callback, void *result, zend_object *error)
 {
-	shared_state_deliver(((const shared_state_cb_t *) callback)->state, NULL);
+	shared_state_deliver(((const shared_state_cb_t *) callback)->state);
+}
+
+/* What the other thread has left in the shared state, on its way to the target future. */
+typedef struct
+{
+	/* References to both */
+	zend_future_shared_state_t *state;
+	zend_future_t *future;
+} shared_state_delivery_t;
+
+static void shared_state_settle(void *target)
+{
+	const shared_state_delivery_t *const delivery = target;
+	zend_future_shared_state_t *const state = delivery->state;
+	zend_future_t *const future = delivery->future;
+
+	/* An exit() of the autoloader ends the script, but whoever waits for the Future is told first. */
+	zend_object *exit_token = NULL;
+	zend_object *error = NULL;
+	zval loaded;
+	ZVAL_UNDEF(&loaded);
+
+	if (!Z_ISUNDEF(state->transferred_exception)) {
+		error = async_thread_load_exception(&state->transferred_exception, &exit_token);
+		async_thread_release_transferred_zval(&state->transferred_exception);
+		ZVAL_UNDEF(&state->transferred_exception);
+	} else if (state->abandoned) {
+		error = async_new_exception(
+				async_ce_async_exception, "The FutureState given to another thread was dropped without being completed");
+	} else {
+		async_thread_load_zval(&loaded, &state->transferred_result);
+		async_thread_release_transferred_zval(&state->transferred_result);
+		ZVAL_UNDEF(&state->transferred_result);
+
+		/* Left pending, it would shut the whole program down */
+		error = async_thread_take_load_error("Failed to load the result of another thread", &exit_token);
+	}
+
+	state->load_coroutine = NULL;
+
+	/* A Future that was cancelled meanwhile stays as it is. */
+	const bool was_in_scheduler_context = async_scheduler_notify_begin();
+
+	if (UNEXPECTED(error != NULL)) {
+		ZEND_FUTURE_REJECT(future, error);
+	} else {
+		ZEND_FUTURE_COMPLETE(future, &loaded);
+	}
+
+	async_scheduler_notify_end(was_in_scheduler_context);
+
+	if (UNEXPECTED(error != NULL)) {
+		OBJ_RELEASE(error);
+	}
+
+	zval_ptr_dtor(&loaded);
+
+	if (UNEXPECTED(exit_token != NULL)) {
+		async_rethrow_exception(exit_token);
+	}
+}
+
+static void shared_state_delivery_release(void *target)
+{
+	shared_state_delivery_t *const delivery = target;
+
+	delivery->state->load_coroutine = NULL;
+	ZEND_ASYNC_EVENT_RELEASE(&delivery->future->event);
+	async_future_shared_state_delref(delivery->state);
+	efree(delivery);
 }
 
 /**
- * Settles the target future with what the other thread has left. Does nothing the second time.
- *
- * @param cancellation See async_thread_load_exception()
+ * Settles the target future with what the other thread has left: at once, or in a coroutine when an autoloader may be
+ * called for it, since that may wait. Does nothing the second time.
  */
-static void shared_state_deliver(zend_future_shared_state_t *state, zend_object **cancellation)
+static void shared_state_deliver(zend_future_shared_state_t *state)
 {
-	zend_future_t *future = state->target_future;
-
-	/* isCompleted() may load the value in a coroutine, and an autoloader may wait: the trigger fires meanwhile. */
+	/* The trigger may fire after isCompleted() has taken the value. */
 	if (UNEXPECTED(state->is_delivering)) {
 		return;
 	}
 
 	state->is_delivering = true;
 
-	/* Loading the value may call an autoloader, which can drop the Future and its FutureState, and so can those who
-	 * wait for the Future as soon as it is settled. */
-	async_future_shared_state_addref(state);
-	ZEND_ASYNC_EVENT_ADD_REF(&future->event);
-
-	if (UNEXPECTED(ZEND_FUTURE_IS_COMPLETED(future))) {
-		/* Cancelled, or taken by isCompleted() already. */
-	} else if (!Z_ISUNDEF(state->transferred_exception)) {
-		zend_object *exception = async_thread_load_exception(&state->transferred_exception, cancellation);
-		async_thread_release_transferred_zval(&state->transferred_exception);
-		ZVAL_UNDEF(&state->transferred_exception);
-
-		ZEND_FUTURE_REJECT(future, exception);
-		OBJ_RELEASE(exception);
-	} else if (state->abandoned) {
-		zend_object *exception = async_new_exception(
-				async_ce_async_exception, "The FutureState given to another thread was dropped without being completed");
-		ZEND_FUTURE_REJECT(future, exception);
-		OBJ_RELEASE(exception);
-	} else {
-		zval loaded;
-		async_thread_load_zval(&loaded, &state->transferred_result);
-		async_thread_release_transferred_zval(&state->transferred_result);
-		ZVAL_UNDEF(&state->transferred_result);
-
-		/* Left pending, it would shut the whole program down */
-		zend_object *load_error = async_thread_take_load_error("Failed to load the result of another thread", cancellation);
-
-		if (UNEXPECTED(load_error != NULL)) {
-			ZEND_FUTURE_REJECT(future, load_error);
-			OBJ_RELEASE(load_error);
-		} else {
-			ZEND_FUTURE_COMPLETE(future, &loaded);
-		}
-
-		zval_ptr_dtor(&loaded);
-	}
-
-	/* Deactivate trigger — result delivered, no longer needed in event loop. A map() has started it for good. */
+	/* The event loop has done its part: left armed, the trigger would keep it waiting when the autoloader waits for
+	 * this very Future. A map() has started it for good. */
 	if (state->trigger != NULL) {
 		if (state->trigger->base.loop_ref_count > 1) {
 			state->trigger->base.loop_ref_count = 1;
@@ -2781,8 +2815,57 @@ static void shared_state_deliver(zend_future_shared_state_t *state, zend_object 
 		state->trigger->base.stop(&state->trigger->base);
 	}
 
-	ZEND_ASYNC_EVENT_RELEASE(&future->event);
-	async_future_shared_state_delref(state);
+	/* Cancelled */
+	if (UNEXPECTED(ZEND_FUTURE_IS_COMPLETED(state->target_future))) {
+		return;
+	}
+
+	/* An autoloader can drop the Future and its FutureState, and so can those who wait for the Future as soon as it is
+	 * settled. */
+	shared_state_delivery_t *const delivery = emalloc(sizeof(shared_state_delivery_t));
+	*delivery = (shared_state_delivery_t) { .state = state, .future = state->target_future };
+	async_future_shared_state_addref(state);
+	ZEND_ASYNC_EVENT_ADD_REF(&delivery->future->event);
+
+	if (async_thread_load_may_run_code(&state->transferred_exception)
+		|| async_thread_load_may_run_code(&state->transferred_result)) {
+		state->load_coroutine =
+				async_thread_spawn_load(shared_state_settle, shared_state_delivery_release, delivery);
+
+		if (EXPECTED(state->load_coroutine != NULL)) {
+			return;
+		}
+	}
+
+	shared_state_settle(delivery);
+	shared_state_delivery_release(delivery);
+}
+
+/* Suspends the running coroutine until the value is loaded. Returns at once when nobody loads it, when waiting is not
+ * possible here, and in the autoloader that is called for the value. */
+static void shared_state_await_load(const zend_future_shared_state_t *state)
+{
+	zend_coroutine_t *const load_coroutine = state->load_coroutine;
+
+	if (EXPECTED(load_coroutine == NULL) || load_coroutine == ZEND_ASYNC_CURRENT_COROUTINE || EG(exception) != NULL
+		|| false == async_can_wait()) {
+		return;
+	}
+
+	if (ZEND_ASYNC_CURRENT_COROUTINE == NULL && false == async_scheduler_launch()) {
+		return;
+	}
+
+	zend_coroutine_t *const coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
+	ZEND_ASYNC_WAKER_NEW(coroutine);
+
+	if (EXPECTED(EG(exception) == NULL)
+		&& EXPECTED(zend_async_resume_when(
+				coroutine, &load_coroutine->event, false, zend_async_waker_callback_resolve, NULL))) {
+		ZEND_ASYNC_SUSPEND();
+	}
+
+	ZEND_ASYNC_WAKER_DESTROY(coroutine);
 }
 
 /**
@@ -3036,7 +3119,7 @@ static bool remote_future_start(zend_async_event_t *event)
 {
 	zend_future_remote_t *remote = (zend_future_remote_t *) event;
 
-	if (remote->state->trigger != NULL) {
+	if (remote->state->trigger != NULL && false == remote->state->is_delivering) {
 		return remote->state->trigger->base.start(&remote->state->trigger->base);
 	}
 
