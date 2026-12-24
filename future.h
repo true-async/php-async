@@ -23,6 +23,10 @@ typedef struct _async_future_state_s async_future_state_t;
 typedef struct _async_future_s async_future_t;
 typedef struct _zend_future_shared_state_s zend_future_shared_state_t;
 
+/* An await function has ended without this Future, with its results or the failure of another item: a failure that comes later is nobody's. Beside
+ * the ZEND_FUTURE_F_* flags. Goes when somebody awaits the Future again. */
+#define ASYNC_FUTURE_F_NOT_NEEDED (1u << 15)
+
 /* Mapper types for Future transformations */
 typedef enum
 {
@@ -48,6 +52,7 @@ struct _async_future_state_s
 {
 	ZEND_ASYNC_EVENT_REF_FIELDS                    /* Reference to zend_future_t */
 	zend_future_shared_state_t *shared_state;      /* Non-NULL after transfer to another thread */
+	uint32_t futures;                              /* Future objects made from it: each holds it and the event */
 	zend_object std;                               /* Standard object */
 };
 
@@ -64,6 +69,7 @@ struct _async_future_state_s
 struct _async_future_s
 {
 	ZEND_ASYNC_EVENT_REF_FIELDS             /* Reference to zend_future_t (same as FutureState) */
+	zend_object *state;                     /* FutureState it was made from, NULL for a Future with no such object */
 	HashTable *child_futures;				/* Child futures created by map/catch/finally */
 	zval mapper;                            /* Mapper callable (used when this future is a child) */
 	async_future_mapper_type_t mapper_type; /* Type of mapper transformation */
@@ -85,8 +91,12 @@ extern zend_class_entry *async_ce_future;
 void async_register_future_ce(void);
 
 /* API function implementations */
-/* Whether an await() on the Future, or on all that map() and the like have made of it, ended early: nobody waits. */
+/* Whether nobody waits any more: an await() on the Future ended early, or all that map() and the like have made of it
+ * was given up in the same way or cancelled. */
 bool async_future_is_abandoned(const zend_future_t *future);
+/* Whether map() and the like were called on the pending Future, and all they have made is settled already, which only
+ * Future::cancel() does. */
+bool async_future_children_are_over(const zend_future_t *future);
 zend_future_t *async_future_create(void);
 zend_future_t *async_new_future(bool thread_safe, size_t extra_size);
 zend_object *async_new_future_obj(zend_future_t *future);
@@ -131,6 +141,13 @@ typedef struct _zend_future_shared_state_s {
 
 	/** Transferred exception in persistent memory (UNDEF if success) */
 	zval transferred_exception;
+
+	/** Completed by nobody: the FutureState of the other thread went without complete() or error().
+	 *  Written under the mutex, before the trigger fires. */
+	bool abandoned;
+
+	/** Set by the destination thread, when it starts to load the value. */
+	bool is_delivering;
 
 	/** Trigger event bound to the destination thread's event loop */
 	zend_async_trigger_event_t *trigger;
@@ -183,6 +200,14 @@ bool async_future_shared_state_bind(zend_future_shared_state_t *state, zend_futu
  * @param result  The result value (will be deep-copied to persistent memory).
  */
 void async_future_shared_state_complete(zend_future_shared_state_t *state, zval *result);
+
+/**
+ * @brief Tell the destination thread that nobody can complete the shared state any more. Thread-safe.
+ *
+ * The target future is rejected there. Takes no exception, so that it can be called while the objects
+ * of the thread are being destroyed. No-op if already completed.
+ */
+void async_future_shared_state_abandon(zend_future_shared_state_t *state);
 
 /**
  * @brief Reject a shared state with an exception. Thread-safe.

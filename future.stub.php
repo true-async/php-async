@@ -37,7 +37,7 @@ final class FutureState
     public function isCompleted(): bool {}
 
     /**
-     * Suppress the exception thrown to the loop error handler if and operation error is not handled by a callback.
+     * Suppress the warning about an error that nobody has handled, and about a Future that was never used.
      */
     public function ignore(): void {}
 
@@ -108,7 +108,7 @@ final class Future implements Completable
     public function cancel(?AsyncCancellation $cancellation = null): void {}
 
     /**
-     * Do not forward unhandled errors to the event loop handler.
+     * Suppress the warning about an error that nobody has handled, and about a Future that was never used.
      *
      * @return Future<T>
      */
@@ -117,6 +117,10 @@ final class Future implements Completable
     /**
      * Attaches a callback that is invoked if this future completes. The returned future is completed with the return
      * value of the callback, or errors with an exception thrown from the callback.
+     *
+     * When the returned future errors and nobody awaits it or adds a catch() to it, the error is reported as a warning
+     * once the future is released: an E_CORE_WARNING, which set_error_handler() does not get. Scope::setExceptionHandler()
+     * is not called. ignore() on the returned future suppresses the warning.
      *
      * @psalm-suppress InvalidTemplateParam
      *
@@ -132,6 +136,10 @@ final class Future implements Completable
      * Attaches a callback that is invoked if this future errors. The returned future is completed with the return
      * value of the callback, or errors with an exception thrown from the callback.
      *
+     * When the returned future errors and nobody awaits it or adds a catch() to it, the error is reported as a warning
+     * once the future is released: an E_CORE_WARNING, which set_error_handler() does not get. Scope::setExceptionHandler()
+     * is not called. ignore() on the returned future suppresses the warning.
+     *
      * @template Tr
      *
      * @param callable(\Throwable):Tr $catch
@@ -144,6 +152,10 @@ final class Future implements Completable
      * Attaches a callback that is always invoked when the future is completed. The returned future resolves with the
      * same value as this future once the callback has finished execution. If the callback throws, the returned future
      * will error with the thrown exception.
+     *
+     * When the returned future errors and nobody awaits it or adds a catch() to it, the error is reported as a warning
+     * once the future is released: an E_CORE_WARNING, which set_error_handler() does not get. Scope::setExceptionHandler()
+     * is not called. ignore() on the returned future suppresses the warning.
      *
      * @param \Closure():void $finally
      *

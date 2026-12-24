@@ -42,6 +42,8 @@ struct _async_await_context_t
 	bool ignore_errors;
 	/* If the coroutines that have not ended carry the mark of await_ignore_late_errors() */
 	bool late_errors_ignored;
+	/* An item has failed, and the wait has ended with that failure. */
+	bool item_failed;
 	/* If we need to fill missing results with null */
 	bool fill_missing_with_null;
 	/* If we need to preserve key order in results */

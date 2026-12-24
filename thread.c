@@ -2159,7 +2159,22 @@ static zend_object *thread_wrap_remote_exception(
 	return wrapper;
 }
 
-zend_object *async_thread_load_exception(zval *src)
+/* Gives the caller the pending load error as well, when it is the cancellation of the coroutine that loads. */
+static void thread_load_error_give_cancellation(zend_object **cancellation)
+{
+	const zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
+
+	if (cancellation == NULL || *cancellation != NULL || coroutine == NULL
+		|| false == async_coroutine_is_told_to_end(coroutine)
+		|| async_find_only_cancellation(EG(exception)) == NULL) {
+		return;
+	}
+
+	*cancellation = EG(exception);
+	GC_ADDREF(*cancellation);
+}
+
+zend_object *async_thread_load_exception(zval *src, zend_object **cancellation)
 {
 	zval loaded;
 	async_thread_load_zval(&loaded, src);
@@ -2167,6 +2182,8 @@ zend_object *async_thread_load_exception(zval *src)
 	if (EXPECTED(EG(exception) == NULL)) {
 		return Z_OBJ(loaded);
 	}
+
+	thread_load_error_give_cancellation(cancellation);
 
 	/* Something in it, such as an argument in the trace, is of a class unknown here and was
 	 * replaced: the exception itself matters more. */
@@ -2183,18 +2200,18 @@ zend_object *async_thread_load_exception(zval *src)
 	const zval *message = &shell->properties_table[0];
 
 	if ((uintptr_t) shell->handlers == 0 || Z_TYPE_P(message) != IS_STRING) {
-		return async_thread_take_load_error("Failed to load the exception of another thread");
+		return async_thread_take_load_error("Failed to load the exception of another thread", NULL);
 	}
 
 	zend_string *text = zend_strpprintf(
 		0, "%s: %s", ZSTR_VAL((const zend_string *) shell->ce), Z_STRVAL_P(message));
-	zend_object *error = async_thread_take_load_error(ZSTR_VAL(text));
+	zend_object *error = async_thread_take_load_error(ZSTR_VAL(text), NULL);
 	zend_string_release(text);
 
 	return error;
 }
 
-zend_object *async_thread_take_load_error(const char *message)
+zend_object *async_thread_take_load_error(const char *message, zend_object **cancellation)
 {
 	zend_object *error = EG(exception);
 
@@ -2202,6 +2219,7 @@ zend_object *async_thread_take_load_error(const char *message)
 		return NULL;
 	}
 
+	thread_load_error_give_cancellation(cancellation);
 	GC_ADDREF(error);
 	zend_clear_exception();
 

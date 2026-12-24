@@ -832,11 +832,15 @@ static void task_group_release_calls(zend_fcall_t **fcalls, const uint32_t count
 }
 
 /* Nobody waits for the Future any more, though somebody did: its await() ended early, by a timeout or because
- * another item of await_any() came first. */
+ * another item of await_any() came first, or the Futures that map() made of it were cancelled. */
 static zend_always_inline bool task_group_waiter_is_left(const task_group_waiter_event_t *waiter)
 {
-	return waiter->event.callbacks.length == 0 && waiter->future.resolve_callbacks.length == 0
-			&& ZEND_FUTURE_IS_EXCEPTION_CAUGHT(&waiter->future);
+	if (waiter->event.callbacks.length > 0) {
+		return false;
+	}
+
+	return waiter->future.resolve_callbacks.length > 0 ? async_future_children_are_over(&waiter->future)
+													   : ZEND_FUTURE_IS_EXCEPTION_CAUGHT(&waiter->future);
 }
 
 /* Gives the first settled task, in spawn order, to the Future: any for race(), a successful one for any().
@@ -1481,15 +1485,16 @@ task_group_waiter_takes_error(const async_task_group_t *group, task_group_waiter
 		return true;
 	}
 
-	if (false == ASYNC_TASK_GROUP_IS_TASK_SET(group)) {
-		return false;
+	const bool is_task_set = ASYNC_TASK_GROUP_IS_TASK_SET(group);
+
+	/* Reported by the group, or known to the script: the Future has nothing to warn about. */
+	if (false == is_task_set || is_handled) {
+		ZEND_FUTURE_SET_IGNORED(&waiter->future);
+	} else {
+		waiter->event.flags &= ~ASYNC_FUTURE_F_NOT_NEEDED;
 	}
 
-	if (false == is_handled) {
-		ZEND_ASYNC_EVENT_CLR_EXC_CAUGHT(&waiter->event);
-	}
-
-	return true;
+	return is_task_set;
 }
 
 /* The script has completed the Future itself, by Future::cancel(): it takes nothing from the group. */

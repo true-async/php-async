@@ -183,14 +183,18 @@ void async_thread_transfer_exception(zval *dst, zend_object *exception);
 /**
  * Load what async_thread_transfer_exception() made. Never leaves an exception pending: one that
  * cannot be loaded comes back as a ThreadTransferException. The caller owns the reference.
+ *
+ * An autoloader may wait, and the coroutine be cancelled meanwhile. *cancellation is then set to that
+ * cancellation, with a reference, for the caller to throw. NULL for a caller outside a coroutine.
  */
-zend_object *async_thread_load_exception(zval *src);
+zend_object *async_thread_load_exception(zval *src, zend_object **cancellation);
 
 /**
  * The pending exception of a failed async_thread_load_zval(), wrapped in a ThreadTransferException
  * and taken out of EG(exception); NULL when there is none. The caller owns the reference.
+ * For `cancellation` see async_thread_load_exception().
  */
-zend_object *async_thread_take_load_error(const char *message);
+zend_object *async_thread_take_load_error(const char *message, zend_object **cancellation);
 
 /**
  * Load a persistent zval into the current thread's emalloc heap.

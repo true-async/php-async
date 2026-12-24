@@ -1,5 +1,5 @@
 /* This is a generated file, edit future.stub.php instead.
- * Stub hash: 39dd72f753aed91c75f2a86e62cd2d556148d7cc */
+ * Stub hash: f103c0966965990c524706401dd45df6302bdb0e */
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Async_FutureState___construct, 0, 0, 0)
 ZEND_END_ARG_INFO()

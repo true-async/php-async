@@ -1414,6 +1414,15 @@ static bool scope_is_usable(const zend_async_scope_t *scope)
 
 zend_async_scope_t *async_scope_weak_resolve(const async_scope_weak_t *weak)
 {
+	if (weak == NULL) {
+		/* As in spawn_default_scope(): the main scope appears with the first use of the scheduler. */
+		if (ZEND_ASYNC_MAIN_SCOPE == NULL) {
+			ZEND_ASYNC_MAIN_SCOPE = ZEND_ASYNC_NEW_SCOPE(NULL);
+		}
+
+		return scope_is_usable(ZEND_ASYNC_MAIN_SCOPE) ? ZEND_ASYNC_MAIN_SCOPE : ZEND_ASYNC_NEW_SCOPE(NULL);
+	}
+
 	if (scope_is_usable(weak->scope)) {
 		return weak->scope;
 	}
