@@ -13,6 +13,7 @@
   | Author: Edmond                                                       |
   +----------------------------------------------------------------------+
 */
+#include "release.h"
 #include "scope.h"
 #include "async_API.h"
 #include "context.h"
@@ -1539,7 +1540,7 @@ static bool scope_dispose(zend_async_event_t *scope_event)
 	if (scope->scope.context != NULL) {
 		async_context_t *context = (async_context_t *) scope->scope.context;
 		context->scope = NULL;
-		OBJ_RELEASE(&context->std);
+		async_release_object(&context->std, NULL);
 	}
 
 	if (scope->scope.scope_object != NULL) {

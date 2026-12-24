@@ -12,8 +12,19 @@ use function Async\delay;
 use function Async\spawn;
 use function Async\timeout;
 
+function scope(): Scope
+{
+    $scope = new Scope();
+    $scope->setExceptionHandler(static function ($scope, $coroutine, Throwable $e): void {
+        echo 'scope: ', $e::class, ', ', $e->getMessage(), "\n";
+    });
+
+    return $scope;
+}
+
 /* Never awaited: the Future names the errors. */
-await(spawn(static function (): void {
+$scope = scope();
+await($scope->spawn(static function (): void {
     $group = new TaskGroup();
 
     foreach (['one', 'two'] as $name) {
@@ -23,9 +34,10 @@ await(spawn(static function (): void {
     $all = $group->all();
     delay(1);
 }));
+delay(1);
 
 /* Nothing to warn of: the tasks are cancelled, or their errors go to another await(). */
-$scope = new Scope();
+$scope = scope();
 await($scope->spawn(static function (): void {
     foreach (['cancel', 'await'] as $then) {
         $group = new TaskGroup();
@@ -70,11 +82,8 @@ await($scope->spawn(static function (): void {
 echo "done\n";
 
 ?>
---EXPECTF--
-
-Warning: Future was never used; %a
-
-Warning: Unhandled exception in Future: one, two; use catch() or ignore() to handle. Created at %s:%d in %s on line %d
+--EXPECT--
+scope: Async\CompositeException, one, two
 RuntimeException
 Async\CompositeException
 done

@@ -6,6 +6,7 @@ Future: a failure is reported though an await() has timed out before, the source
 use Async\Future;
 use Async\FutureState;
 use Async\OperationCanceledException;
+use Async\Scope;
 use function Async\await;
 use function Async\delay;
 use function Async\suspend;
@@ -13,62 +14,65 @@ use function Async\timeout;
 
 function settle(): void
 {
-    for ($i = 0; $i < 5; $i++) {
+    for ($i = 0; $i < 10; $i++) {
         suspend();
     }
 }
 
-echo "await() timed out before the callback failed\n";
-$state = new FutureState();
-$job = (new Future($state))->map(static fn() => throw new RuntimeException('after a timeout'));
-
-try {
-    await($job, timeout(1));
-} catch (OperationCanceledException) {
-}
-
-$state->complete(1);
-settle();
-unset($job);
-
-echo "The source is still in use\n";
-$state = new FutureState();
-$source = new Future($state);
-$source->map(static fn() => throw new RuntimeException('source kept'))->finally(static fn() => null);
-$state->complete(1);
-settle();
-
-echo "Cancelled while the callback waits\n";
-$state = new FutureState();
-$mapped = (new Future($state))->map(static function (): void {
-    delay(5);
-    throw new RuntimeException('nobody listens');
+$scope = new Scope();
+$scope->setExceptionHandler(static function ($scope, $coroutine, Throwable $e): void {
+    echo 'scope: ', $e::class, ', ', $e->getMessage(), "\n";
 });
-$state->complete(1);
-settle();
-$mapped->cancel();
+await($scope->spawn(static function (): void {
+    echo "await() timed out before the callback failed\n";
+    $state = new FutureState();
+    $job = (new Future($state))->map(static fn() => throw new RuntimeException('after a timeout'));
 
-try {
-    await($mapped);
-} catch (Async\AsyncCancellation $e) {
-    echo $e->getMessage(), "\n";
-}
+    try {
+        await($job, timeout(1));
+    } catch (OperationCanceledException) {
+    }
 
-delay(20);
+    $state->complete(1);
+    settle();
+    unset($job);
+    settle();
+
+    echo "The source is still in use\n";
+    $state = new FutureState();
+    $source = new Future($state);
+    $source->map(static fn() => throw new RuntimeException('source kept'))->finally(static fn() => null);
+    $state->complete(1);
+    settle();
+    unset($source);
+
+    echo "Cancelled while the callback waits\n";
+    $state = new FutureState();
+    $mapped = (new Future($state))->map(static function (): void {
+        delay(5);
+        throw new RuntimeException('nobody listens');
+    });
+    $state->complete(1);
+    settle();
+    $mapped->cancel();
+
+    try {
+        await($mapped);
+    } catch (Async\AsyncCancellation $e) {
+        echo $e->getMessage(), "\n";
+    }
+
+    delay(20);
+}));
 echo "end\n";
 
 ?>
---EXPECTF--
+--EXPECT--
 await() timed out before the callback failed
-
-Warning: Unhandled exception in Future: after a timeout; %a
+scope: RuntimeException, after a timeout
 The source is still in use
-
-Warning: Future was never used; %a
-
-Warning: Unhandled exception in Future: source kept; %a
+scope: RuntimeException, source kept
 Cancelled while the callback waits
 Future has been cancelled
-
-Warning: Unhandled exception in Future: nobody listens; %a
+scope: RuntimeException, nobody listens
 end

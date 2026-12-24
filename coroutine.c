@@ -19,6 +19,7 @@
 ///////////////////////////////////////////////////////////
 
 #include "coroutine.h"
+#include "future.h"
 
 #include "context.h"
 #include "coroutine_arginfo.h"
@@ -26,6 +27,7 @@
 #include "iterator.h"
 #include "php_async.h"
 
+#include "release.h"
 #include "scheduler.h"
 #include "scope.h"
 #include "zend_common.h"
@@ -167,7 +169,7 @@ static zend_object *coroutine_object_create(zend_class_entry *class_entry)
  * EG(exception) instead, it would outlive the destructor at shutdown and be lost. Takes ownership.
  * A pending exception wins: only one is in flight, and this one is dropped. Without `use_handler`
  * the exception is fatal at once, as Zend reports an exception thrown while a handler runs. */
-static void coroutine_report_unobserved_exception(zend_object *exception, const bool use_handler)
+void async_report_unobserved_exception(zend_object *exception, const bool use_handler)
 {
 	if (UNEXPECTED(EG(exception) != NULL)) {
 		OBJ_RELEASE(exception);
@@ -187,16 +189,34 @@ static void coroutine_report_unobserved_exception(zend_object *exception, const 
 
 /* PHP code can still run: the executor is active and its values are not being destroyed. Past
  * that point a user handler or __toString() cannot be called. */
-static zend_always_inline bool coroutine_can_report_exception(void)
+bool async_can_report_exception(void)
 {
 	return EG(active) && false == (EG(flags) & EG_FLAGS_IN_RESOURCE_SHUTDOWN);
+}
+
+void async_track_unobserved_exception(zend_async_event_t *event)
+{
+	zend_hash_index_update_ptr(&ASYNC_G(unobserved_exceptions), async_ptr_to_index(event), event);
+}
+
+void async_untrack_unobserved_exception(zend_async_event_t *event)
+{
+	zend_hash_index_del(&ASYNC_G(unobserved_exceptions), async_ptr_to_index(event));
+}
+
+/* Marks a listed event as listed no more, without touching the list. */
+static void unobserved_exception_forget(zend_async_event_t *event)
+{
+	if (ZEND_ASYNC_EVENT_IS_ZEND_OBJ(event)) {
+		((async_coroutine_t *) event)->exception_unobserved = false;
+	}
 }
 
 static void coroutine_track_unobserved_exception(async_coroutine_t *coroutine)
 {
 	if (false == coroutine->exception_unobserved) {
 		coroutine->exception_unobserved = true;
-		zend_hash_index_add_ptr(&ASYNC_G(unobserved_exceptions), async_ptr_to_index(coroutine), coroutine);
+		async_track_unobserved_exception(&coroutine->coroutine.event);
 	}
 }
 
@@ -204,14 +224,34 @@ static void coroutine_untrack_unobserved_exception(async_coroutine_t *coroutine)
 {
 	if (coroutine->exception_unobserved) {
 		coroutine->exception_unobserved = false;
-		zend_hash_index_del(&ASYNC_G(unobserved_exceptions), async_ptr_to_index(coroutine));
+		async_untrack_unobserved_exception(&coroutine->coroutine.event);
 	}
 }
 
-/* Reports the exceptions of finished coroutines that nobody awaited while their handles are still
- * kept: in an array, a property, a static variable or a cycle. Such a handle is destroyed only once
+/* An exception that a Future still holds goes to the scope of the Future. Of a coroutine the scope was asked when it
+ * ended. */
+static void unobserved_exception_report(zend_async_event_t *event, const bool use_handler)
+{
+	if (false == ZEND_ASYNC_EVENT_IS_ZEND_OBJ(event)) {
+		async_future_deliver_failure((zend_future_t *) event);
+		return;
+	}
+
+	zend_coroutine_t *coroutine = (zend_coroutine_t *) event;
+	zend_object *exception = coroutine->exception;
+
+	if (exception != NULL && false == ZEND_ASYNC_EVENT_WILL_EXC_CAUGHT(event)
+		&& false == instanceof_function(exception->ce, ZEND_ASYNC_GET_CE(ZEND_ASYNC_EXCEPTION_CANCELLATION))) {
+		coroutine->exception = NULL;
+		ZEND_ASYNC_EVENT_SET_EXC_CAUGHT(event);
+		async_report_unobserved_exception(exception, use_handler);
+	}
+}
+
+/* Reports the exceptions of finished coroutines and of Futures that nobody took while their handles are
+ * still kept: in an array, a property, a static variable or a cycle. Such a handle is destroyed only once
  * PHP code can no longer run, so its destructor cannot report. Called at shutdown, after the
- * destructors and a scheduler pass; reports the coroutines listed at the call, one generation.
+ * destructors and a scheduler pass; reports what is listed at the call, one generation.
  * Coroutines that a report finishes are listed for the next one. */
 void async_coroutine_report_unobserved_exceptions(const bool use_handler)
 {
@@ -222,39 +262,32 @@ void async_coroutine_report_unobserved_exceptions(const bool use_handler)
 		return;
 	}
 
-	/* A snapshot that holds each coroutine: a report may list more coroutines or drop the last
+	/* A snapshot that holds each of them: a report may list more or drop the last
 	 * outside reference to one of this generation. */
-	async_coroutine_t **generation = safe_emalloc(count, sizeof(async_coroutine_t *), 0);
+	zend_async_event_t **generation = safe_emalloc(count, sizeof(zend_async_event_t *), 0);
 	uint32_t index = 0;
-	async_coroutine_t *coroutine;
+	zend_async_event_t *event;
 
-	ZEND_HASH_FOREACH_PTR(table, coroutine)
+	ZEND_HASH_FOREACH_PTR(table, event)
 	{
-		GC_ADDREF(&coroutine->std);
-		generation[index++] = coroutine;
+		ZEND_ASYNC_EVENT_ADD_REF(event);
+		unobserved_exception_forget(event);
+		generation[index++] = event;
 	}
 	ZEND_HASH_FOREACH_END();
 
-	for (index = 0; index < count; index++) {
-		coroutine_untrack_unobserved_exception(generation[index]);
-	}
+	zend_hash_clean(table);
 
 	bool do_bailout = false;
 
 	for (index = 0; index < count; index++) {
-		coroutine = generation[index];
-		zend_object *exception = coroutine->coroutine.exception;
+		event = generation[index];
 
-		if (false == do_bailout && exception != NULL
-			&& false == ZEND_ASYNC_EVENT_WILL_EXC_CAUGHT(&coroutine->coroutine.event)
-			&& false == instanceof_function(exception->ce, ZEND_ASYNC_GET_CE(ZEND_ASYNC_EXCEPTION_CANCELLATION))) {
-			coroutine->coroutine.exception = NULL;
-			ZEND_ASYNC_EVENT_SET_EXC_CAUGHT(&coroutine->coroutine.event);
-
+		if (false == do_bailout) {
 			/* A handler that fails fatally bails out: the generation's references are dropped first. */
 			zend_try
 			{
-				coroutine_report_unobserved_exception(exception, use_handler);
+				unobserved_exception_report(event, use_handler);
 			}
 			zend_catch
 			{
@@ -263,7 +296,7 @@ void async_coroutine_report_unobserved_exceptions(const bool use_handler)
 			zend_end_try();
 		}
 
-		OBJ_RELEASE(&coroutine->std);
+		ZEND_ASYNC_EVENT_RELEASE(event);
 	}
 
 	efree(generation);
@@ -277,30 +310,127 @@ void async_coroutine_report_unobserved_exceptions(const bool use_handler)
  * here, as Zend stops after the fatal error of an exception thrown while its handler runs. */
 static void coroutine_drop_unobserved_exceptions(void)
 {
-	async_coroutine_t *coroutine;
+	zend_async_event_t *event;
 
-	ZEND_HASH_FOREACH_PTR(&ASYNC_G(unobserved_exceptions), coroutine)
+	ZEND_HASH_FOREACH_PTR(&ASYNC_G(unobserved_exceptions), event)
 	{
-		coroutine->exception_unobserved = false;
-		ZEND_ASYNC_EVENT_SET_EXC_CAUGHT(&coroutine->coroutine.event);
+		unobserved_exception_forget(event);
+		ZEND_ASYNC_EVENT_SET_EXC_CAUGHT(event);
 	}
 	ZEND_HASH_FOREACH_END();
 
 	zend_hash_clean(&ASYNC_G(unobserved_exceptions));
 }
 
-/* Forgets the coroutines still listed, which stay alive past the request's async state. */
+/* Forgets what is still listed, which stays alive past the request's async state. */
 void async_coroutine_unobserved_exceptions_dtor(void)
 {
-	async_coroutine_t *coroutine;
+	zend_async_event_t *event;
 
-	ZEND_HASH_FOREACH_PTR(&ASYNC_G(unobserved_exceptions), coroutine)
+	ZEND_HASH_FOREACH_PTR(&ASYNC_G(unobserved_exceptions), event)
 	{
-		coroutine->exception_unobserved = false;
+		unobserved_exception_forget(event);
 	}
 	ZEND_HASH_FOREACH_END();
 
 	zend_hash_destroy(&ASYNC_G(unobserved_exceptions));
+}
+
+/* Releases the arguments the coroutine was given, with the variables of its function and not with the coroutine object:
+ * a destructor may wait here, and what it throws is an exception of the coroutine. */
+static void coroutine_release_arguments(zend_fcall_t *fcall)
+{
+	zval *const params = fcall->fci.params;
+	const uint32_t count = fcall->fci.param_count;
+	HashTable *const named_params = fcall->fci.named_params;
+
+	fcall->fci.params = NULL;
+	fcall->fci.param_count = 0;
+	fcall->fci.named_params = NULL;
+
+	if (count > 0) {
+		for (uint32_t i = 0; i < count; i++) {
+			zval_ptr_dtor(&params[i]);
+		}
+
+		efree(params);
+	}
+
+	if (named_params != NULL) {
+		zend_array_release(named_params);
+	}
+}
+
+/* What a coroutine owns when it ends: its callable, the array of its arguments, the named ones, the context, the
+ * result, the exception, a deferred cancellation, the finally handlers. */
+#define COROUTINE_VALUES_MAX 8
+
+/* Whether a coroutine that has run holds anything to destroy. */
+static zend_always_inline bool coroutine_has_values(const async_coroutine_t *coroutine)
+{
+	return Z_REFCOUNTED(coroutine->coroutine.result) || coroutine->coroutine.context != NULL ||
+			coroutine->coroutine.exception != NULL || coroutine->deferred_cancellation != NULL;
+}
+
+/* Takes everything that may run a destructor out of the coroutine, into `values`: while they go, others may find the
+ * coroutine, the garbage collector for one. */
+static uint32_t coroutine_take_values(async_coroutine_t *coroutine, zval *values)
+{
+	uint32_t count = 0;
+	zend_fcall_t *const fcall = coroutine->coroutine.fcall;
+
+	/* One that has run keeps neither its callable nor the arguments: see async_coroutine_execute(). */
+	if (fcall != NULL) {
+		coroutine->coroutine.fcall = NULL;
+
+		/* No destructor runs then, and there may be no memory left for an array. */
+		if (UNEXPECTED(CG(unclean_shutdown))) {
+			coroutine_release_arguments(fcall);
+		}
+
+		if (fcall->fci.param_count > 0) {
+			zval *const params = &values[count++];
+			array_init_size(params, fcall->fci.param_count);
+
+			for (uint32_t i = 0; i < fcall->fci.param_count; i++) {
+				zend_hash_next_index_insert(Z_ARRVAL_P(params), &fcall->fci.params[i]);
+			}
+
+			efree(fcall->fci.params);
+		}
+
+		if (fcall->fci.named_params != NULL) {
+			ZVAL_ARR(&values[count++], fcall->fci.named_params);
+		}
+
+		ZVAL_COPY_VALUE(&values[count++], &fcall->fci.function_name);
+		efree(fcall);
+	}
+
+	if (coroutine->coroutine.context != NULL) {
+		ZVAL_OBJ(&values[count++], &((async_context_t *) coroutine->coroutine.context)->std);
+		coroutine->coroutine.context = NULL;
+	}
+
+	ZVAL_COPY_VALUE(&values[count++], &coroutine->coroutine.result);
+	ZVAL_UNDEF(&coroutine->coroutine.result);
+
+	if (coroutine->coroutine.exception != NULL) {
+		ZVAL_OBJ(&values[count++], coroutine->coroutine.exception);
+		coroutine->coroutine.exception = NULL;
+	}
+
+	if (coroutine->deferred_cancellation != NULL) {
+		ZVAL_OBJ(&values[count++], coroutine->deferred_cancellation);
+		coroutine->deferred_cancellation = NULL;
+	}
+
+	if (coroutine->finally_handlers != NULL) {
+		ZVAL_ARR(&values[count++], coroutine->finally_handlers);
+		coroutine->finally_handlers = NULL;
+	}
+
+	return count;
 }
 
 static void coroutine_object_destroy(zend_object *object)
@@ -329,18 +459,6 @@ static void coroutine_object_destroy(zend_object *object)
 		coroutine->coroutine.scope = NULL;
 	}
 
-	if (coroutine->coroutine.fcall) {
-		zend_fcall_release(coroutine->coroutine.fcall);
-		coroutine->coroutine.fcall = NULL;
-	}
-
-	if (coroutine->coroutine.context != NULL) {
-		// If the coroutine has a context, we need to release it.
-		async_context_t *context = (async_context_t *) coroutine->coroutine.context;
-		coroutine->coroutine.context = NULL;
-		async_context_dispose(context);
-	}
-
 	if (coroutine->coroutine.filename) {
 		zend_string_release_ex(coroutine->coroutine.filename, 0);
 		coroutine->coroutine.filename = NULL;
@@ -362,35 +480,29 @@ static void coroutine_object_destroy(zend_object *object)
 		zend_async_coroutine_internal_context_dispose(&coroutine->coroutine);
 	}
 
-	zval_ptr_dtor(&coroutine->coroutine.result);
-	ZVAL_UNDEF(&coroutine->coroutine.result);
+	zend_object *unobserved_exception = NULL;
 
-	if (coroutine->coroutine.exception != NULL) {
-		zend_object *exception = coroutine->coroutine.exception;
+	if (coroutine->coroutine.exception != NULL && false == ZEND_ASYNC_EVENT_WILL_EXC_CAUGHT(&coroutine->coroutine.event) &&
+		false == instanceof_function(coroutine->coroutine.exception->ce,
+									 ZEND_ASYNC_GET_CE(ZEND_ASYNC_EXCEPTION_CANCELLATION))) {
+		unobserved_exception = coroutine->coroutine.exception;
 		coroutine->coroutine.exception = NULL;
-
-		if (ZEND_ASYNC_EVENT_WILL_EXC_CAUGHT(&coroutine->coroutine.event) ||
-			instanceof_function(exception->ce, ZEND_ASYNC_GET_CE(ZEND_ASYNC_EXCEPTION_CANCELLATION))) {
-			OBJ_RELEASE(exception);
-		} else if (EG(current_execute_data) != NULL) {
-			async_rethrow_exception(exception);
-		} else if (coroutine_can_report_exception()) {
-			coroutine_report_unobserved_exception(exception, true);
-		} else {
-			/* Too late for PHP code; async_coroutine_report_unobserved_exceptions() ran before. */
-			OBJ_RELEASE(exception);
-		}
 	}
 
-	if (coroutine->deferred_cancellation != NULL) {
-		zend_object *deferred_cancellation = coroutine->deferred_cancellation;
-		coroutine->deferred_cancellation = NULL;
-		OBJ_RELEASE(deferred_cancellation);
+	zval values[COROUTINE_VALUES_MAX];
+	async_release_values(values, coroutine_take_values(coroutine, values), NULL);
+
+	if (unobserved_exception == NULL) {
+		return;
 	}
 
-	if (coroutine->finally_handlers) {
-		zend_array_destroy(coroutine->finally_handlers);
-		coroutine->finally_handlers = NULL;
+	if (EG(current_execute_data) != NULL) {
+		async_rethrow_exception(unobserved_exception);
+	} else if (async_can_report_exception()) {
+		async_report_unobserved_exception(unobserved_exception, true);
+	} else {
+		/* Too late for PHP code; async_coroutine_report_unobserved_exceptions() ran before. */
+		OBJ_RELEASE(unobserved_exception);
 	}
 }
 
@@ -624,7 +736,9 @@ static void coroutine_release_unstarted(async_coroutine_t *coroutine)
 		zend_async_waker_clean(&coroutine->coroutine);
 	}
 
-	if (fcall != NULL) {
+	const bool is_release = coroutine->coroutine.internal_entry == async_release_coroutine_entry;
+
+	if (fcall != NULL || UNEXPECTED(is_release)) {
 		/* A destructor may cancel the coroutine again: an argument that holds the last reference to the
 		 * scope does. What that brings is kept apart from the exception the coroutine has. */
 		zend_object *const exception = coroutine->coroutine.exception;
@@ -633,7 +747,14 @@ static void coroutine_release_unstarted(async_coroutine_t *coroutine)
 
 		/* To a cancellation that comes while a destructor waits, the coroutine is a started one. */
 		ZEND_COROUTINE_SET_STARTED(&coroutine->coroutine);
-		zend_fcall_release(fcall);
+
+		if (UNEXPECTED(is_release)) {
+			async_release_coroutine_entry();
+		} else {
+			coroutine_release_arguments(fcall);
+			zend_fcall_release(fcall);
+		}
+
 		coroutine->coroutine.event.flags &= ~ZEND_COROUTINE_F_STARTED;
 
 		zend_object *const later = coroutine->coroutine.exception;
@@ -745,9 +866,10 @@ ZEND_STACK_ALIGNED void async_coroutine_execute(async_coroutine_t *coroutine)
 
 			zend_call_function(&coroutine->coroutine.fcall->fci, &coroutine->coroutine.fcall->fci_cache);
 
+			coroutine->coroutine.fcall->fci.retval = NULL;
+			coroutine_release_arguments(coroutine->coroutine.fcall);
 			zval_ptr_dtor(&coroutine->coroutine.fcall->fci.function_name);
 			ZVAL_UNDEF(&coroutine->coroutine.fcall->fci.function_name);
-			coroutine->coroutine.fcall->fci.retval = NULL;
 		} else {
 			coroutine->coroutine.internal_entry();
 		}
@@ -991,6 +1113,14 @@ void async_coroutine_finalize(async_coroutine_t *coroutine)
 			exception = NULL;
 		}
 
+		/* Nobody else holds the coroutine, and its object goes next. What it owns is released while it is still in its
+		 * scope: whoever waits for the scope waits for the destructors too. */
+		if (GC_REFCOUNT(&coroutine->std) == 1 && coroutine_has_values(coroutine) &&
+			false == ZEND_COROUTINE_IS_FIBER(&coroutine->coroutine)) {
+			zval values[COROUTINE_VALUES_MAX];
+			async_release_values(values, coroutine_take_values(coroutine, values), coroutine->coroutine.scope);
+		}
+
 		// Notify the async scope that the coroutine has finished.
 		// For the Scheduler, the coroutine's Scope may be undefined.
 		if (EXPECTED(coroutine->coroutine.scope != NULL)) {
@@ -1094,7 +1224,7 @@ bool async_coroutine_suspend(const bool from_main, const bool is_bailout)
 		 * kept handle's exception can still be reported; the pass after the script is too early, as
 		 * a shutdown function or a destructor may still await it. A user handler may start async
 		 * work, so the scheduler runs again until a report leaves nothing to run. */
-		bool report = (EG(flags) & EG_FLAGS_IN_SHUTDOWN) && coroutine_can_report_exception();
+		bool report = (EG(flags) & EG_FLAGS_IN_SHUTDOWN) && async_can_report_exception();
 #ifdef EG_FLAGS_BEFORE_DESTRUCTORS
 		/* The pass after the shutdown functions: a destructor may still await the handle. */
 		report = report && false == (EG(flags) & EG_FLAGS_BEFORE_DESTRUCTORS);
@@ -1731,6 +1861,22 @@ static zend_result finally_handlers_iterator_handler(async_iterator_t *iterator,
 	return SUCCESS;
 }
 
+/* In the last coroutine and not when the scheduler drops the iterator: destructors of what the handlers captured may
+ * wait. */
+static void finally_handlers_iterator_release_array(zend_async_iterator_t *zend_iterator)
+{
+	async_iterator_t *const iterator = (async_iterator_t *) zend_iterator;
+	const zval handlers = iterator->array;
+
+	if (iterator->hash_iterator != -1) {
+		zend_hash_iterator_del(iterator->hash_iterator);
+		iterator->hash_iterator = -1;
+	}
+
+	ZVAL_UNDEF(&iterator->array);
+	async_release_values(&handlers, 1, iterator->scope);
+}
+
 static void finally_handlers_iterator_dtor(zend_async_iterator_t *zend_iterator)
 {
 	async_iterator_t *iterator = (async_iterator_t *) zend_iterator;
@@ -1822,6 +1968,7 @@ bool async_call_finally_handlers(HashTable *finally_handlers, finally_handlers_c
 	context->composite_exception = NULL;
 	iterator->extended_data = context;
 	iterator->extended_dtor = finally_handlers_iterator_dtor;
+	iterator->last_coroutine_dtor = finally_handlers_iterator_release_array;
 	iterator->runs_finally_handlers = false == ASYNC_G(shutdown_grace_over);
 	async_iterator_run_in_coroutine(iterator, priority, false);
 

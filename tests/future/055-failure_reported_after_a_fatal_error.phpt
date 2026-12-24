@@ -39,6 +39,9 @@ eval('interface Shape {} class Circle extends Shape {}');
 --EXPECTF--
 Fatal error: Class Circle cannot extend interface Shape in %s on line %d
 
-Warning: Future was never used; %s
-
-Warning: Unhandled exception in Future: payment 7 refused; use catch() or ignore() to handle. Created at %s
+Warning: Uncaught RuntimeException: payment 7 refused in %s055-failure_reported_after_a_fatal_error.php:18
+Stack trace:
+#0 %s(23): pay(Object(Order))
+#1 [internal function]: {closure:%s}(1)
+#2 {main}
+  thrown in %s on line 18

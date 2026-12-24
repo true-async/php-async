@@ -30,7 +30,11 @@ foreach (['complete', 'error'] as $method) {
     });
 
     await($thread);
-    delay(20);
+
+    for ($i = 0; $future !== null && $i < 10000; $i++) {
+        delay(1);
+    }
+
     var_dump($future);
 }
 

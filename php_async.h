@@ -97,6 +97,8 @@ HashTable unobserved_exceptions;
 uint32_t background_coroutines;
 /* exit() was called in this thread: the graceful shutdown that follows is its doing. */
 bool exit_called;
+/* A fatal error or an uncaught exception was reported. The script is over, unless its host goes on after it. */
+bool fatal_error;
 /* The transfer structure is used to return to the main execution context. */
 zend_fiber_transfer *main_transfer;
 /* The main flow stack */
@@ -166,8 +168,6 @@ HashTable deadlock_channels;
 HashTable thread_channels;
 /* Entries of thread_channels at which those nobody else holds are dropped */
 uint32_t thread_channels_sweep_at;
-/* Messages of the failures that nobody has taken yet, by the address of the Future's event */
-HashTable future_messages;
 /* Channels waiting for thread_channel_destroy(), and whether it is at work */
 struct _async_thread_channel_s *dead_channels;
 bool destroying_channels;

@@ -1,5 +1,5 @@
 --TEST--
-Future: an exception whose trace holds its own Future is collected, with one warning for each that nobody took
+Future: an exception whose trace holds its own Future is collected, with one report for each that nobody took
 --INI--
 zend.exception_ignore_args=0
 --FILE--
@@ -7,6 +7,7 @@ zend.exception_ignore_args=0
 
 use Async\Future;
 use Async\FutureState;
+use Async\Scope;
 use Async\TaskGroup;
 use function Async\await;
 use function Async\suspend;
@@ -55,37 +56,43 @@ function collect(): void
     settle();
 }
 
-// Counted in the log: the collector may work in a coroutine of its own, which has output buffers of its own.
-$log = __DIR__ . '/054-exception_that_holds_its_future.log';
-ini_set('error_log', $log);
-ini_set('log_errors', 1);
-ini_set('display_errors', 0);
+$reported = [];
+$scope = new Scope();
+$scope->setExceptionHandler(static function ($scope, $coroutine, Throwable $e) use (&$reported): void {
+    $reported[] = $e::class . ': ' . $e->getMessage();
+});
 
-for ($i = 1; $i <= 2000; $i++) {
-    start($i);
+// A destructor runs before anything is freed: only the map tells that the orders are gone.
+$orders = new WeakMap();
+await($scope->spawn(static function () use ($orders): void {
+    for ($i = 1; $i <= 2000; $i++) {
+        $order = start($i);
+        $orders[$order] = true;
+        unset($order);
 
-    if ($i % 100 === 0) {
-        collect();
+        if ($i % 100 === 0) {
+            collect();
+        }
     }
-}
-
-ini_set('log_errors', 0);
-ini_set('display_errors', 1);
-preg_match_all('/Unhandled exception in Future: payment (\d+) refused;/', file_get_contents($log), $matches);
-echo 'destroyed: ', Order::$destroyed, ', reported: ', count($matches[1]), ', different: ',
-    count(array_unique($matches[1])), "\n";
-
-echo "Taken: no warning\n";
-$order = start(1);
-
-try {
-    await($order->job);
-} catch (RuntimeException $e) {
-    echo $e->getMessage(), "\n";
-}
-
-unset($order, $e);
+}));
 collect();
+collect();
+echo 'destroyed: ', Order::$destroyed, ', reported: ', count($reported), ', different: ',
+    count(array_unique($reported)), ', left: ', count($orders), "\n";
+
+echo "Taken by await\n";
+$reported = [];
+await($scope->spawn(static function (): void {
+    $order = start(1);
+
+    try {
+        await($order->job);
+    } catch (RuntimeException $e) {
+        echo $e->getMessage(), "\n";
+    }
+}));
+collect();
+echo 'reported: ', count($reported), "\n";
 
 echo "Taken by a destructor that the collector calls\n";
 
@@ -104,13 +111,13 @@ class Holder
     }
 }
 
-$order = start(2);
-$holder = new Holder();
-$holder->order = $order;
-$holder->self = $holder;
-unset($order, $holder);
+await($scope->spawn(static function (): void {
+    $holder = new Holder();
+    $holder->order = start(2);
+    $holder->self = $holder;
+}));
 collect();
-echo 'destroyed: ', Order::$destroyed, "\n";
+echo 'reported: ', count($reported), ', destroyed: ', Order::$destroyed, "\n";
 
 echo "Failures of a group\n";
 
@@ -125,46 +132,33 @@ function check(Basket $basket, int $id): never
     throw new RuntimeException("basket $id refused");
 }
 
-$group = new TaskGroup();
+await($scope->spawn(static function (): void {
+    $group = new TaskGroup();
 
-foreach ([4, 5] as $id) {
-    $group->spawn(static function () use ($id): void {
-        $basket = new Basket();
-        $basket->job = $GLOBALS['all'];
-        check($basket, $id);
-    });
-}
+    foreach ([4, 5] as $id) {
+        $group->spawn(static function () use ($id): void {
+            $basket = new Basket();
+            $basket->job = $GLOBALS['all'];
+            check($basket, $id);
+        });
+    }
 
-$all = $group->all();
-settle();
-unset($all, $group);
+    $GLOBALS['all'] = $group->all();
+    settle();
+}));
+unset($all);
 collect();
-
-echo "Left for the end of the script\n";
-$left = start(3);
-unset($left);
-echo "end\n";
+echo implode("\n", $reported), "\nend\n";
 
 ?>
---CLEAN--
-<?php
-@unlink(__DIR__ . '/054-exception_that_holds_its_future.log');
-?>
---EXPECTF--
-destroyed: 2000, reported: 2000, different: 2000
-Taken: no warning
+--EXPECT--
+destroyed: 2000, reported: 2000, different: 2000, left: 0
+Taken by await
 payment 1 refused
+reported: 0
 Taken by a destructor that the collector calls
 destructor: payment 2 refused
-destroyed: 2002
+reported: 0, destroyed: 2002
 Failures of a group
-
-Warning: Future was never used; %s
-
-Warning: Unhandled exception in Future: basket 4 refused, basket 5 refused; use catch() or ignore() to handle. Created at %s
-Left for the end of the script
+Async\CompositeException: basket 4 refused, basket 5 refused
 end
-
-Warning: Future was never used; %s
-
-Warning: Unhandled exception in Future: payment 3 refused; use catch() or ignore() to handle. Created at %s
