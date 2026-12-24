@@ -2205,34 +2205,40 @@ static void delayed_oom_unpark(const zend_oom_info *parked)
 #define PHP_BASIC_GLOBALS (&basic_globals)
 #endif
 
-/* What serialize() and unserialize() keep per thread: the table of back references of the running call, for the calls
- * nested in it, and the lock that gives a call from a magic method a table of its own. */
+/* What ext/standard keeps per thread for the calls that a coroutine is in and other coroutines must not meet. */
 typedef struct
 {
+	/* serialize() and unserialize(): the table of back references of the running call, for the calls nested in it, and
+	 * the lock that gives a call from a magic method a table of its own. */
 	struct php_serialize_data *serialize_data;
 	struct php_unserialize_data *unserialize_data;
 	unsigned serialize_level;
 	unsigned unserialize_level;
 	unsigned lock;
-} serialize_state_t;
+	/* The comparison function of the running usort() */
+	zend_fcall_info compare;
+	zend_fcall_info_cache compare_cache;
+} standard_state_t;
 
-static zend_always_inline bool serialize_is_running(void)
+static zend_always_inline bool standard_state_is_used(void)
 {
 	const php_basic_globals *const basic = PHP_BASIC_GLOBALS;
 
-	return (basic->serialize_lock | basic->serialize.level | basic->unserialize.level) != 0;
+	return (basic->serialize_lock | basic->serialize.level | basic->unserialize.level | basic->user_compare_fci.size) != 0;
 }
 
-static void serialize_state_park(serialize_state_t *parked)
+static void standard_state_park(standard_state_t *parked)
 {
 	php_basic_globals *const basic = PHP_BASIC_GLOBALS;
 
-	*parked = (serialize_state_t) {
+	*parked = (standard_state_t) {
 		.serialize_data = basic->serialize.data,
 		.unserialize_data = basic->unserialize.data,
 		.serialize_level = basic->serialize.level,
 		.unserialize_level = basic->unserialize.level,
 		.lock = basic->serialize_lock,
+		.compare = basic->user_compare_fci,
+		.compare_cache = basic->user_compare_fci_cache,
 	};
 
 	basic->serialize.data = NULL;
@@ -2240,9 +2246,11 @@ static void serialize_state_park(serialize_state_t *parked)
 	basic->serialize.level = 0;
 	basic->unserialize.level = 0;
 	basic->serialize_lock = 0;
+	basic->user_compare_fci = empty_fcall_info;
+	basic->user_compare_fci_cache = empty_fcall_info_cache;
 }
 
-static void serialize_state_unpark(const serialize_state_t *parked)
+static void standard_state_unpark(const standard_state_t *parked)
 {
 	php_basic_globals *const basic = PHP_BASIC_GLOBALS;
 
@@ -2251,6 +2259,8 @@ static void serialize_state_unpark(const serialize_state_t *parked)
 	basic->serialize.level = parked->serialize_level;
 	basic->unserialize.level = parked->unserialize_level;
 	basic->serialize_lock = parked->lock;
+	basic->user_compare_fci = parked->compare;
+	basic->user_compare_fci_cache = parked->compare_cache;
 }
 
 bool async_scheduler_coroutine_suspend(void)
@@ -2382,11 +2392,11 @@ bool async_scheduler_coroutine_suspend(void)
 		async_class_linking_park(&linking);
 	}
 
-	serialize_state_t serialize_state;
-	const bool is_serialize_parked = serialize_is_running();
+	standard_state_t standard_state;
+	const bool is_standard_parked = standard_state_is_used();
 
-	if (UNEXPECTED(is_serialize_parked)) {
-		serialize_state_park(&serialize_state);
+	if (UNEXPECTED(is_standard_parked)) {
+		standard_state_park(&standard_state);
 	}
 
 	zend_call_mark *const call_marks = EG(call_marks);
@@ -2402,8 +2412,8 @@ bool async_scheduler_coroutine_suspend(void)
 	}
 
 	/* A bailout does not return to the call. That of the marks takes them off itself. */
-	if (UNEXPECTED(is_serialize_parked) && false == is_bailout) {
-		serialize_state_unpark(&serialize_state);
+	if (UNEXPECTED(is_standard_parked) && false == is_bailout) {
+		standard_state_unpark(&standard_state);
 	}
 
 	if (UNEXPECTED(is_class_loading)) {
