@@ -17,7 +17,7 @@ class Slow
     public function __destruct()
     {
         echo "begins $this->name\n";
-        delay(2);
+        delay(60000);
         echo "ends $this->name\n";
     }
 }
