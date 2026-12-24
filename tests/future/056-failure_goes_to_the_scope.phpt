@@ -10,7 +10,6 @@ use Async\Future;
 use Async\FutureState;
 use Async\Scope;
 use function Async\await;
-use function Async\delay;
 use function Async\suspend;
 
 function settle(): void
@@ -66,8 +65,10 @@ while ($kept !== []) {
 
 echo "The callback fails when its Future is over already\n";
 await($scope->spawn(static function (): void {
-    $future = Future::completed(1)->map(static function (): void {
-        delay(1);
+    $gate = new FutureState();
+    $opened = new Future($gate);
+    $future = Future::completed(1)->map(static function () use ($opened): void {
+        await($opened);
         fail('too late for its Future');
     });
     suspend();
@@ -78,7 +79,8 @@ await($scope->spawn(static function (): void {
     } catch (AsyncCancellation) {
     }
 
-    delay(10);
+    $gate->complete(null);
+    settle();
 }));
 
 echo "The scope is cancelled or gone by then: the next one gets it\n";
@@ -121,17 +123,17 @@ echo "end\n";
 Nothing happens when a callback throws, all is left to the end of the Future
 the scope goes on
 dropped
-scope: RuntimeException, of map(), line 31, fail
+scope: RuntimeException, of map(), line 30, fail
 dropped
-scope: RuntimeException, of finally(), line 31, fail
+scope: RuntimeException, of finally(), line 30, fail
 dropped
-scope: RuntimeException, of catch(), line 31, fail
+scope: RuntimeException, of catch(), line 30, fail
 dropped
-scope: RuntimeException, of a settled source, line 31, fail
+scope: RuntimeException, of a settled source, line 30, fail
 dropped
 scope: RuntimeException, of a FutureState, line %d, {closure:%s}
 The callback fails when its Future is over already
-scope: RuntimeException, too late for its Future, line 31, fail
+scope: RuntimeException, too late for its Future, line 30, fail
 The scope is cancelled or gone by then: the next one gets it
 parent: RuntimeException, cancelled, line %d, {closure:%s}
 parent: RuntimeException, gone, line %d, {closure:%s}

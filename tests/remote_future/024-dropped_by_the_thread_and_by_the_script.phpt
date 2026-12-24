@@ -27,11 +27,14 @@ await($scope->spawn(static function (): void {
     $thread = spawn_thread(static function () use ($state): void {
     });
     await($thread);
-    delay(20);
+
+    for ($i = 0; !$future->isCompleted() && $i < 10000; $i++) {
+        delay(1);
+    }
+
     unset($future, $state);
     suspend();
     echo "dropped\n";
-    delay(5);
 }));
 
 echo "In a thread\n";
@@ -44,7 +47,10 @@ $result = await(spawn_thread(static function (): string {
     Async\await($scope->spawn(static function (): void {
         Async\Future::failed(new RuntimeException('dropped in the thread'));
     }));
-    Async\delay(5);
+
+    for ($i = 0; $reported === [] && $i < 10000; $i++) {
+        Async\delay(1);
+    }
 
     return implode(', ', $reported);
 }));
