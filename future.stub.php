@@ -122,7 +122,8 @@ final class Future implements Completable
      *
      * When the returned future errors, nobody takes the error and the future is destroyed, the exception goes to the
      * scope this method was called in, as one that a coroutine does not catch: Scope::setExceptionHandler(), else
-     * set_exception_handler(), else a fatal error. await(), a catch() or ignore() on the returned future takes it.
+     * set_exception_handler(), else a fatal error. This holds after exit() too; after a fatal error it is only printed.
+     * await(), a catch() or ignore() on the returned future takes it.
      *
      * @psalm-suppress InvalidTemplateParam
      *
@@ -140,7 +141,8 @@ final class Future implements Completable
      *
      * When the returned future errors, nobody takes the error and the future is destroyed, the exception goes to the
      * scope this method was called in, as one that a coroutine does not catch: Scope::setExceptionHandler(), else
-     * set_exception_handler(), else a fatal error. await(), a catch() or ignore() on the returned future takes it.
+     * set_exception_handler(), else a fatal error. This holds after exit() too; after a fatal error it is only printed.
+     * await(), a catch() or ignore() on the returned future takes it.
      *
      * @template Tr
      *
@@ -157,7 +159,8 @@ final class Future implements Completable
      *
      * When the returned future errors, nobody takes the error and the future is destroyed, the exception goes to the
      * scope this method was called in, as one that a coroutine does not catch: Scope::setExceptionHandler(), else
-     * set_exception_handler(), else a fatal error. await(), a catch() or ignore() on the returned future takes it.
+     * set_exception_handler(), else a fatal error. This holds after exit() too; after a fatal error it is only printed.
+     * await(), a catch() or ignore() on the returned future takes it.
      *
      * @param \Closure():void $finally
      *

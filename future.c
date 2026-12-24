@@ -535,7 +535,6 @@ static void future_iterator_rewind(zend_object_iterator *iter)
 /* Forward declarations */
 static void shared_state_deliver(zend_future_shared_state_t *state, zend_object **cancellation);
 static bool future_failure_is_untaken(const zend_future_t *future);
-static bool future_failure_is_too_late(void);
 static void future_failure_throw(const zend_future_t *future, zend_object *exception);
 static zend_result future_mappers_handler(async_iterator_t *iterator, zval *current, zval *key);
 static void async_future_callback_handler(zend_async_event_t *event,
@@ -712,10 +711,49 @@ static bool future_failure_is_untaken(const zend_future_t *future)
 			&& false == instanceof_function(future->exception->ce, async_ce_cancellation_exception);
 }
 
-/* After an exit() or a fatal error the script has its status, and what it ended for is known. */
-static bool future_failure_is_too_late(void)
+/**
+ * Reports an exception after a fatal error or an uncaught exception, when no PHP code is to run any more. Not as an
+ * E_WARNING, which a user error handler gets, and not with the __toString() of the script. Takes the reference.
+ */
+static void future_failure_print(zend_object *exception)
 {
-	return ASYNC_G(exit_called) || EG(exit_status) != 0 || false == async_can_report_exception();
+	const zend_class_entry *base = zend_get_exception_base(exception);
+	zval text, rv;
+	ZVAL_UNDEF(&text);
+
+	/* The unwinding after the memory limit, for one. */
+	async_exception_stash_t stash;
+	async_exception_stash(&stash);
+
+	/* No function can be called then, and the trace stays out. */
+	if (EXPECTED(false == ZEND_HAS_OOM())) {
+		zend_call_known_instance_method_with_0_params(base->__tostring, exception, &text);
+	}
+
+	if (UNEXPECTED(EG(exception) != NULL)) {
+		zend_clear_exception();
+	}
+
+	zend_string *file = zval_get_string(zend_read_property_ex(base, exception, ZSTR_KNOWN(ZEND_STR_FILE), 1, &rv));
+	const zend_long line = zval_get_long(zend_read_property_ex(base, exception, ZSTR_KNOWN(ZEND_STR_LINE), 1, &rv));
+
+	if (EXPECTED(Z_TYPE(text) == IS_STRING)) {
+		zend_error_at(E_CORE_WARNING, file, line, "Uncaught %pS\n  thrown", Z_STR(text));
+	} else {
+		zend_string *message = async_exception_get_message(exception);
+		zend_error_at(E_CORE_WARNING, file, line, "Uncaught %s: %s", ZSTR_VAL(exception->ce->name), ZSTR_VAL(message));
+		zend_string_release(message);
+	}
+
+	zend_string_release(file);
+	zval_ptr_dtor(&text);
+	OBJ_RELEASE(exception);
+	async_exception_unstash(&stash);
+}
+
+static bool future_failure_is_after_fatal_error(void)
+{
+	return CG(unclean_shutdown) || ASYNC_G(fatal_error);
 }
 
 /** What the coroutine of a failure throws: the exception, or that of the Future if nobody has taken it by then. */
@@ -750,7 +788,7 @@ static zend_object *future_failure_take(future_failure_t *failure)
 		ZEND_ASYNC_EVENT_RELEASE(&future->event);
 	}
 
-	if (exception != NULL && future_failure_is_too_late()) {
+	if (exception != NULL && UNEXPECTED(false == async_can_report_exception())) {
 		OBJ_RELEASE(exception);
 		return NULL;
 	}
@@ -762,6 +800,11 @@ static zend_object *future_failure_take(future_failure_t *failure)
 		ZVAL_STR(&property, message);
 		zend_update_property_ex(async_ce_composite_exception, exception, ZSTR_KNOWN(ZEND_STR_MESSAGE), &property);
 		zend_string_release(message);
+	}
+
+	if (exception != NULL && UNEXPECTED(future_failure_is_after_fatal_error())) {
+		future_failure_print(exception);
+		return NULL;
 	}
 
 	return exception;
@@ -788,7 +831,9 @@ static void future_failure_coroutine_entry(void)
 		return;
 	}
 
-	if (UNEXPECTED(failure->depth > FUTURE_FAILURE_MAX_DEPTH && (EG(flags) & EG_FLAGS_IN_SHUTDOWN))) {
+	const bool is_script_over = (EG(flags) & EG_FLAGS_IN_SHUTDOWN) || ZEND_ASYNC_GRACEFUL_SHUTDOWN;
+
+	if (UNEXPECTED(failure->depth > FUTURE_FAILURE_MAX_DEPTH && is_script_over)) {
 		future_failure_report(exception, false);
 		return;
 	}
@@ -808,7 +853,7 @@ static void future_failure_coroutine_entry(void)
 		return;
 	}
 
-	if (EG(flags) & EG_FLAGS_IN_SHUTDOWN) {
+	if (is_script_over) {
 		future_failure_report(exception, true);
 		return;
 	}
@@ -851,13 +896,28 @@ static uint32_t future_failure_depth(void)
 }
 
 /* Not from here: any code may run now, and the garbage collector may have been started by another request. */
-static void future_failure_spawn(const zend_future_t *future, const future_failure_t failure)
+static void future_failure_spawn(const zend_future_t *future, future_failure_t failure)
 {
+	if (UNEXPECTED(false == async_can_report_exception())) {
+		return;
+	}
+
+	if (failure.exception != NULL) {
+		GC_ADDREF(failure.exception);
+	} else {
+		ZEND_ASYNC_EVENT_ADD_REF(&failure.future->event);
+	}
+
 	async_exception_stash_t stash;
 	async_exception_stash(&stash);
 
-	zend_coroutine_t *coroutine =
-			async_spawn_exception_coroutine(async_scope_weak_resolve(*future_scope(future)), ZEND_COROUTINE_NORMAL);
+	/* No coroutine starts any more. The output handlers may still run after the end of the coroutines. */
+	zend_coroutine_t *coroutine = NULL;
+
+	if (EXPECTED(false == future_failure_is_after_fatal_error() && false == ZEND_ASYNC_IS_OFF)) {
+		coroutine = async_spawn_exception_coroutine(
+				async_scope_weak_resolve(*future_scope(future)), ZEND_COROUTINE_NORMAL);
+	}
 
 	if (EXPECTED(coroutine != NULL)) {
 		future_failure_t *data = emalloc(sizeof(future_failure_t));
@@ -867,14 +927,18 @@ static void future_failure_spawn(const zend_future_t *future, const future_failu
 		coroutine->internal_entry = future_failure_coroutine_entry;
 		coroutine->extended_data = data;
 		coroutine->extended_dispose = future_failure_coroutine_dispose;
-
-		if (failure.exception != NULL) {
-			GC_ADDREF(failure.exception);
-		} else {
-			ZEND_ASYNC_EVENT_ADD_REF(&failure.future->event);
+		/* An exit() that comes before it starts does not cancel it. */
+		((async_coroutine_t *) coroutine)->runs_finally_handlers = true;
+	} else {
+		if (EG(exception) != NULL) {
+			zend_clear_exception();
 		}
-	} else if (EG(exception) != NULL) {
-		zend_clear_exception();
+
+		zend_object *exception = future_failure_take(&failure);
+
+		if (exception != NULL) {
+			async_report_unobserved_exception(exception, true);
+		}
 	}
 
 	async_exception_unstash(&stash);
@@ -883,13 +947,7 @@ static void future_failure_spawn(const zend_future_t *future, const future_failu
 /** Throws an exception that nobody can take any more into the scope of the Future. */
 static void future_failure_throw(const zend_future_t *future, zend_object *exception)
 {
-	if (UNEXPECTED(ZEND_ASYNC_IS_OFF && false == future_failure_is_too_late())) {
-		/* The script and its coroutines are over, an output handler may still run. */
-		GC_ADDREF(exception);
-		async_report_unobserved_exception(exception, true);
-	} else if (false == future_failure_is_too_late()) {
-		future_failure_spawn(future, (future_failure_t) { .exception = exception });
-	}
+	future_failure_spawn(future, (future_failure_t) { .exception = exception });
 }
 
 /**
@@ -905,7 +963,7 @@ static void future_failure_save(zend_future_t *future)
 
 void async_future_deliver_failure(zend_future_t *future)
 {
-	if (future_failure_is_untaken(future) && false == future_failure_is_too_late()) {
+	if (future_failure_is_untaken(future)) {
 		future_failure_spawn(future, (future_failure_t) { .future = future });
 	}
 }
@@ -1273,7 +1331,7 @@ static void future_event_add_gc(
 	 * the event throws it when it goes, or the end of the request does. */
 	if (future->exception != NULL
 		&& (0 == (OBJ_FLAGS(object) & IS_OBJ_DESTRUCTOR_CALLED) || false == future_failure_is_untaken(future)
-			|| future_failure_is_too_late())) {
+			|| false == async_can_report_exception())) {
 		zend_get_gc_buffer_add_obj(gc_buffer, future->exception);
 	}
 

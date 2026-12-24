@@ -97,6 +97,8 @@ HashTable unobserved_exceptions;
 uint32_t background_coroutines;
 /* exit() was called in this thread: the graceful shutdown that follows is its doing. */
 bool exit_called;
+/* A fatal error or an uncaught exception was reported: the script is over. */
+bool fatal_error;
 /* The transfer structure is used to return to the main execution context. */
 zend_fiber_transfer *main_transfer;
 /* The main flow stack */

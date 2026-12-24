@@ -58,12 +58,22 @@ run('kept by two', $handler . '$f = Future::failed(new RuntimeException("one"));
 run('a handler that fails', 'set_exception_handler(static fn() => throw new LogicException("handler")); $f = Future::failed(new RuntimeException("lost")); echo "end\n";');
 run('a handler that always drops one more', 'set_exception_handler(static function ($e): void { echo "handler: ", $e->getMessage(), "\n"; Future::failed(new RuntimeException("more")); }); $f = Future::failed(new RuntimeException("lost")); echo "end\n";');
 
-echo "The first end of the script stays\n";
-run('exit()', '$f = Future::failed(new RuntimeException("lost")); exit(3);');
-run('exit() with a scheduler', 'suspend(); $f = Future::failed(new RuntimeException("lost")); exit(3);');
-run('exit() when it was dropped', 'suspend(); Future::failed(new RuntimeException("lost")); exit(3);');
-run('fatal error', '$f = Future::failed(new RuntimeException("lost")); eval("interface A {} class B extends A {}");');
+run('a handler that always drops one more, after exit()', 'set_exception_handler(static function ($e): void { echo "handler: ", $e->getMessage(), "\n"; Future::failed(new RuntimeException("more")); }); suspend(); Future::failed(new RuntimeException("lost")); exit(3);');
+
+echo "After exit()\n";
+run('kept', '$f = Future::failed(new RuntimeException("lost")); exit(3);');
+run('kept, with a scheduler', 'suspend(); $f = Future::failed(new RuntimeException("lost")); exit(3);');
+run('dropped before', 'suspend(); Future::failed(new RuntimeException("lost")); exit(3);');
+run('with a handler', $handler . 'suspend(); $f = Future::failed(new RuntimeException("kept")); Future::failed(new RuntimeException("dropped")); exit(3);');
+run('with a handler of the scope', '$s = new Scope(); $s->setExceptionHandler(static function ($scope, $coroutine, $e): void { suspend(); echo "scope: ", $e->getMessage(), "\n"; }); $s->spawn(static fn() => Future::failed(new RuntimeException("dropped"))); suspend(); exit(3);');
+
+echo "After a fatal error: no handler, no code of the script\n";
+$code = $handler . 'set_error_handler(static function (): bool { echo "error handler\n"; return true; });'
+    . 'class Talking extends RuntimeException { public function __toString(): string { echo "to string\n"; return "talk"; } }';
+run('fatal error', $code . '$f = Future::failed(new Talking("lost")); eval("interface A {} class B extends A {}");');
+run('dropped before', $code . 'suspend(); Future::failed(new RuntimeException("lost")); eval("interface A {} class B extends A {}");');
 run('uncaught exception', '$f = Future::failed(new RuntimeException("lost")); throw new LogicException("first");');
+run('uncaught exception, with a scheduler', 'suspend(); $f = Future::failed(new RuntimeException("lost")); Holder::$static = Future::failed(new RuntimeException("static")); throw new LogicException("first");');
 
 ?>
 --CLEAN--
@@ -85,9 +95,15 @@ after the script: end | handler: RuntimeException lost, status 0
 kept by two: end | handler: RuntimeException one | handler: RuntimeException two, status 0
 a handler that fails: end | Fatal error: Uncaught LogicException: handler, status 255
 a handler that always drops one more: end | handler: lost | handler: more | handler: more | Fatal error: Uncaught RuntimeException: more, status 255
-The first end of the script stays
-exit(): , status 3
-exit() with a scheduler: , status 3
-exit() when it was dropped: , status 3
-fatal error: Fatal error: Class B cannot extend interface A, status 255
-uncaught exception: Fatal error: Uncaught LogicException: first, status 255
+a handler that always drops one more, after exit(): handler: lost | handler: more | handler: more | Fatal error: Uncaught RuntimeException: more, status 255
+After exit()
+kept: Fatal error: Uncaught RuntimeException: lost, status 255
+kept, with a scheduler: Fatal error: Uncaught RuntimeException: lost, status 255
+dropped before: Fatal error: Uncaught RuntimeException: lost, status 255
+with a handler: handler: RuntimeException dropped | handler: RuntimeException kept, status 3
+with a handler of the scope: scope: dropped, status 3
+After a fatal error: no handler, no code of the script
+fatal error: Fatal error: Class B cannot extend interface A | Warning: Uncaught Talking: lost, status 255
+dropped before: Fatal error: Class B cannot extend interface A | Warning: Uncaught RuntimeException: lost, status 255
+uncaught exception: Fatal error: Uncaught LogicException: first | Warning: Uncaught RuntimeException: lost, status 255
+uncaught exception, with a scheduler: Fatal error: Uncaught LogicException: first | Warning: Uncaught RuntimeException: lost | Warning: Uncaught RuntimeException: static, status 255
