@@ -15,6 +15,7 @@
 */
 
 #include "task_group.h"
+#include "release.h"
 #include "task_group_arginfo.h"
 #include "task_set_arginfo.h"
 #include "exceptions.h"
@@ -1431,8 +1432,8 @@ done:
 	/* Check terminal state */
 	task_group_try_complete(group);
 
-	/* Release group reference (added in spawn_coroutine) */
-	OBJ_RELEASE(&group->std);
+	/* Release group reference (added in spawn_coroutine). The task has finished, and destructors of the results may wait. */
+	async_release_object(&group->std, NULL);
 }
 
 ///////////////////////////////////////////////////////////
