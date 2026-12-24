@@ -147,6 +147,7 @@ static zend_always_inline bool async_coroutine_is_told_to_end(const zend_corouti
 			&& (false == ZEND_COROUTINE_IS_ZOMBIE(coroutine) || ((const async_coroutine_t *) coroutine)->cancellation_thrown);
 }
 
+bool async_event_is_coroutine(const zend_async_event_t *event);
 bool async_coroutine_resume(zend_coroutine_t *coroutine, zend_object *error, const bool transfer_error);
 bool async_coroutine_cancel(zend_coroutine_t *zend_coroutine,
 							zend_object *error,

@@ -19,6 +19,7 @@
 # include <time.h>   /* clock_gettime(CLOCK_MONOTONIC_COARSE) for cheap main-loop reactor throttle */
 #endif
 
+#include "class_load.h"
 #include "coroutine.h"
 #include "internal/zval_circular_buffer.h"
 #include "scheduler.h"
@@ -942,6 +943,10 @@ static void cancel_zombies(void)
 
 static bool resolve_deadlocks(void)
 {
+	if (UNEXPECTED(async_class_load_break_deadlock())) {
+		return false;
+	}
+
 	/* Channel-level resolution: close soft-timer channels in potential-deadlock
 	 * state so blocked coroutines surface ChannelException(DEADLOCK). If any
 	 * channel was closed, return — wakes will land in the queue and the next
@@ -2218,6 +2223,8 @@ bool async_scheduler_coroutine_suspend(void)
 	}
 
 	zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
+	/* In any coroutine */
+	const bool is_class_loading = ASYNC_G(class_loads) != NULL;
 
 	/* An allocation past memory_limit succeeds, and its error waits for the next check of the VM. The
 	 * coroutine that made it ends here: were it to wait, it would keep that memory, the coroutines could
@@ -2264,6 +2271,11 @@ bool async_scheduler_coroutine_suspend(void)
 
 		*in_scheduler_context = true;
 		start_waker_events(waker);
+
+		if (UNEXPECTED(is_class_loading && zend_hash_num_elements(&ASYNC_G(class_waits)) != 0)) {
+			async_class_load_break_cycles(coroutine);
+		}
+
 		*in_scheduler_context = prev_in_scheduler_context;
 
 		// Fast return path without placing the coroutine in the queue.
@@ -2307,7 +2319,17 @@ bool async_scheduler_coroutine_suspend(void)
 		delayed_oom_park(&parked_oom);
 	}
 
+	async_class_linking_t linking;
+
+	if (UNEXPECTED(is_class_loading)) {
+		async_class_linking_park(&linking);
+	}
+
 	const bool is_bailout = scheduler_next_tick();
+
+	if (UNEXPECTED(is_class_loading)) {
+		async_class_linking_unpark(&linking);
+	}
 
 	if (UNEXPECTED(is_oom_parked)) {
 		delayed_oom_unpark(&parked_oom);

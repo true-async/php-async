@@ -122,6 +122,8 @@ void async_register_scope_ce(void);
 /* Check if coroutine belongs to this scope or any of its child scopes */
 bool async_scope_contains_coroutine(async_scope_t *scope, zend_coroutine_t *coroutine, uint32_t depth);
 
+bool async_event_is_scope(const zend_async_event_t *event);
+
 /* C core of Scope::awaitAfterCancellation (see scope.c). */
 void async_scope_await_after_cancellation(
 		zend_async_scope_t *scope, zend_coroutine_t *awaiter,

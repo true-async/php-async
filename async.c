@@ -23,6 +23,7 @@
 
 #include "php_async.h"
 #include "ext/standard/info.h"
+#include "class_load.h"
 #include "scheduler.h"
 #include "internal/circular_buffer.h"
 #include "Zend/zend_fibers.h"
@@ -1885,6 +1886,7 @@ ZEND_MINIT_FUNCTION(async)
 
 	async_scheduler_startup();
 	async_api_register();
+	async_class_load_startup();
 	async_pool_api_register();
 	async_libuv_reactor_register();
 	zend_async_fork_register(async_before_fork, libuv_after_fork_child);
@@ -1939,7 +1941,8 @@ PHP_RINIT_FUNCTION(async) /* {{{ */
 	ASYNC_G(exit_called) = false;
 	ASYNC_G(fatal_error) = false;
 	zend_hash_init(&ASYNC_G(deadlock_channels), 8, NULL, NULL, 0);
-	zend_hash_init(&ASYNC_G(thread_class_loads), 8, NULL, NULL, 0);
+	ASYNC_G(class_loads) = NULL;
+	zend_hash_init(&ASYNC_G(class_waits), 8, NULL, NULL, 0);
 	zend_hash_init(&ASYNC_G(thread_channels), 8, NULL, NULL, 0);
 	ASYNC_G(thread_channels_sweep_at) = THREAD_CHANNELS_SWEEP_MIN;
 	/* A bailout may have left it set */

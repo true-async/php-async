@@ -117,6 +117,9 @@ extern zend_class_entry *async_ce_task_set;
 #define ASYNC_TASK_GROUP_FROM_EVENT(ev) ((async_task_group_t *) (ev))
 
 /* API */
+/* Calls `visit` for each running coroutine of the group that the event belongs to: the group itself, or what its race(),
+ * any(), all() or an iteration waits for. None for another event. */
+void async_task_group_each_running(const zend_async_event_t *event, void (*visit)(const zend_coroutine_t *, void *), void *arg);
 /* iterate() has taken the item and ends before its callback got it: the error of the task is not handled. */
 void async_task_group_iterator_item_dropped(const zend_object_iterator *iterator, const zval *item);
 zend_async_group_t *async_new_group(uint32_t concurrency, uint32_t queue_limit, zend_object *scope);
