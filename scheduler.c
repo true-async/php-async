@@ -2397,15 +2397,13 @@ bool async_scheduler_coroutine_suspend(void)
 
 	const bool is_bailout = scheduler_next_tick();
 
-	/* A bailout does not return to the calls. */
-	if (EXPECTED(false == is_bailout)) {
-		if (UNEXPECTED(call_marks != NULL)) {
-			zend_call_marks_unpark(call_marks);
-		}
+	if (UNEXPECTED(call_marks != NULL)) {
+		zend_call_marks_unpark(call_marks);
+	}
 
-		if (UNEXPECTED(is_serialize_parked)) {
-			serialize_state_unpark(&serialize_state);
-		}
+	/* A bailout does not return to the call. That of the marks takes them off itself. */
+	if (UNEXPECTED(is_serialize_parked) && false == is_bailout) {
+		serialize_state_unpark(&serialize_state);
 	}
 
 	if (UNEXPECTED(is_class_loading)) {
