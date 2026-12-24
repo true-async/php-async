@@ -132,7 +132,7 @@ typedef struct
 {
 	zend_async_event_callback_t base;
 	async_future_t *future_obj;
-	async_scope_weak_t *scope;   /* Scope captured at map()/catch()/finally() call time */
+	async_scope_weak_t *scope;   /* Scope captured at map()/catch()/finally() call time, NULL before the scheduler has started */
 } async_future_callback_t;
 
 /**
@@ -2012,10 +2012,7 @@ static void async_future_callback_handler(zend_async_event_t *event,
 													  &new_iterator->it,
 													  NULL,
 													  future_mappers_handler,
-													  /* map() before the scheduler has started: the main scope */
-													  future_callback->scope != NULL
-															  ? async_scope_weak_resolve(future_callback->scope)
-															  : ZEND_ASYNC_MAIN_SCOPE,
+													  async_scope_weak_resolve(future_callback->scope),
 													  0,                     /* concurrency: default */
 													  ZEND_COROUTINE_NORMAL, /* priority: default */
 													  0                      /* iterator size: default */

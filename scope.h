@@ -159,7 +159,8 @@ void async_scope_weak_release(async_scope_weak_t *weak);
 
 /* The scope itself, or, when it is gone or being disposed, a new one in its place: a child of the nearest
  * scope around it that is left, else of the main scope, else a scope without a parent. A new one goes with
- * its last coroutine; a caller that puts none there disposes it. NULL if it cannot be created. */
+ * its last coroutine; a caller that puts none there disposes it. NULL if it cannot be created.
+ * Without a reference, taken before the first use of the scheduler, it is the main scope. */
 zend_async_scope_t *async_scope_weak_resolve(const async_scope_weak_t *weak);
 
 /* Record a request to close the scope: every coroutine now in its tree gets scope_closed.
