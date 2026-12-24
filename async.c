@@ -21,6 +21,7 @@
 #include <config.h>
 #endif
 
+#include "once.h"
 #include "php_async.h"
 #include "ext/standard/info.h"
 #include "class_load.h"
@@ -1886,6 +1887,7 @@ ZEND_MINIT_FUNCTION(async)
 
 	async_scheduler_startup();
 	async_api_register();
+	async_once_startup();
 	async_class_load_startup();
 	async_pool_api_register();
 	async_libuv_reactor_register();
@@ -1942,7 +1944,7 @@ PHP_RINIT_FUNCTION(async) /* {{{ */
 	ASYNC_G(fatal_error) = false;
 	zend_hash_init(&ASYNC_G(deadlock_channels), 8, NULL, NULL, 0);
 	ASYNC_G(class_loads) = NULL;
-	zend_hash_init(&ASYNC_G(class_waits), 8, NULL, NULL, 0);
+	zend_hash_init(&ASYNC_G(once_waits), 8, NULL, NULL, 0);
 	zend_hash_init(&ASYNC_G(thread_channels), 8, NULL, NULL, 0);
 	ASYNC_G(thread_channels_sweep_at) = THREAD_CHANNELS_SWEEP_MIN;
 	/* A bailout may have left it set */

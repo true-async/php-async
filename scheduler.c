@@ -22,6 +22,7 @@
 #include "class_load.h"
 #include "coroutine.h"
 #include "internal/zval_circular_buffer.h"
+#include "once.h"
 #include "scheduler.h"
 #include "php_async.h"
 #include "exceptions.h"
@@ -945,7 +946,7 @@ static void cancel_zombies(void)
 
 static bool resolve_deadlocks(void)
 {
-	if (UNEXPECTED(async_class_load_break_deadlock())) {
+	if (UNEXPECTED(async_once_break_deadlock())) {
 		return false;
 	}
 
@@ -2328,8 +2329,8 @@ bool async_scheduler_coroutine_suspend(void)
 		*in_scheduler_context = true;
 		start_waker_events(waker);
 
-		if (UNEXPECTED(is_class_loading && zend_hash_num_elements(&ASYNC_G(class_waits)) != 0)) {
-			async_class_load_break_cycles(coroutine);
+		if (UNEXPECTED(zend_hash_num_elements(&ASYNC_G(once_waits)) != 0)) {
+			async_once_break_cycles(coroutine);
 		}
 
 		*in_scheduler_context = prev_in_scheduler_context;
