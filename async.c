@@ -41,6 +41,7 @@
 #include "async_API.h"
 #include "cpu_info.h"
 #include "zend_enum.h"
+#include "zend_observer.h"
 #include "async_arginfo.h"
 #include "zend_interfaces.h"
 #include "libuv_reactor.h"
@@ -1847,9 +1848,19 @@ static bool async_before_fork(void)
 }
 /* }}} */
 
+/* Only of errors that end the script whatever its error handler says. An uncaught exception is one, and leaves no other
+ * trace. */
+static void async_error_observer(int type, zend_string *filename, uint32_t lineno, zend_string *message)
+{
+	if (type & (E_ERROR | E_PARSE | E_CORE_ERROR | E_COMPILE_ERROR)) {
+		ASYNC_G(fatal_error) = true;
+	}
+}
+
 ZEND_MINIT_FUNCTION(async)
 {
 	REGISTER_INI_ENTRIES();
+	zend_observer_error_register(async_error_observer);
 	async_register_awaitable_ce();
 	async_register_timeout_ce();
 	async_register_scope_ce();
@@ -1926,10 +1937,10 @@ PHP_RINIT_FUNCTION(async) /* {{{ */
 	ASYNC_G(background_coroutines) = 0;
 	ASYNC_G(orphan_cancelled_count) = 0;
 	ASYNC_G(exit_called) = false;
+	ASYNC_G(fatal_error) = false;
 	zend_hash_init(&ASYNC_G(deadlock_channels), 8, NULL, NULL, 0);
 	zend_hash_init(&ASYNC_G(thread_channels), 8, NULL, NULL, 0);
 	ASYNC_G(thread_channels_sweep_at) = THREAD_CHANNELS_SWEEP_MIN;
-	zend_hash_init(&ASYNC_G(future_messages), 8, NULL, ZVAL_PTR_DTOR, 0);
 	/* A bailout may have left it set */
 	ASYNC_G(destroying_channels) = false;
 

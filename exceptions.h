@@ -57,6 +57,12 @@ zend_string *async_exception_get_message(zend_object *exception);
 /* The exception when it is a cancellation, the first one of a CompositeException made of nothing else, or NULL. */
 zend_object *async_find_only_cancellation(zend_object *exception);
 bool async_spawn_and_throw(zend_object *exception, zend_async_scope_t *scope, int32_t priority);
+/* A coroutine whose only work is to throw an exception into the scope, or into a new child of one that starts no
+ * coroutines any more. The caller sets the entry, the data and the dispose function. NULL when it cannot start. */
+zend_coroutine_t *async_spawn_exception_coroutine(zend_async_scope_t *scope, int32_t priority);
+/* The dispose function for such a coroutine: throws the exception in `extended_data`, which it owns, although the
+ * coroutine was cancelled before it started. */
+void async_exception_coroutine_dispose(zend_coroutine_t *coroutine);
 void async_apply_exception_to_context(zend_object *exception);
 zend_object *async_extract_exception(void);
 PHP_ASYNC_API void async_rethrow_exception(zend_object *exception);
