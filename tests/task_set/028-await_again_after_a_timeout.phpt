@@ -4,6 +4,7 @@ TaskSet: a task that failed between two await() calls on one Future is given onc
 <?php
 
 use Async\OperationCanceledException;
+use Async\Scope;
 use Async\TaskSet;
 use function Async\await;
 use function Async\delay;
@@ -40,7 +41,11 @@ await(spawn(static function (): void {
 }));
 
 /* Nobody comes back: the Future tells. */
-await(spawn(static function (): void {
+$scope = new Scope();
+$scope->setExceptionHandler(static function ($scope, $coroutine, Throwable $e): void {
+    echo 'scope: ', $e::class, ', ', $e->getMessage(), "\n";
+});
+await($scope->spawn(static function (): void {
     $set = new TaskSet();
     $set->spawn(static function (): void {
         delay(5);
@@ -55,11 +60,12 @@ await(spawn(static function (): void {
 
     delay(10);
 }));
+delay(1);
 
 echo "end\n";
 
 ?>
---EXPECTF--
+--EXPECT--
 joinNext: not yet
   caught: RuntimeException
   left: 0
@@ -68,6 +74,5 @@ joinAll: not yet
   caught: Async\CompositeException
   left: 0
   job 2
-
-Warning: Unhandled exception in Future: job 3 failed; use catch() or ignore() to handle. Created at %s:%d in %s on line %d
+scope: RuntimeException, job 3 failed
 end

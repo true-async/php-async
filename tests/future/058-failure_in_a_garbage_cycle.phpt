@@ -37,9 +37,14 @@ function pay(Order $order): never
     throw new RuntimeException("payment {$order->id} refused");
 }
 
-function start(int $id): void
+function start(int $id, ?WeakMap $orders = null): void
 {
     $order = new Order($id);
+
+    if ($orders !== null) {
+        $orders[$order] = true;
+    }
+
     $order->job = Future::completed(1)->map(static fn() => pay($order));
     settle();
 }
@@ -75,9 +80,10 @@ echo implode("\n", $reported), "\n";
 echo "A thousand of them\n";
 $reported = [];
 Order::$destroyed = 0;
-await($scope->spawn(static function (): void {
+$orders = new WeakMap();
+await($scope->spawn(static function () use ($orders): void {
     for ($i = 1; $i <= 1000; $i++) {
-        start($i);
+        start($i, $orders);
 
         if ($i % 100 === 0) {
             gc_collect_cycles();
@@ -91,7 +97,8 @@ echo 'reported: ', count(array_unique($reported)), ' of ', count($reported), "\n
 $reported = [];
 gc_collect_cycles();
 settle();
-echo 'destroyed: ', Order::$destroyed, "\n";
+// A destructor runs before anything is freed: only the map tells that the orders are gone.
+echo 'destroyed: ', Order::$destroyed, ', left: ', count($orders), "\n";
 
 echo "Taken by a destructor that the collector calls\n";
 
@@ -137,7 +144,7 @@ payment 1 refused by pay() for 1
 payment 2 refused by pay() for 2
 A thousand of them
 reported: 1000 of 1000
-destroyed: 1000
+destroyed: 1000, left: 0
 Taken by a destructor that the collector calls
 destructor: payment 3 refused
 reported: 0
