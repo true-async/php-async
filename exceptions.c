@@ -99,7 +99,7 @@ PHP_ASYNC_API zend_object *async_new_exception(zend_class_entry *exception_ce, c
 	ZEND_ASSERT(instanceof_function(exception_ce, zend_ce_throwable) && "Exceptions must implement Throwable");
 
 	/* A cancellation lives as long as the coroutine it ended. Arguments in its trace would keep what the coroutine was
-	 * given until then, and a destructor that runs with the coroutine object cannot wait. */
+	 * given until then, and their destructors would run that late. */
 	const bool ignore_args = EG(exception_ignore_args);
 
 	if (instanceof_function(exception_ce, async_ce_cancellation_exception)) {

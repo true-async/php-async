@@ -884,7 +884,23 @@ static void thread_pool_worker_handler(zend_async_thread_event_t *event, void *c
 				async_future_shared_state_complete(state, &null_result);
 			}
 
+			/* The task's value goes here, after the waker: a destructor that waits needs that one. */
+			zval body_result;
+			ZVAL_UNDEF(&body_result);
+
+			if (worker_coro->waker != NULL) {
+				ZVAL_COPY_VALUE(&body_result, &worker_coro->waker->result);
+				ZVAL_UNDEF(&worker_coro->waker->result);
+			}
+
 			zend_async_waker_clean(worker_coro);
+			zval_ptr_dtor(&body_result);
+
+			/* The task has its outcome already. */
+			if (UNEXPECTED(EG(exception))) {
+				zend_exception_error(EG(exception), E_WARNING);
+				zend_clear_exception();
+			}
 
 			/* Cancel + await un-awaited children before freeing the snapshot
 			 * arena that backs their op_arrays. */
