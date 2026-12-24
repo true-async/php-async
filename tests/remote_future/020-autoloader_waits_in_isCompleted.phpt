@@ -27,18 +27,35 @@ suspend();
 $state = new FutureState();
 $future = new Future($state);
 $code = ANSWER;
-$thread = spawn_thread(static function () use ($state, $code): void {
+// Directories say what has happened: one call makes them. Whoever waits for one lets no event loop run, so that
+// isCompleted() finds the value and not the event loop.
+$asked = __FILE__ . '.asked.tmp';
+$settled = __FILE__ . '.settled.tmp';
+$wait = <<<'PHP'
+    $end = hrtime(true) + 60_000_000_000;
+
+    while (!is_dir($directory)) {
+        clearstatcache();
+
+        if (hrtime(true) > $end) {
+            echo 'nobody made ', basename($directory), " in 60 seconds\n";
+            exit(1);
+        }
+    }
+
+    rmdir($directory);
+    PHP;
+$thread = spawn_thread(static function () use ($state, $code, $asked, $settled, $wait): void {
     eval($code);
-    // The main script is busy by then, so that isCompleted() finds the value and not the event loop.
-    usleep(30000);
+    $directory = $asked;
+    eval($wait);
     $state->complete([new Answer('hello'), new Answer('world')]);
+    mkdir($settled);
 });
 suspend();
-$end = hrtime(true) + 100_000_000;
-
-while (hrtime(true) < $end) {
-    // usleep() would let the event loop run.
-}
+mkdir($asked);
+$directory = $settled;
+eval($wait);
 
 while (!$future->isCompleted()) {
     suspend();

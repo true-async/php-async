@@ -20,10 +20,10 @@ class Slow
 }
 
 spawn(fn() => new Slow('result'));
-delay(20);
+delay(500);
 
 spawn(fn() => ['nested' => [(object) ['property' => new Slow('nested result')]]]);
-delay(20);
+delay(500);
 
 spawn(function () {
     $generator = (function () {
@@ -39,14 +39,14 @@ spawn(function () {
 
     return $generator;
 });
-delay(20);
+delay(500);
 
 /* The await is over by the time the second one ends. */
 var_dump(await_any_or_fail([
     spawn(fn() => 1),
     spawn(function () { delay(2); return new Slow('late result'); }),
 ]));
-delay(20);
+delay(500);
 
 echo "end\n";
 

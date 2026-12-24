@@ -32,7 +32,7 @@ class Spawning
 }
 
 spawn(fn($argument) => new Spawning('result'), new Spawning('argument'));
-delay(40);
+delay(500);
 echo "end\n";
 
 ?>

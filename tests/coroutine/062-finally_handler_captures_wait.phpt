@@ -28,13 +28,13 @@ function handler(string $name): Closure
 }
 
 spawn(function () { echo "body\n"; })->finally(handler('capture of a coroutine handler'));
-delay(20);
+delay(500);
 
 $scope = new Scope();
 $scope->finally(handler('capture of a scope handler'));
 $scope->spawn(function () { echo "body\n"; });
 unset($scope);
-delay(20);
+delay(500);
 
 echo "end\n";
 

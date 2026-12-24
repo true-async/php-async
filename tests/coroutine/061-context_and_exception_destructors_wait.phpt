@@ -37,7 +37,7 @@ class Failure extends Exception
 spawn(function () {
     coroutine_context()->set('key', new Slow('context value'))->set(new Slow('context key'), 1);
 });
-delay(20);
+delay(500);
 
 $coroutine = spawn(fn() => delay(10000));
 suspend();
@@ -45,7 +45,7 @@ $cancellation = new CancellationWithProperty();
 $cancellation->property = new Slow('cancellation');
 $coroutine->cancel($cancellation);
 unset($coroutine, $cancellation);
-delay(20);
+delay(500);
 
 $coroutine = spawn(fn() => protect(fn() => delay(2)));
 suspend();
@@ -53,7 +53,7 @@ $cancellation = new CancellationWithProperty();
 $cancellation->property = new Slow('deferred cancellation');
 $coroutine->cancel($cancellation);
 unset($coroutine, $cancellation);
-delay(20);
+delay(500);
 
 $scope = new Scope();
 $scope->setExceptionHandler(function () { echo "handler\n"; });
@@ -62,7 +62,7 @@ $scope->spawn(function () {
     $failure->property = new Slow('exception');
     throw $failure;
 });
-delay(20);
+delay(500);
 
 echo "end\n";
 

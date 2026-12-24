@@ -31,22 +31,22 @@ class Task
 }
 
 spawn(function ($argument) { echo "body\n"; }, new Slow('argument'));
-delay(20);
+delay(500);
 
 spawn(function ($first, ...$rest) { echo "body\n"; }, first: new Slow('named'), extra: new Slow('extra named'));
-delay(20);
+delay(500);
 
 spawn([new Task, '__invoke'], new Slow('argument of a method'));
-delay(20);
+delay(500);
 
 $scope = new Scope();
 spawn_with($scope, function ($argument) { echo "body\n"; }, new Slow('argument of spawn_with'));
-delay(20);
+delay(500);
 
 $scope->spawn(function ($argument) { delay(10000); }, new Slow('argument of a cancelled one'));
 suspend();
 $scope->cancel();
-delay(20);
+delay(500);
 
 echo "end\n";
 

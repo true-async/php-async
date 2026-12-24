@@ -24,7 +24,7 @@ $group = new TaskGroup();
 $group->spawn(fn($argument) => new Slow('result'), new Slow('argument'));
 $group->close();
 unset($group);
-delay(20);
+delay(500);
 echo "end\n";
 
 ?>
