@@ -183,22 +183,48 @@ void async_thread_transfer_exception(zval *dst, zend_object *exception);
 /**
  * Load what async_thread_transfer_exception() made. Never leaves an exception pending: one that
  * cannot be loaded comes back as a ThreadTransferException. The caller owns the reference.
- *
- * An autoloader may wait, and the coroutine be cancelled meanwhile. *cancellation is then set to that
- * cancellation, with a reference, for the caller to throw. NULL for a caller outside a coroutine.
+ * For `exit_token` see async_thread_take_load_error().
  */
-zend_object *async_thread_load_exception(zval *src, zend_object **cancellation);
+zend_object *async_thread_load_exception(zval *src, zend_object **exit_token);
 
 /**
- * The pending exception of a failed async_thread_load_zval(), wrapped in a ThreadTransferException
- * and taken out of EG(exception); NULL when there is none. The caller owns the reference.
- * For `cancellation` see async_thread_load_exception().
+ * What those who wait for a value get when async_thread_load_zval() has left an exception: that one,
+ * wrapped in a ThreadTransferException; the cancellation of the coroutine that loads; or a new
+ * cancellation when the autoloader called exit(). NULL when there is no exception, and EG(exception)
+ * is empty afterwards. The caller owns the reference.
+ *
+ * @param exit_token Set in the case of exit() to what unwinds the coroutine, with a reference. The
+ *                   caller throws it with async_rethrow_exception() when the value is settled. Else untouched.
  */
-zend_object *async_thread_take_load_error(const char *message, zend_object **cancellation);
+zend_object *async_thread_take_load_error(const char *message, zend_object **exit_token);
+
+/**
+ * Whether async_thread_load_zval() may run code of the script for this value, and so wait: it has a
+ * class that is not known here and that an autoloader may load. Marks what it has looked at, so that
+ * only the thread that will load the value may ask, and once.
+ */
+bool async_thread_load_may_run_code(const zval *src);
+
+/* async_thread_load_may_run_code() for async_thread_load_result() */
+bool async_thread_result_may_run_code(const zend_async_thread_event_t *event);
+
+typedef void (*async_thread_load_fn)(void *target);
+
+/**
+ * Loads a value in a coroutine of its own, for a caller that cannot wait, such as a callback of the event loop.
+ *
+ * @param settle  Loads the value and tells those who wait. May leave an exit() pending. Not called after a fatal
+ *                error. Called outside of a coroutine, where waiting fails, when the coroutine is cancelled before
+ *                it starts.
+ * @param release Called once in the end, in any case
+ * @return NULL when no coroutine can be started; nothing is called then, and no exception is left
+ */
+zend_coroutine_t *async_thread_spawn_load(async_thread_load_fn settle, async_thread_load_fn release, void *target);
 
 /**
  * Load a persistent zval into the current thread's emalloc heap.
  * Creates proper refcounted copies owned by the calling thread.
+ * May call an autoloader; where that may not wait, see async_thread_spawn_load().
  */
 void async_thread_load_zval(zval *dst, const zval *src);
 

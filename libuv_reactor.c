@@ -22,6 +22,7 @@
 #include "exceptions.h"
 #include "php_async.h"
 #include "php_main.h"
+#include "scheduler.h"
 #include "thread.h"
 #include "thread_pool.h"
 #include "zend_common.h"
@@ -2501,10 +2502,11 @@ zend_async_process_event_t *libuv_new_process_event(zend_process_t process_handl
 /// Thread API
 /////////////////////////////////////////////////////////////////////////////////
 
-/* {{{ libuv_thread_notify_cb - called on parent loop when child thread finishes */
-static void libuv_thread_notify_cb(uv_async_t *handle)
+/* Loads what the thread has left and tells those who wait. Leaves an exit() of an autoloader pending. */
+static void libuv_thread_settle(void *target)
 {
-	async_thread_event_t *thread = handle->data;
+	async_thread_event_t *thread = target;
+	zend_object *exit_token = NULL;
 
 	/* Load persistent result/exception into parent thread's emalloc */
 	ZEND_ASYNC_THREAD_LOAD_RESULT(&thread->event);
@@ -2514,7 +2516,11 @@ static void libuv_thread_notify_cb(uv_async_t *handle)
 		GC_ADDREF(exception);
 		zend_clear_exception();
 
-		if (thread->event.exception != NULL) {
+		if (zend_is_unwind_exit(exception) || zend_is_graceful_exit(exception)) {
+			exit_token = exception;
+			/* The script ends: the cancellation in its place is no failure for the owner of the handle. */
+			ZEND_THREAD_SET_EXCEPTION_CONSUMED(&thread->event);
+		} else if (thread->event.exception != NULL) {
 			zend_exception_set_previous(thread->event.exception, exception);
 		} else {
 			thread->event.exception = exception;
@@ -2523,13 +2529,52 @@ static void libuv_thread_notify_cb(uv_async_t *handle)
 
 	/* Set CLOSED AFTER stop(): the stop prologue short-circuits on a closed
 	 * event and would skip the disarm (unref + uncount). */
+	const bool was_in_scheduler_context = async_scheduler_notify_begin();
 	ZEND_ASYNC_CALLBACKS_NOTIFY(&thread->event.base, &thread->event.result, thread->event.exception);
+	async_scheduler_notify_end(was_in_scheduler_context);
 	thread->event.base.stop(&thread->event.base);
 	ZEND_ASYNC_EVENT_SET_CLOSED(&thread->event.base);
 
 	if (ZEND_ASYNC_EVENT_IS_EXCEPTION_HANDLED(&thread->event.base)) {
 		ZEND_THREAD_SET_EXCEPTION_CONSUMED(&thread->event);
 	}
+
+	if (UNEXPECTED(exit_token != NULL)) {
+		async_rethrow_exception(exit_token);
+	}
+}
+
+static void libuv_thread_release(void *target)
+{
+	zend_async_event_t *event = target;
+	ZEND_ASYNC_EVENT_RELEASE(event);
+}
+
+/* {{{ libuv_thread_notify_cb - called on parent loop when child thread finishes */
+static void libuv_thread_notify_cb(uv_async_t *handle)
+{
+	async_thread_event_t *thread = handle->data;
+	zend_async_event_t *event = &thread->event.base;
+
+	if (async_thread_result_may_run_code(&thread->event)) {
+		ZEND_ASYNC_EVENT_ADD_REF(event);
+
+		if (EXPECTED(async_thread_spawn_load(libuv_thread_settle, libuv_thread_release, thread) != NULL)) {
+			/* The event loop has done its part. Left armed, the event would keep it waiting when the autoloader
+			 * waits for this very thread. */
+			if (event->loop_ref_count > 0) {
+				event->loop_ref_count = 1;
+				event->stop(event);
+			}
+
+			event->flags |= ASYNC_THREAD_F_LOADING;
+			return;
+		}
+
+		ZEND_ASYNC_EVENT_DEL_REF(event);
+	}
+
+	libuv_thread_settle(thread);
 
 	IF_EXCEPTION_STOP_REACTOR;
 }
@@ -2585,6 +2630,11 @@ static bool libuv_thread_event_start(zend_async_event_t *event)
 		}
 
 		event->flags |= ASYNC_THREAD_F_LAUNCHED;
+		return true;
+	}
+
+	/* A coroutine loads the result, and the event loop has nothing to wait for. */
+	if (UNEXPECTED(event->flags & ASYNC_THREAD_F_LOADING)) {
 		return true;
 	}
 

@@ -42,6 +42,16 @@ bool start_graceful_shutdown_with(zend_object *cancellation);
 bool async_is_root_frame(const zend_execute_data *execute_data);
 
 bool async_scheduler_launch(void);
+
+/**
+ * Coroutines that are resumed between these two calls wake in the order in which they began to wait, as those that the
+ * event loop resumes do: their events are cleaned up afterwards, not under the loop over the callbacks. Nothing that
+ * may wait runs in between.
+ *
+ * @return For async_scheduler_notify_end()
+ */
+bool async_scheduler_notify_begin(void);
+void async_scheduler_notify_end(bool was_in_scheduler_context);
 /**
  * A function that is called when control needs to be transferred from a coroutine to the Scheduler.
  * In reality, no context switch occurs.

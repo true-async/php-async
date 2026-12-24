@@ -20,6 +20,11 @@
 #include "scope.h"
 #include "exceptions.h"
 #include "libuv_reactor.h"
+#include "future.h"
+#include "release.h"
+#include "scheduler.h"
+#include "shared_table.h"
+#include "thread_channel.h"
 #include "php_async.h"
 #include "php.h"
 #include "php_main.h"
@@ -876,6 +881,8 @@ static zend_object *thread_transfer_object_default(
 	memcpy(dst, src, obj_size);
 	GC_SET_REFCOUNT(dst, 1);
 	GC_MAKE_PERSISTENT_LOCAL(dst);
+	/* Set while the engine dumps or encodes the source; on the copy thread_load_may_run_code() sets it. */
+	GC_UNPROTECT_RECURSION(dst);
 
 	/* Store offset for release — extra_flags is unused in transit */
 	dst->extra_flags = (uint32_t) offset;
@@ -1087,6 +1094,129 @@ static void thread_load_zval_inner(thread_transfer_ctx_t *ctx, zval *dst, const 
 static HashTable *thread_load_hash_table(thread_transfer_ctx_t *ctx, const HashTable *src);
 static zend_object *thread_load_object(thread_transfer_ctx_t *ctx, const zend_object *src);
 
+/* An autoloader that the load of a value has called and that has not returned. */
+typedef struct
+{
+	const zend_coroutine_t *coroutine;
+	/* Completed when the autoloader returns; NULL while no other load waits for that. */
+	zend_future_t *returned;
+} thread_class_load_t;
+
+/* Waits until the load of another coroutine is done with the class. False with an exception, or when waiting is not
+ * possible here. */
+static bool thread_class_load_wait(thread_class_load_t *load)
+{
+	zend_coroutine_t *const coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
+
+	if (coroutine == NULL || load->coroutine == coroutine || EG(exception) != NULL || false == async_can_wait()) {
+		return false;
+	}
+
+	if (load->returned == NULL) {
+		load->returned = async_new_future(false, 0);
+		ZEND_FUTURE_SET_IGNORED(load->returned);
+	}
+
+	zend_async_event_t *const event = &load->returned->event;
+	ZEND_ASYNC_EVENT_ADD_REF(event);
+	ZEND_ASYNC_WAKER_NEW(coroutine);
+
+	if (EXPECTED(EG(exception) == NULL)
+		&& EXPECTED(zend_async_resume_when(coroutine, event, false, zend_async_waker_callback_resolve, NULL))) {
+		ZEND_ASYNC_SUSPEND();
+	}
+
+	ZEND_ASYNC_WAKER_DESTROY(coroutine);
+	ZEND_ASYNC_EVENT_RELEASE(event);
+
+	return EG(exception) == NULL;
+}
+
+static void thread_class_load_end(const zend_string *key, const thread_class_load_t *load)
+{
+	zend_hash_del(&ASYNC_G(thread_class_loads), (zend_string *) key);
+
+	if (load->returned == NULL) {
+		return;
+	}
+
+	/* With the exception of the autoloader pending only the first one would be told. */
+	async_exception_stash_t stash;
+	async_exception_stash(&stash);
+
+	zval nothing;
+	ZVAL_NULL(&nothing);
+
+	const bool was_in_scheduler_context = async_scheduler_notify_begin();
+	ZEND_FUTURE_COMPLETE(load->returned, &nothing);
+	async_scheduler_notify_end(was_in_scheduler_context);
+	ZEND_ASYNC_EVENT_RELEASE(&load->returned->event);
+
+	async_exception_unstash(&stash);
+}
+
+/**
+ * The class of a value that another thread has sent, or NULL, with an exception if the autoloader threw one.
+ *
+ * To the engine a class is unknown while its autoloader runs, in whichever coroutine: a second value of the class
+ * would be lost while the autoloader waits for the first one. It waits for that autoloader here.
+ *
+ * @param class_name Persistent and foreign: a lookup needs a local copy
+ */
+static zend_class_entry *thread_lookup_class(const zend_string *class_name)
+{
+	zend_string *const name = zend_string_init(ZSTR_VAL(class_name), ZSTR_LEN(class_name), 0);
+	zend_class_entry *ce = zend_lookup_class_ex(name, NULL, ZEND_FETCH_CLASS_NO_AUTOLOAD);
+
+	if (EXPECTED(ce != NULL)) {
+		zend_string_release(name);
+		return ce;
+	}
+
+	zend_string *const key = zend_string_tolower(name);
+	thread_class_load_t *other;
+
+	while (ce == NULL && (other = zend_hash_find_ptr(&ASYNC_G(thread_class_loads), key)) != NULL
+		   && thread_class_load_wait(other)) {
+		ce = zend_lookup_class_ex(name, NULL, ZEND_FETCH_CLASS_NO_AUTOLOAD);
+	}
+
+	if (ce != NULL || EG(exception) != NULL) {
+		goto done;
+	}
+
+	thread_class_load_t load = { .coroutine = ZEND_ASYNC_CURRENT_COROUTINE, .returned = NULL };
+
+	if (UNEXPECTED(zend_hash_add_ptr(&ASYNC_G(thread_class_loads), key, &load) == NULL)) {
+		/* The autoloader of the class loads another value of it. */
+		goto done;
+	}
+
+	volatile bool bailed_out = false;
+
+	zend_try
+	{
+		ce = zend_lookup_class(name);
+	}
+	zend_catch
+	{
+		bailed_out = true;
+	}
+	zend_end_try();
+
+	thread_class_load_end(key, &load);
+
+	if (UNEXPECTED(bailed_out)) {
+		zend_bailout();
+	}
+
+done:
+	zend_string_release(key);
+	zend_string_release(name);
+
+	return ce;
+}
+
 static zend_string *thread_load_string(thread_transfer_ctx_t *ctx, const zend_string *str)
 {
 	zend_string *existing = thread_transfer_xlat_get(ctx, str);
@@ -1141,22 +1271,14 @@ static HashTable *thread_load_hash_table(thread_transfer_ctx_t *ctx, const HashT
 	return dst;
 }
 
-/* Default load: resolve class, create emalloc object via create_object, copy properties.
- * alloc_size is ignored for load (object created via zend_objects_new/create_object). */
-static zend_object *thread_load_object_default(
-	const zend_object *src, thread_transfer_ctx_t *ctx, size_t alloc_size)
+/* Default load: create emalloc object via create_object, copy properties. `ce` is NULL for a class that
+ * could not be found. */
+static zend_object *thread_load_object_of_class(
+	const zend_object *src, thread_transfer_ctx_t *ctx, zend_class_entry *ce)
 {
-	(void) alloc_size;
-
 	/* Read transit fields: ce = class_name, handlers = prop_count */
 	const zend_string *class_name = (const zend_string *) src->ce;
 	const uint32_t src_prop_count = (uint32_t)(uintptr_t) src->handlers;
-
-	/* Resolve class by name via autoload */
-	zend_string *lookup_name = zend_string_init(
-		ZSTR_VAL(class_name), ZSTR_LEN(class_name), 0);
-	zend_class_entry *ce = zend_lookup_class(lookup_name);
-	zend_string_release(lookup_name);
 
 	if (UNEXPECTED(ce == NULL)) {
 		if (!EG(exception)) {
@@ -1235,6 +1357,16 @@ static zend_object *thread_load_object_default(
 	return dst;
 }
 
+/* default_fn of the transfer_obj handlers.
+ * alloc_size is ignored for load (object created via zend_objects_new/create_object). */
+static zend_object *thread_load_object_default(
+	const zend_object *src, thread_transfer_ctx_t *ctx, size_t alloc_size)
+{
+	(void) alloc_size;
+
+	return thread_load_object_of_class(src, ctx, thread_lookup_class((const zend_string *) src->ce));
+}
+
 static zend_object *thread_load_object(thread_transfer_ctx_t *ctx, const zend_object *src)
 {
 	THREAD_DEPTH_CHECK(ctx, NULL);
@@ -1247,11 +1379,7 @@ static zend_object *thread_load_object(thread_transfer_ctx_t *ctx, const zend_ob
 	}
 
 	/* Read transit class name to resolve ce and check for transfer_obj handler */
-	const zend_string *class_name = (const zend_string *) src->ce;
-	zend_string *lookup_name = zend_string_init(
-		ZSTR_VAL(class_name), ZSTR_LEN(class_name), 0);
-	zend_class_entry *ce = zend_lookup_class(lookup_name);
-	zend_string_release(lookup_name);
+	zend_class_entry *ce = thread_lookup_class((const zend_string *) src->ce);
 
 	if (ce && ce->default_object_handlers && ce->default_object_handlers->transfer_obj) {
 		zend_object *dst = ce->default_object_handlers->transfer_obj(
@@ -1264,8 +1392,8 @@ static zend_object *thread_load_object(thread_transfer_ctx_t *ctx, const zend_ob
 		return dst;
 	}
 
-	/* xlat_put is performed inside _default before property recursion. */
-	zend_object *dst = thread_load_object_default(src, ctx, 0);
+	/* xlat_put is performed inside before property recursion. */
+	zend_object *dst = thread_load_object_of_class(src, ctx, ce);
 
 	THREAD_DEPTH_RELEASE(ctx);
 	return dst;
@@ -1335,6 +1463,221 @@ void async_thread_load_zval(zval *dst, const zval *src)
 	thread_load_zval_inner(&ctx, dst, src);
 	thread_transfer_ctx_destroy(&ctx);
 }
+
+/* `known_class` is the class name of the object before: the objects of a class share it in transit. */
+static bool thread_load_may_run_code(const zval *src, const zend_string **known_class);
+
+static bool thread_load_table_may_run_code(const HashTable *table, const zend_string **known_class)
+{
+	zval *element;
+
+	ZEND_HASH_FOREACH_VAL(table, element)
+	{
+		if (Z_TYPE_P(element) >= IS_ARRAY && thread_load_may_run_code(element, known_class)) {
+			return true;
+		}
+	}
+	ZEND_HASH_FOREACH_END();
+
+	return false;
+}
+
+static zend_class_entry *thread_known_class(const zend_string *class_name)
+{
+	zend_string *const name = zend_string_init(ZSTR_VAL(class_name), ZSTR_LEN(class_name), 0);
+	zend_class_entry *const ce = zend_lookup_class_ex(name, NULL, ZEND_FETCH_CLASS_NO_AUTOLOAD);
+	zend_string_release(name);
+
+	return ce;
+}
+
+static bool thread_load_closure_may_run_code(
+	const async_thread_closure_copy_t *copy, const zend_string **known_class)
+{
+	return (copy->scope_name != NULL && thread_known_class(copy->scope_name) == NULL)
+			|| (copy->called_scope_name != NULL && thread_known_class(copy->called_scope_name) == NULL)
+			|| (copy->bound_vars != NULL && thread_load_table_may_run_code(copy->bound_vars, known_class))
+			|| thread_load_may_run_code(&copy->bound_this, known_class);
+}
+
+/* The child of a ZEND_AST_CONST_ENUM_INIT */
+#define THREAD_ENUM_CASE_VALUE 3
+
+/* The value of a case is evaluated when the case is first used, and may be a constant of a class that is unknown. */
+static bool thread_load_enum_may_run_code(zend_class_entry *ce, const zend_object *shell)
+{
+	/* The name of the case is the first property */
+	const zval *const name = (uintptr_t) shell->handlers > 0 ? &shell->properties_table[0] : NULL;
+
+	if (UNEXPECTED(name == NULL || Z_TYPE_P(name) != IS_STRING)) {
+		return false;
+	}
+
+	const zend_class_constant *const enum_case =
+			zend_hash_str_find_ptr(CE_CONSTANTS_TABLE(ce), Z_STRVAL_P(name), Z_STRLEN_P(name));
+
+	if (enum_case == NULL || Z_TYPE(enum_case->value) != IS_CONSTANT_AST) {
+		return false;
+	}
+
+	const zend_ast *const init = Z_ASTVAL(enum_case->value);
+	const zend_ast *const value = init->kind == ZEND_AST_CONST_ENUM_INIT ? init->child[THREAD_ENUM_CASE_VALUE] : init;
+
+	return value != NULL && value->kind != ZEND_AST_ZVAL;
+}
+
+static bool thread_load_may_run_code(const zval *src, const zend_string **known_class)
+{
+	if (Z_TYPE_P(src) != IS_ARRAY && Z_TYPE_P(src) != IS_OBJECT) {
+		return false;
+	}
+
+	/* The mark stays: a value may refer to itself, and it is looked through only once. */
+	if (Z_IS_RECURSIVE_P(src)) {
+		return false;
+	}
+
+	GC_TRY_PROTECT_RECURSION(Z_COUNTED_P(src));
+
+	if (Z_TYPE_P(src) == IS_ARRAY) {
+		return thread_load_table_may_run_code(Z_ARR_P(src), known_class);
+	}
+
+	/* See thread_load_object_of_class() for the fields in transit */
+	const zend_object *const shell = Z_OBJ_P(src);
+	const zend_string *const class_name = (const zend_string *) shell->ce;
+
+	if (class_name != *known_class) {
+		zend_class_entry *const ce = thread_known_class(class_name);
+
+		if (ce == NULL) {
+			return true;
+		}
+
+		if (ce->ce_flags & ZEND_ACC_ENUM) {
+			return thread_load_enum_may_run_code(ce, shell);
+		}
+
+		if (ce == zend_ce_closure) {
+			return thread_load_closure_may_run_code(
+					&((const async_thread_snapshot_t *) shell->properties)->entry, known_class);
+		}
+
+		/* The load of a WeakReference or a WeakMap drops objects, and they may have destructors. */
+		if (ce->default_object_handlers != NULL && ce->default_object_handlers->transfer_obj != NULL
+			&& ce != async_ce_future_state && ce != async_ce_thread_channel && ce != async_ce_shared_table) {
+			return true;
+		}
+
+		*known_class = class_name;
+	}
+
+	const uint32_t prop_count = (uint32_t) (uintptr_t) shell->handlers;
+
+	for (uint32_t i = 0; i < prop_count; i++) {
+		if (thread_load_may_run_code(&shell->properties_table[i], known_class)) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+bool async_thread_load_may_run_code(const zval *src)
+{
+	const zend_string *known_class = NULL;
+
+	return thread_load_may_run_code(src, &known_class);
+}
+
+/* {{{ The load of a value in a coroutine of its own */
+
+typedef struct
+{
+	async_thread_load_fn settle;
+	async_thread_load_fn release;
+	void *target;
+} thread_load_job_t;
+
+static void thread_load_job_end(zend_coroutine_t *coroutine)
+{
+	thread_load_job_t *const job = coroutine->extended_data;
+	coroutine->extended_data = NULL;
+
+	/* An exit() of the autoloader is still on its way. */
+	async_exception_stash_t stash;
+	async_exception_stash(&stash);
+	job->release(job->target);
+	async_exception_unstash(&stash);
+
+	efree(job);
+}
+
+static void thread_load_coroutine_entry(void)
+{
+	zend_coroutine_t *const coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
+	const thread_load_job_t *const job = coroutine->extended_data;
+
+	job->settle(job->target);
+	thread_load_job_end(coroutine);
+}
+
+/* Something is left only when a fatal error ended the coroutine, or a cancellation before it started. */
+static void thread_load_coroutine_dispose(zend_coroutine_t *coroutine)
+{
+	const thread_load_job_t *const job = coroutine->extended_data;
+
+	if (EXPECTED(job == NULL)) {
+		return;
+	}
+
+	if (false == ZEND_COROUTINE_IS_STARTED(coroutine) && false == CG(unclean_shutdown)) {
+		/* The value still arrives, unless the autoloader waits: that fails with an exception here. */
+		const bool was_in_scheduler_context = async_scheduler_notify_begin();
+		job->settle(job->target);
+		async_scheduler_notify_end(was_in_scheduler_context);
+	}
+
+	thread_load_job_end(coroutine);
+}
+
+static zend_string *thread_load_coroutine_info(zend_async_event_t *event)
+{
+	return zend_coroutine_gen_info((zend_coroutine_t *) event, "load of a value from another thread");
+}
+
+zend_coroutine_t *async_thread_spawn_load(async_thread_load_fn settle, async_thread_load_fn release, void *target)
+{
+	async_exception_stash_t stash;
+	async_exception_stash(&stash);
+
+	/* The main scope: no code of the script can cancel the load, and it belongs to none of those who wait. */
+	zend_async_scope_t *const scope = async_scope_weak_resolve(NULL);
+	/* In the order of arrival: the values of a high priority would overtake each other. */
+	zend_coroutine_t *const coroutine = scope != NULL ? ZEND_ASYNC_SPAWN_WITH(scope) : NULL;
+
+	if (EXPECTED(coroutine != NULL)) {
+		thread_load_job_t *const job = emalloc(sizeof(thread_load_job_t));
+		*job = (thread_load_job_t) { .settle = settle, .release = release, .target = target };
+
+		coroutine->internal_entry = thread_load_coroutine_entry;
+		coroutine->extended_data = job;
+		coroutine->extended_dispose = thread_load_coroutine_dispose;
+		coroutine->event.info = thread_load_coroutine_info;
+	} else {
+		if (scope != NULL && scope != ZEND_ASYNC_MAIN_SCOPE) {
+			ZEND_ASYNC_SCOPE_RELEASE(scope);
+		}
+
+		zend_clear_exception();
+	}
+
+	async_exception_unstash(&stash);
+
+	return coroutine;
+}
+
+/* }}} */
 
 /* {{{ Release — free persistent zvals created by async_thread_transfer_zval.
  *
@@ -2159,22 +2502,22 @@ static zend_object *thread_wrap_remote_exception(
 	return wrapper;
 }
 
-/* Gives the caller the pending load error as well, when it is the cancellation of the coroutine that loads. */
-static void thread_load_error_give_cancellation(zend_object **cancellation)
+static bool thread_is_exit_token(const zend_object *exception)
 {
-	const zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
-
-	if (cancellation == NULL || *cancellation != NULL || coroutine == NULL
-		|| false == async_coroutine_is_told_to_end(coroutine)
-		|| async_find_only_cancellation(EG(exception)) == NULL) {
-		return;
-	}
-
-	*cancellation = EG(exception);
-	GC_ADDREF(*cancellation);
+	return zend_is_unwind_exit(exception) || zend_is_graceful_exit(exception);
 }
 
-zend_object *async_thread_load_exception(zval *src, zend_object **cancellation)
+/* Takes the pending exception */
+static zend_object *thread_wrap_load_error(const char *message)
+{
+	zend_object *const error = EG(exception);
+	GC_ADDREF(error);
+	zend_clear_exception();
+
+	return thread_create_transfer_exception(message, error);
+}
+
+zend_object *async_thread_load_exception(zval *src, zend_object **exit_token)
 {
 	zval loaded;
 	async_thread_load_zval(&loaded, src);
@@ -2183,7 +2526,10 @@ zend_object *async_thread_load_exception(zval *src, zend_object **cancellation)
 		return Z_OBJ(loaded);
 	}
 
-	thread_load_error_give_cancellation(cancellation);
+	if (UNEXPECTED(thread_is_exit_token(EG(exception)))) {
+		zval_ptr_dtor(&loaded);
+		return async_thread_take_load_error(NULL, exit_token);
+	}
 
 	/* Something in it, such as an argument in the trace, is of a class unknown here and was
 	 * replaced: the exception itself matters more. */
@@ -2200,18 +2546,18 @@ zend_object *async_thread_load_exception(zval *src, zend_object **cancellation)
 	const zval *message = &shell->properties_table[0];
 
 	if ((uintptr_t) shell->handlers == 0 || Z_TYPE_P(message) != IS_STRING) {
-		return async_thread_take_load_error("Failed to load the exception of another thread", NULL);
+		return async_thread_take_load_error("Failed to load the exception of another thread", exit_token);
 	}
 
 	zend_string *text = zend_strpprintf(
 		0, "%s: %s", ZSTR_VAL((const zend_string *) shell->ce), Z_STRVAL_P(message));
-	zend_object *error = async_thread_take_load_error(ZSTR_VAL(text), NULL);
+	zend_object *error = thread_wrap_load_error(ZSTR_VAL(text));
 	zend_string_release(text);
 
 	return error;
 }
 
-zend_object *async_thread_take_load_error(const char *message, zend_object **cancellation)
+zend_object *async_thread_take_load_error(const char *message, zend_object **exit_token)
 {
 	zend_object *error = EG(exception);
 
@@ -2219,19 +2565,55 @@ zend_object *async_thread_take_load_error(const char *message, zend_object **can
 		return NULL;
 	}
 
-	thread_load_error_give_cancellation(cancellation);
-	GC_ADDREF(error);
-	zend_clear_exception();
+	if (UNEXPECTED(thread_is_exit_token(error))) {
+		GC_ADDREF(error);
+		zend_clear_exception();
+		*exit_token = error;
 
-	return thread_create_transfer_exception(message, error);
+		return async_new_exception(
+				async_ce_cancellation_exception, "The script ended while the value of another thread was being loaded");
+	}
+
+	const zend_coroutine_t *const coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
+	zend_object *cancellation = NULL;
+
+	if (UNEXPECTED(coroutine != NULL && async_coroutine_is_told_to_end(coroutine))) {
+		/* Before its start the coroutine cannot wait, and the autoloader has got another exception for that. */
+		cancellation = ZEND_COROUTINE_IS_STARTED(coroutine) ? async_find_only_cancellation(error) : coroutine->exception;
+	}
+
+	/* The shutdown has cancelled the load: that is no failure of the value. */
+	if (UNEXPECTED(cancellation != NULL)) {
+		GC_ADDREF(cancellation);
+		zend_clear_exception();
+
+		return cancellation;
+	}
+
+	return thread_wrap_load_error(message);
+}
+
+bool async_thread_result_may_run_code(const zend_async_thread_event_t *event)
+{
+	if (event->exception != NULL) {
+		zval exception;
+		ZVAL_OBJ(&exception, event->exception);
+
+		return async_thread_load_may_run_code(&exception);
+	}
+
+	return async_thread_load_may_run_code(&event->result);
 }
 
 /**
  * Load thread result/exception from persistent memory into parent's emalloc.
- * Called from reactor's notify callback in the parent thread.
+ * Called in the parent thread: from the reactor's notify callback, or in a coroutine when the load
+ * may call an autoloader. An exit() that ended the load is left pending.
  */
 void async_thread_load_result(zend_async_thread_event_t *event)
 {
+	zend_object *exit_token = NULL;
+
 	ZEND_ASYNC_EVENT_CLR_EXCEPTION_HANDLED(&event->base);
 
 	/* Handle bailout from child thread (fatal error, OOM, exit()) */
@@ -2254,14 +2636,9 @@ void async_thread_load_result(zend_async_thread_event_t *event)
 		async_thread_load_zval(&loaded_exception, &persistent_exception);
 
 		if (UNEXPECTED(EG(exception))) {
-			zend_object *loading_exception = EG(exception);
-			GC_ADDREF(loading_exception);
-			zend_clear_exception();
-
 			zend_string *message = zend_strpprintf(0,
 				"Failed to load remote exception of class \"%s\"", remote_class_name);
-			event->exception = thread_create_transfer_exception(
-				ZSTR_VAL(message), loading_exception);
+			event->exception = async_thread_take_load_error(ZSTR_VAL(message), &exit_token);
 			zend_string_release(message);
 
 			zval_ptr_dtor(&loaded_exception);
@@ -2279,25 +2656,23 @@ void async_thread_load_result(zend_async_thread_event_t *event)
 		zval loaded_result;
 		async_thread_load_zval(&loaded_result, &event->result);
 
-		if (UNEXPECTED(EG(exception))) {
-			zend_object *loading_exception = EG(exception);
-			GC_ADDREF(loading_exception);
-			zend_clear_exception();
-
-			async_thread_release_transferred_zval(&event->result);
-			zval_ptr_dtor(&loaded_result);
-			event->exception = thread_create_transfer_exception(
-				"Failed to load thread result into parent thread", loading_exception);
-			ZEND_THREAD_SET_RESULT_LOADED(event);
-			return;
-		}
-
 		async_thread_release_transferred_zval(&event->result);
-		ZVAL_COPY_VALUE(&event->result, &loaded_result);
-		ZEND_ASYNC_EVENT_SET_ZVAL_RESULT(&event->base);
+
+		if (UNEXPECTED(EG(exception))) {
+			event->exception =
+				async_thread_take_load_error("Failed to load thread result into parent thread", &exit_token);
+			zval_ptr_dtor(&loaded_result);
+		} else {
+			ZVAL_COPY_VALUE(&event->result, &loaded_result);
+			ZEND_ASYNC_EVENT_SET_ZVAL_RESULT(&event->base);
+		}
 	}
 
 	ZEND_THREAD_SET_RESULT_LOADED(event);
+
+	if (UNEXPECTED(exit_token != NULL)) {
+		async_rethrow_exception(exit_token);
+	}
 }
 
 ///////////////////////////////////////////////////////////
@@ -2944,15 +3319,12 @@ static void op_array_to_emalloc(zend_op_array *op_array)
 	 * separate efree(literals) call. */
 }
 
-/* Resolve a transferred scope class name in the current thread. The stored
- * name is persistent (foreign) — lookup and autoload need a local copy. */
+/* Resolve a transferred scope class name in the current thread. */
 static zend_class_entry *thread_resolve_scope_class(const zend_string *name)
 {
-	zend_string *local = zend_string_init(ZSTR_VAL(name), ZSTR_LEN(name), 0);
-	zend_class_entry *ce = zend_lookup_class(local);
-	zend_string_release(local);
+	zend_class_entry *ce = thread_lookup_class(name);
 
-	if (UNEXPECTED(ce == NULL)) {
+	if (UNEXPECTED(ce == NULL && EG(exception) == NULL)) {
 		zend_throw_error(NULL,
 			"Cannot restore closure scope: class \"%s\" not found in the target thread",
 			ZSTR_VAL(name));
@@ -3646,7 +4018,8 @@ static HashTable *thread_object_gc(zend_object *object, zval **table, int *num)
 
 	zend_get_gc_buffer *buf = zend_get_gc_buffer_create();
 
-	if (thread->thread_event != NULL) {
+	/* Before that they are in the memory of the other thread, or being loaded. */
+	if (thread->thread_event != NULL && ZEND_THREAD_IS_RESULT_LOADED(thread->thread_event)) {
 		if (!Z_ISUNDEF(thread->thread_event->result)) {
 			zend_get_gc_buffer_add_zval(buf, &thread->thread_event->result);
 		}

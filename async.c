@@ -1939,6 +1939,7 @@ PHP_RINIT_FUNCTION(async) /* {{{ */
 	ASYNC_G(exit_called) = false;
 	ASYNC_G(fatal_error) = false;
 	zend_hash_init(&ASYNC_G(deadlock_channels), 8, NULL, NULL, 0);
+	zend_hash_init(&ASYNC_G(thread_class_loads), 8, NULL, NULL, 0);
 	zend_hash_init(&ASYNC_G(thread_channels), 8, NULL, NULL, 0);
 	ASYNC_G(thread_channels_sweep_at) = THREAD_CHANNELS_SWEEP_MIN;
 	/* A bailout may have left it set */
