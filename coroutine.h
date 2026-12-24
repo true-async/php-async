@@ -154,6 +154,12 @@ bool async_coroutine_cancel(zend_coroutine_t *zend_coroutine,
 							bool transfer_error,
 							const bool is_safely);
 
+/* Throws the cancellation that came while the coroutine was protected from it, if there was one. */
+void async_coroutine_throw_deferred_cancellation(async_coroutine_t *coroutine);
+
+/* See zend_async_hold_cancellation_t. */
+bool async_hold_cancellation(bool hold);
+
 /**
  * End `coroutine` although it catches its cancellation.
  *

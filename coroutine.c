@@ -1602,6 +1602,37 @@ bool async_coroutine_cancel(zend_coroutine_t *zend_coroutine,
 	return async_scheduler_coroutine_enqueue(zend_coroutine);
 }
 
+void async_coroutine_throw_deferred_cancellation(async_coroutine_t *coroutine)
+{
+	if (EXPECTED(coroutine->deferred_cancellation == NULL)) {
+		return;
+	}
+
+	ZEND_COROUTINE_SET_CANCELLED(&coroutine->coroutine);
+	coroutine->cancellation_thrown = true;
+	async_rethrow_exception(coroutine->deferred_cancellation);
+	coroutine->deferred_cancellation = NULL;
+}
+
+bool async_hold_cancellation(const bool hold)
+{
+	zend_coroutine_t *const coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
+
+	if (false == hold) {
+		ZEND_COROUTINE_CLR_PROTECTED(coroutine);
+		async_coroutine_throw_deferred_cancellation((async_coroutine_t *) coroutine);
+		return false;
+	}
+
+	if (coroutine == NULL || coroutine == ZEND_ASYNC_SCHEDULER || ZEND_COROUTINE_IS_PROTECTED(coroutine)) {
+		return false;
+	}
+
+	ZEND_COROUTINE_SET_PROTECTED(coroutine);
+
+	return true;
+}
+
 /*
  * Forced termination of coroutines that outlive their cancellation.
  *

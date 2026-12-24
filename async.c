@@ -279,14 +279,7 @@ PHP_FUNCTION(Async_protect)
 		return;
 	}
 
-	async_coroutine_t *async_coroutine = (async_coroutine_t *) coroutine;
-
-	if (async_coroutine->deferred_cancellation) {
-		ZEND_COROUTINE_SET_CANCELLED(coroutine);
-		async_coroutine->cancellation_thrown = true;
-		async_rethrow_exception(async_coroutine->deferred_cancellation);
-		async_coroutine->deferred_cancellation = NULL;
-	}
+	async_coroutine_throw_deferred_cancellation((async_coroutine_t *) coroutine);
 }
 
 PHP_FUNCTION(Async_await)
@@ -1888,6 +1881,7 @@ ZEND_MINIT_FUNCTION(async)
 	async_scheduler_startup();
 	async_api_register();
 	async_once_startup();
+	zend_async_hold_cancellation_fn = async_hold_cancellation;
 	async_class_load_startup();
 	async_pool_api_register();
 	async_libuv_reactor_register();
