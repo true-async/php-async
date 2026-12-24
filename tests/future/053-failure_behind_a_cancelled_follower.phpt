@@ -24,5 +24,10 @@ echo "end\n";
 
 ?>
 --EXPECTF--
-Warning: Unhandled exception in Future: payment failed; %a
 end
+
+Fatal error: Uncaught RuntimeException: payment failed in %s053-failure_behind_a_cancelled_follower.php:15
+Stack trace:
+#0 [internal function]: {closure:%s}(1)
+#1 {main}
+  thrown in %s on line 15

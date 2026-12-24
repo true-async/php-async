@@ -60,6 +60,9 @@ the race is lost
 first is down
 awaited again, in vain
 won
-
-Warning: Unhandled exception in Future: needed; %a
 end
+
+Fatal error: Uncaught RuntimeException: needed in %s052-loser_of_a_race.php:49
+Stack trace:
+#0 {main}
+  thrown in %s on line 49
