@@ -36,7 +36,7 @@ foreach ([0, 4] as $concurrency) {
     await($pool->submit(function (string $file) {
         require_once $file;
         Async\spawn(fn($argument) => new Slow('result of a coroutine'), new Slow('argument'));
-        Async\delay(20);
+        Async\delay(500);
 
         return null;
     }, __DIR__ . '/destructor_of_result_waits.inc'));
@@ -44,7 +44,7 @@ foreach ([0, 4] as $concurrency) {
     require_once __DIR__ . '/destructor_of_result_waits.inc';
     $result = await($pool->submit(fn() => new Slow('result')));
     echo get_class($result), "\n";
-    delay(20);
+    delay(500);
     print_r(await($pool->submit(fn() => Slow::$log)));
     $pool->close();
 }

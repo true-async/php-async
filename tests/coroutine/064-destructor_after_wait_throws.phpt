@@ -44,7 +44,7 @@ $scope->setExceptionHandler(function ($scope, $coroutine, $exception) {
     echo "handler: ", $exception->getMessage(), "\n";
 });
 $scope->spawn(fn() => new Throwing());
-delay(20);
+delay(500);
 
 /* A cancellation comes while the destructor waits: again as with a variable. */
 $coroutine = spawn(fn($argument) => 5, new Slow('cancelled'));
