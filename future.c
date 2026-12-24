@@ -2454,8 +2454,10 @@ static void shared_state_deliver(zend_future_shared_state_t *state)
 
 	state->is_delivering = true;
 
-	/* The Future may go as soon as it is settled, and its FutureState with it. */
+	/* Loading the value may call an autoloader, which can drop the Future and its FutureState, and so can those who
+	 * wait for the Future as soon as it is settled. */
 	async_future_shared_state_addref(state);
+	ZEND_ASYNC_EVENT_ADD_REF(&future->event);
 
 	if (UNEXPECTED(ZEND_FUTURE_IS_COMPLETED(future))) {
 		/* Cancelled, or taken by isCompleted() already. */
@@ -2499,6 +2501,7 @@ static void shared_state_deliver(zend_future_shared_state_t *state)
 		state->trigger->base.stop(&state->trigger->base);
 	}
 
+	ZEND_ASYNC_EVENT_RELEASE(&future->event);
 	async_future_shared_state_delref(state);
 }
 
