@@ -751,9 +751,11 @@ static void future_failure_print(zend_object *exception)
 	async_exception_unstash(&stash);
 }
 
+/* A script may outlive a fatal error: the HTTP server answers a request over the memory limit with 500 and goes on. */
 static bool future_failure_is_after_fatal_error(void)
 {
-	return CG(unclean_shutdown) || ASYNC_G(fatal_error);
+	return CG(unclean_shutdown)
+			|| (ASYNC_G(fatal_error) && ((EG(flags) & EG_FLAGS_IN_SHUTDOWN) || ZEND_ASYNC_GRACEFUL_SHUTDOWN));
 }
 
 /** What the coroutine of a failure throws: the exception, or that of the Future if nobody has taken it by then. */
