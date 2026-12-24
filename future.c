@@ -533,7 +533,7 @@ static void future_iterator_rewind(zend_object_iterator *iter)
 }
 
 /* Forward declarations */
-static void shared_state_deliver(zend_future_shared_state_t *state);
+static void shared_state_deliver(zend_future_shared_state_t *state, zend_object **cancellation);
 static void future_message_keep(const zend_future_t *future);
 static void future_warn_unhandled(const zend_future_t *future, zend_object *exception);
 static zend_result future_mappers_handler(async_iterator_t *iterator, zval *current, zval *key);
@@ -839,7 +839,7 @@ static bool future_state_event_start(zend_async_event_t *event)
 }
 
 /* Whether it is settled. Takes a result that another thread has left already: with nobody waiting, the event loop
- * may not run and deliver it. */
+ * may not run and deliver it. Throws when the coroutine is cancelled meanwhile: an autoloader may wait. */
 static bool future_state_event_is_settled(zend_async_event_t *event)
 {
 	if (ZEND_FUTURE_IS_COMPLETED((zend_future_t *) event)) {
@@ -861,7 +861,14 @@ static bool future_state_event_is_settled(zend_async_event_t *event)
 	/* The flag is set before the result is written, both under the mutex. */
 	ASYNC_MUTEX_LOCK(shared_state->mutex);
 	ASYNC_MUTEX_UNLOCK(shared_state->mutex);
-	shared_state_deliver(shared_state);
+
+	zend_object *cancellation = NULL;
+	shared_state_deliver(shared_state, &cancellation);
+
+	/* It ended the load, and the Future with it, but it was meant for the coroutine that asks. */
+	if (UNEXPECTED(cancellation != NULL)) {
+		async_rethrow_exception(cancellation);
+	}
 
 	return ZEND_FUTURE_IS_COMPLETED((zend_future_t *) event);
 }
@@ -2439,11 +2446,15 @@ void async_future_shared_state_destroy(zend_future_shared_state_t *state)
 static void shared_state_trigger_cb(zend_async_event_t *event,
 	zend_async_event_callback_t *callback, void *result, zend_object *error)
 {
-	shared_state_deliver(((const shared_state_cb_t *) callback)->state);
+	shared_state_deliver(((const shared_state_cb_t *) callback)->state, NULL);
 }
 
-/** Settles the target future with what the other thread has left. Does nothing the second time. */
-static void shared_state_deliver(zend_future_shared_state_t *state)
+/**
+ * Settles the target future with what the other thread has left. Does nothing the second time.
+ *
+ * @param cancellation See async_thread_load_exception()
+ */
+static void shared_state_deliver(zend_future_shared_state_t *state, zend_object **cancellation)
 {
 	zend_future_t *future = state->target_future;
 
@@ -2462,7 +2473,7 @@ static void shared_state_deliver(zend_future_shared_state_t *state)
 	if (UNEXPECTED(ZEND_FUTURE_IS_COMPLETED(future))) {
 		/* Cancelled, or taken by isCompleted() already. */
 	} else if (!Z_ISUNDEF(state->transferred_exception)) {
-		zend_object *exception = async_thread_load_exception(&state->transferred_exception);
+		zend_object *exception = async_thread_load_exception(&state->transferred_exception, cancellation);
 		async_thread_release_transferred_zval(&state->transferred_exception);
 		ZVAL_UNDEF(&state->transferred_exception);
 
@@ -2480,7 +2491,7 @@ static void shared_state_deliver(zend_future_shared_state_t *state)
 		ZVAL_UNDEF(&state->transferred_result);
 
 		/* Left pending, it would shut the whole program down */
-		zend_object *load_error = async_thread_take_load_error("Failed to load the result of another thread");
+		zend_object *load_error = async_thread_take_load_error("Failed to load the result of another thread", cancellation);
 
 		if (UNEXPECTED(load_error != NULL)) {
 			ZEND_FUTURE_REJECT(future, load_error);
