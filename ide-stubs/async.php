@@ -780,8 +780,8 @@ final class FutureState
     public function isCompleted(): bool {}
 
     /**
-     * Suppress the warning about an error that nobody has handled, and about
-     * a Future that was never used.
+     * Do not throw an error that nobody has taken into the scope, and suppress
+     * the warning about a Future that was never used.
      */
     public function ignore(): void {}
 
@@ -870,8 +870,8 @@ final class Future implements Completable
     public function cancel(?AsyncCancellation $cancellation = null): void {}
 
     /**
-     * Suppress the warning about an error that nobody has handled, and about
-     * a Future that was never used.
+     * Do not throw an error that nobody has taken into the scope, and suppress
+     * the warning about a Future that was never used.
      *
      * @return Future<T>
      */
@@ -883,11 +883,11 @@ final class Future implements Completable
      * The returned Future resolves with the return value of $map, or rejects
      * if $map throws.
      *
-     * When the returned Future rejects and nobody awaits it or adds a catch()
-     * to it, the error is reported as a warning once the Future is released:
-     * an E_CORE_WARNING, which set_error_handler() does not get.
-     * Scope::setExceptionHandler() is not called. ignore() on the returned
-     * Future suppresses the warning.
+     * When the returned Future rejects, nobody takes the error and the Future is
+     * destroyed, the exception goes to the scope this method was called in, as
+     * one that a coroutine does not catch: Scope::setExceptionHandler(), else
+     * set_exception_handler(), else a fatal error. await(), a catch() or
+     * ignore() on the returned Future takes it.
      *
      * @template Tr
      * @param callable(T): Tr $map
@@ -901,11 +901,11 @@ final class Future implements Completable
      * The returned Future resolves with the return value of $catch, or
      * re-rejects if $catch throws.
      *
-     * When the returned Future rejects and nobody awaits it or adds a catch()
-     * to it, the error is reported as a warning once the Future is released:
-     * an E_CORE_WARNING, which set_error_handler() does not get.
-     * Scope::setExceptionHandler() is not called. ignore() on the returned
-     * Future suppresses the warning.
+     * When the returned Future rejects, nobody takes the error and the Future is
+     * destroyed, the exception goes to the scope this method was called in, as
+     * one that a coroutine does not catch: Scope::setExceptionHandler(), else
+     * set_exception_handler(), else a fatal error. await(), a catch() or
+     * ignore() on the returned Future takes it.
      *
      * @template Tr
      * @param callable(\Throwable): Tr $catch
@@ -920,11 +920,11 @@ final class Future implements Completable
      * callback completes. If the callback throws, the returned Future rejects
      * with that exception.
      *
-     * When the returned Future rejects and nobody awaits it or adds a catch()
-     * to it, the error is reported as a warning once the Future is released:
-     * an E_CORE_WARNING, which set_error_handler() does not get.
-     * Scope::setExceptionHandler() is not called. ignore() on the returned
-     * Future suppresses the warning.
+     * When the returned Future rejects, nobody takes the error and the Future is
+     * destroyed, the exception goes to the scope this method was called in, as
+     * one that a coroutine does not catch: Scope::setExceptionHandler(), else
+     * set_exception_handler(), else a fatal error. await(), a catch() or
+     * ignore() on the returned Future takes it.
      *
      * @param callable(): void $finally
      * @return Future<T>
