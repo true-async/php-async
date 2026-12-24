@@ -20,7 +20,7 @@ use function Async\suspend;
 
 spl_autoload_register(static function (string $class): void {
     echo "autoload $class\n";
-    delay(10000);
+    delay(1000);
 });
 
 suspend();
