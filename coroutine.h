@@ -131,6 +131,15 @@ void async_coroutine_finalize_from_scheduler(async_coroutine_t *coroutine);
 bool async_coroutine_suspend(const bool from_main, const bool is_bailout);
 void async_coroutine_report_unobserved_exceptions(bool use_handler);
 void async_coroutine_unobserved_exceptions_dtor(void);
+/* Lists a finished coroutine or Future whose exception nobody has taken yet: the end of the request reports it.
+ * The list has no reference: the event leaves it before it is freed. */
+void async_track_unobserved_exception(zend_async_event_t *event);
+void async_untrack_unobserved_exception(zend_async_event_t *event);
+/* Whether a PHP handler can still be called. */
+bool async_can_report_exception(void);
+/* Reports as an uncaught exception, outside of any PHP code: set_exception_handler(), else a fatal error. Takes the
+ * reference. */
+void async_report_unobserved_exception(zend_object *exception, bool use_handler);
 /* Whether the coroutine was told to end. One that a safe cancellation has left running was not. */
 static zend_always_inline bool async_coroutine_is_told_to_end(const zend_coroutine_t *coroutine)
 {

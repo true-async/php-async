@@ -407,7 +407,7 @@ async_composite_exception_add_exception(zend_object *composite, zend_object *exc
 	}
 }
 
-static void exception_coroutine_dispose(zend_coroutine_t *coroutine)
+void async_exception_coroutine_dispose(zend_coroutine_t *coroutine)
 {
 	if (coroutine->extended_data != NULL) {
 		zend_object *exception_obj = coroutine->extended_data;
@@ -444,7 +444,7 @@ static void exception_coroutine_entry(void)
 	async_rethrow_exception(exception);
 }
 
-bool async_spawn_and_throw(zend_object *exception, zend_async_scope_t *scope, int32_t priority)
+zend_coroutine_t *async_spawn_exception_coroutine(zend_async_scope_t *scope, const int32_t priority)
 {
 	if (scope == NULL) {
 		scope = ZEND_ASYNC_CURRENT_SCOPE;
@@ -456,19 +456,29 @@ bool async_spawn_and_throw(zend_object *exception, zend_async_scope_t *scope, in
 		scope = ZEND_ASYNC_NEW_SCOPE(scope);
 		if (UNEXPECTED(scope == NULL)) {
 			async_warning("Failed to create a new Scope for throwing an exception in a coroutine.");
-			return false;
+			return NULL;
 		}
 	}
 
 	zend_coroutine_t *coroutine = ZEND_ASYNC_SPAWN_WITH_SCOPE_EX(scope, priority);
 	if (UNEXPECTED(coroutine == NULL)) {
 		async_warning("Failed to spawn a coroutine for throwing an exception.");
+	}
+
+	return coroutine;
+}
+
+bool async_spawn_and_throw(zend_object *exception, zend_async_scope_t *scope, int32_t priority)
+{
+	zend_coroutine_t *coroutine = async_spawn_exception_coroutine(scope, priority);
+
+	if (UNEXPECTED(coroutine == NULL)) {
 		return false;
 	}
 
 	coroutine->internal_entry = exception_coroutine_entry;
 	coroutine->extended_data = exception;
-	coroutine->extended_dispose = exception_coroutine_dispose;
+	coroutine->extended_dispose = async_exception_coroutine_dispose;
 	GC_ADDREF(exception);
 
 	return true;

@@ -1929,7 +1929,6 @@ PHP_RINIT_FUNCTION(async) /* {{{ */
 	zend_hash_init(&ASYNC_G(deadlock_channels), 8, NULL, NULL, 0);
 	zend_hash_init(&ASYNC_G(thread_channels), 8, NULL, NULL, 0);
 	ASYNC_G(thread_channels_sweep_at) = THREAD_CHANNELS_SWEEP_MIN;
-	zend_hash_init(&ASYNC_G(future_messages), 8, NULL, ZVAL_PTR_DTOR, 0);
 	/* A bailout may have left it set */
 	ASYNC_G(destroying_channels) = false;
 

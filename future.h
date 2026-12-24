@@ -99,6 +99,8 @@ bool async_future_is_abandoned(const zend_future_t *future);
 bool async_future_children_are_over(const zend_future_t *future);
 zend_future_t *async_future_create(void);
 zend_future_t *async_new_future(bool thread_safe, size_t extra_size);
+/* Throws the exception of the Future into its scope, from a coroutine, unless somebody has taken it by then. */
+void async_future_deliver_failure(zend_future_t *future);
 zend_object *async_new_future_obj(zend_future_t *future);
 /* Internal helper functions */
 async_future_state_t *async_future_state_create(void);

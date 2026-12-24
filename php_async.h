@@ -166,8 +166,6 @@ HashTable deadlock_channels;
 HashTable thread_channels;
 /* Entries of thread_channels at which those nobody else holds are dropped */
 uint32_t thread_channels_sweep_at;
-/* Messages of the failures that nobody has taken yet, by the address of the Future's event */
-HashTable future_messages;
 /* Channels waiting for thread_channel_destroy(), and whether it is at work */
 struct _async_thread_channel_s *dead_channels;
 bool destroying_channels;
