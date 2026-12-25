@@ -16,8 +16,8 @@ foreach ([0, 8] as $concurrency) {
     echo "-- concurrency $concurrency\n";
     $pool = new ThreadPool(1, 16, coroutine: true, concurrency: $concurrency);
     $tasks = [
-        'returns' => $pool->submit(static function (): string { delay(30); return 'late'; }),
-        'throws' => $pool->submit(static function (): void { delay(30); throw new RuntimeException('late'); }),
+        'returns' => $pool->submit(static function (): string { delay(5000); return 'late'; }),
+        'throws' => $pool->submit(static function (): void { delay(5000); throw new RuntimeException('late'); }),
         'waits' => $pool->submit(static function (): void { delay(60000); }),
     ];
 
