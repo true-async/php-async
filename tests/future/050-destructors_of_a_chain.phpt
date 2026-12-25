@@ -38,7 +38,7 @@ foreach ([false, true] as $fails) {
         $last = $source->map(static fn() => new Lease($fails))->map(static fn() => 'used');
         $state->complete(1);
         echo await($last), "\n";
-        delay(10);
+        delay(500);
         echo "source goes\n";
     });
     await($coroutine);

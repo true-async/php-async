@@ -14,7 +14,7 @@ use function Async\delay;
 
 $group = new TaskGroup();
 $group->spawn(static function (): void {
-    delay(10);
+    delay(500);
 });
 delay(1);
 $weak = WeakReference::create($group);

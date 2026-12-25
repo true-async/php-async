@@ -49,7 +49,7 @@ await($scope->spawn(static function (): void {
     echo "Cancelled while the callback waits\n";
     $state = new FutureState();
     $mapped = (new Future($state))->map(static function (): void {
-        delay(5);
+        delay(200);
         throw new RuntimeException('nobody listens');
     });
     $state->complete(1);
@@ -62,7 +62,7 @@ await($scope->spawn(static function (): void {
         echo $e->getMessage(), "\n";
     }
 
-    delay(20);
+    delay(1000);
 }));
 echo "end\n";
 
