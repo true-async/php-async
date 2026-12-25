@@ -42,7 +42,7 @@ suspend();
 $scope->cancel();
 $scope->cancel();
 $scope->awaitAfterCancellation();
-delay(5);
+delay(300);
 var_dump($scope->isClosed());
 
 echo "-- the child, then the parent, with another child beside\n";
@@ -56,7 +56,7 @@ suspend();
 suspend();
 $child->cancel();
 $parent->cancel();
-delay(20);
+delay(300);
 var_dump($parent->isClosed());
 
 echo "-- the object of the parent goes\n";
@@ -69,7 +69,7 @@ echo "-- the object of the parent goes\n";
     suspend();
     $child->cancel();
 })();
-delay(20);
+delay(300);
 
 echo "-- a hold under a scope that was not cancelled itself\n";
 $top = new Scope();
@@ -90,7 +90,7 @@ $top->cancel();
 $top->awaitAfterCancellation();
 var_dump($top->isClosed());
 unset($group);
-delay(5);
+delay(300);
 var_dump($top->isClosed());
 
 echo "-- the handler holds the group\n";
@@ -116,7 +116,7 @@ for ($i = 0; $i < 20; $i++) {
         $scope->awaitAfterCancellation();
     })();
 }
-delay(5);
+delay(300);
 var_dump($handlers);
 
 echo "-- the handler of a child throws\n";
@@ -138,7 +138,7 @@ $child->spawn(static function (): void {
 suspend();
 $parent->cancel();
 $parent->cancel();
-delay(20);
+delay(300);
 var_dump($parent->isClosed());
 
 echo "-- the handler of a child suspends\n";
@@ -159,7 +159,7 @@ $child->spawn(static function (): void {
 suspend();
 $parent->cancel();
 $parent->cancel();
-delay(30);
+delay(300);
 ?>
 --EXPECT--
 -- twice

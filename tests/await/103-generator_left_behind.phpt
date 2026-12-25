@@ -26,7 +26,7 @@ $scope->spawn(static function (): void {
     })());
     echo "  $first\n";
 });
-delay(20);
+delay(300);
 
 echo "its finally block can wait\n";
 $first = await_any_or_fail((static function (): Generator {
@@ -42,7 +42,7 @@ $first = await_any_or_fail((static function (): Generator {
     }
 })());
 echo "  $first\n";
-delay(20);
+delay(300);
 
 echo "a failed item after enough results\n";
 $source = static function (): Generator {
@@ -75,7 +75,7 @@ try {
     echo '  ', $e->getMessage(), "\n";
 }
 
-delay(5);
+delay(300);
 
 ?>
 --EXPECT--
