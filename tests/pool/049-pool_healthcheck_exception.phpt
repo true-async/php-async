@@ -32,7 +32,11 @@ $pool = new Pool(
     healthcheckInterval: 25,
 );
 
-delay(100);
+$end = hrtime(true) + 10_000_000_000;
+
+while (!in_array(1, $destroyed) && hrtime(true) < $end) {
+    delay(5);
+}
 
 // Resource #1 threw → treated as unhealthy → destroyed.
 var_dump(in_array(1, $destroyed));

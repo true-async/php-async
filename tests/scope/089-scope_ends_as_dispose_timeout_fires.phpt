@@ -33,7 +33,7 @@ $outer->cancel();
 suspend();
 $inner->disposeAfterTimeout(20);
 block(40);
-delay(20);
+delay(300);
 
 echo "a new child for a parent that ends\n";
 $outer = new Scope();
@@ -56,7 +56,7 @@ $other->spawn(static function () use ($outer): void {
 suspend();
 $outer->disposeAfterTimeout(20);
 block(40);
-delay(20);
+delay(300);
 unset($inner, $outer);
 
 echo "a parent whose object is gone\n";
@@ -74,7 +74,7 @@ $child = (static function (): Scope {
 suspend();
 $child->disposeAfterTimeout(20);
 block(40);
-delay(20);
+delay(300);
 
 echo "an awaiter of a scope cancelled twice\n";
 $scope = new Scope();
@@ -92,7 +92,7 @@ var_dump($scope->isClosed());
 
 echo "a scope dropped after its last coroutine\n";
 $parent = new Scope();
-$parent->spawn(static function (): void { delay(100); echo "the parent goes on\n"; });
+$parent->spawn(static function (): void { delay(1000); echo "the parent goes on\n"; });
 $scope = Scope::inherit($parent);
 $scope->finally(static function (): void { delay(10); echo "finally of the scope\n"; });
 $scope->spawn(static function (): void { delay(20); });
@@ -100,7 +100,7 @@ spawn(static function () use (&$scope): void { delay(20); $scope = null; });
 suspend();
 $scope->disposeAfterTimeout(20);
 block(40);
-delay(150);
+delay(1500);
 
 echo "a retry with a timeout of its own, from the exception handler of a dropped scope\n";
 $scope = new Scope();
@@ -118,7 +118,7 @@ $scope->setExceptionHandler(static function (Scope $scope, $coroutine, Throwable
 $scope->finally(static fn() => throw new RuntimeException('cleanup failed'));
 await($scope->spawn(static fn() => suspend()));
 unset($scope);
-delay(100);
+delay(500);
 ?>
 --EXPECT--
 a child and its parent

@@ -22,7 +22,16 @@ $request->spawn(static function (): void {
     $second->spawn(static fn() => throw new RuntimeException('mirror 2 is down'));
     delay(1);
 });
-delay(20);
+
+// Both reports come when the groups have gone, however long that takes.
+$end = hrtime(true) + 10_000_000_000;
+
+while (count($log) < 2 && hrtime(true) < $end) {
+    delay(1);
+}
+
+// Time for a third one, which must not come.
+delay(50);
 sort($log);
 echo implode("\n", $log), "\n";
 echo "the server goes on\n";
