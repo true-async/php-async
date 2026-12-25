@@ -42,6 +42,19 @@ $write('awaits', <<<'CODE'
     CODE);
 echo outcome(spawn(fn () => require_once "$dir/awaits.php")), "\n";
 
+/* Serves until its handler is done, and nobody awaits the handler. */
+$write('server', <<<'CODE'
+    $value = null;
+    Async\spawn(function () use (&$value) {
+        $value = require_once __FILE__;
+    });
+    while ($value === null) {
+        Async\suspend();
+    }
+    return 'handler: ' . var_export($value, true);
+    CODE);
+echo outcome(spawn(fn () => require_once "$dir/server.php")), "\n";
+
 $write('fiber', <<<'CODE'
     $fiber = new Fiber(function () {
         Fiber::suspend(require_once __FILE__);
@@ -62,4 +75,5 @@ handled true
 true true
 bool(true)
 'child: true'
+'handler: true'
 'truetrue'
