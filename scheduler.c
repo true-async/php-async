@@ -1400,11 +1400,12 @@ void bailout_all_coroutines(void)
 				async_coroutine->coroutine.waker->status = ZEND_ASYNC_WAKER_RESULT;
 			}
 
+			ZEND_COROUTINE_SET_BAILOUT(&async_coroutine->coroutine);
+
 			if (async_coroutine->fiber_context) {
 				ZEND_ASYNC_CURRENT_COROUTINE = &async_coroutine->coroutine;
 				fiber_switch_context_ex(async_coroutine, ZEND_FIBER_TRANSFER_FLAG_BAILOUT);
 			} else {
-				ZEND_COROUTINE_SET_BAILOUT(&async_coroutine->coroutine);
 				async_coroutine_finalize(async_coroutine);
 			}
 		}
