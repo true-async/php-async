@@ -127,6 +127,11 @@ zend_object *zend_exception_merge(zend_object *exception, bool to_previous, bool
 
 	if (exception == *exception_ptr) {
 		*exception_ptr = NULL;
+
+		if (transfer_error) {
+			OBJ_RELEASE(exception);
+		}
+
 		return exception;
 	}
 

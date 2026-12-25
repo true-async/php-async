@@ -857,6 +857,9 @@ static void future_failure_coroutine_entry(void)
 		return;
 	}
 
+	/* What a handler of the scope has thrown takes its place. */
+	exception = zend_exception_merge(exception, true, true);
+
 	if (is_script_over) {
 		future_failure_report(exception, true);
 		return;

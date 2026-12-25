@@ -1124,7 +1124,7 @@ void async_coroutine_finalize(async_coroutine_t *coroutine)
 
 		// Before the exception leads to graceful termination,
 		// we give one last chance to handle it using Scope handlers.
-		if (exception != NULL &&
+		if (exception != NULL && false == coroutine->exception_refused &&
 			ZEND_ASYNC_SCOPE_CATCH(coroutine->coroutine.scope,
 								   &coroutine->coroutine,
 								   NULL,
@@ -1138,6 +1138,14 @@ void async_coroutine_finalize(async_coroutine_t *coroutine)
 
 		/* A handler of the scope has called exit(): what follows is not done over a pending token. */
 		exit_called = coroutine_take_exit(coroutine) || exit_called;
+
+		/* A handler has thrown an exception of its own. That is not what an await() of the coroutine gives, so nobody can
+		 * take it any more. */
+		const bool is_from_handler = exception != NULL && EG(exception) != NULL;
+
+		if (UNEXPECTED(is_from_handler)) {
+			exception = zend_exception_merge(exception, true, true);
+		}
 
 		/* Nobody else holds the coroutine, and its object goes next. What it owns is released while it is still in its
 		 * scope: whoever waits for the scope waits for the destructors too. */
@@ -1159,7 +1167,7 @@ void async_coroutine_finalize(async_coroutine_t *coroutine)
 		// Fiber-backed coroutines also surface eagerly: the fiber awaits via its
 		// yield_event, not the coroutine handle, so a late await() never arrives.
 		// Otherwise the handle is alive and the exception waits for await() or dtor.
-		if (exception != NULL && (GC_REFCOUNT(&coroutine->std) <= 1 ||
+		if (exception != NULL && (is_from_handler || GC_REFCOUNT(&coroutine->std) <= 1 ||
 								  ZEND_COROUTINE_IS_MAIN(&coroutine->coroutine) ||
 								  ZEND_COROUTINE_IS_FIBER(&coroutine->coroutine))) {
 			ZEND_ASYNC_EVENT_SET_EXC_CAUGHT(&coroutine->coroutine.event);
@@ -1943,6 +1951,9 @@ static void finally_handlers_iterator_dtor(zend_async_iterator_t *zend_iterator)
 
 	// Throw CompositeException if any exceptions were collected
 	if (context->composite_exception != NULL) {
+		zend_coroutine_t *const current = ZEND_ASYNC_IS_SCHEDULER_CONTEXT ? NULL : ZEND_ASYNC_CURRENT_COROUTINE;
+		const bool was_cancelled = current != NULL && current->exception != NULL;
+
 		// The handlers of a scope, a TaskGroup or a thread belong to no coroutine: the current one, the last
 		// of those started for them, is reported then.
 		zend_coroutine_t *coroutine =
@@ -1956,6 +1967,19 @@ static void finally_handlers_iterator_dtor(zend_async_iterator_t *zend_iterator)
 								   ZEND_ASYNC_SCOPE_IS_DISPOSE_SAFELY(&scope->scope))) {
 			OBJ_RELEASE(context->composite_exception);
 			context->composite_exception = NULL;
+		} else {
+			/* What a handler of the scope has thrown takes its place. The end of the coroutine does not call the
+			 * handlers again. */
+			context->composite_exception = zend_exception_merge(context->composite_exception, true, true);
+
+			if (current != NULL) {
+				((async_coroutine_t *) current)->exception_refused = true;
+			}
+
+			/* The failure has cancelled the scope, and this coroutine is in it. */
+			if (current != NULL && false == was_cancelled && current->exception != NULL) {
+				async_coroutine_cancelled_while_unwinding(current);
+			}
 		}
 	}
 
