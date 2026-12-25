@@ -1971,11 +1971,27 @@ static void scope_check_completion_and_notify(async_scope_t *scope, bool with_zo
 	}
 }
 
+/* Whether the handler that runs in the current coroutine was told to end while it waited. */
+static zend_always_inline bool is_handler_told_to_end(void)
+{
+	const async_coroutine_t *const coroutine = (async_coroutine_t *) ZEND_ASYNC_CURRENT_COROUTINE;
+
+	if (UNEXPECTED(coroutine == NULL)) {
+		return false;
+	}
+
+	return ZEND_COROUTINE_IS_FINISHED(&coroutine->coroutine) ? coroutine->end_cancelled
+															 : async_coroutine_is_told_to_end(&coroutine->coroutine);
+}
+
 /* Calls an exception handler of a scope. Returns whether it has taken the exception; one that has thrown has not, and what
  * it threw stays in EG(exception). An exit() in it does take it: the token stays too and unwinds the coroutine, whose end
- * tells an exit() from the memory limit and a forced termination. */
+ * tells an exit() from the memory limit and a forced termination. So does a handler that ends by the cancellation it was
+ * told to end with: as with finally() handlers, that is no failure of it. */
 static bool call_exception_handler(const zend_fcall_info *handler, zend_fcall_info_cache *handler_cache, zval *parameters)
 {
+	zend_coroutine_t *const coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
+	const bool is_finished = coroutine != NULL && ZEND_COROUTINE_IS_FINISHED(coroutine);
 	zval retval;
 
 	/* A copy: the handler may wait, and another coroutine may call it meanwhile. */
@@ -1984,14 +2000,31 @@ static bool call_exception_handler(const zend_fcall_info *handler, zend_fcall_in
 	fci.param_count = 3;
 	fci.params = parameters;
 
+	if (is_finished) {
+		ZEND_COROUTINE_SET_IN_HANDLER(coroutine);
+	}
+
 	const zend_result result = zend_call_function(&fci, handler_cache);
 	zval_ptr_dtor(&retval);
+
+	if (is_finished) {
+		ZEND_COROUTINE_CLR_IN_HANDLER(coroutine);
+	}
 
 	if (EXPECTED(EG(exception) == NULL)) {
 		return result == SUCCESS;
 	}
 
-	return zend_is_unwind_exit(EG(exception)) || zend_is_graceful_exit(EG(exception));
+	if (zend_is_unwind_exit(EG(exception)) || zend_is_graceful_exit(EG(exception))) {
+		return true;
+	}
+
+	if (is_handler_told_to_end() && async_find_only_cancellation(EG(exception)) != NULL) {
+		zend_clear_exception();
+		return true;
+	}
+
+	return false;
 }
 
 /* Returns false when no handler of the scope has taken the exception. If one has thrown, EG(exception) is then what the last

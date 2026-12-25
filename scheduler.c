@@ -110,6 +110,25 @@ static zend_always_inline void process_resumed_coroutines(void);
 static void shutdown_timer_start(void);
 static zend_object *new_shutdown_cancellation(zend_string *filename, zend_long lineno);
 
+/* The end of the script, for one coroutine: protection from cancellation does not apply any more. In a finished one an
+ * exception handler of its scope may still wait, or an output callback: it gets the cancellation there. ZEND_ASYNC_CANCEL()
+ * leaves it alone, since the work of the coroutine is over, and the failure being handled cancels the scope too. Takes the
+ * reference. */
+static void tell_to_end(zend_coroutine_t *coroutine, zend_object *cancellation)
+{
+	ZEND_COROUTINE_CLR_PROTECTED(coroutine);
+
+	if (EXPECTED(false == ZEND_COROUTINE_IS_FINISHED(coroutine))) {
+		ZEND_ASYNC_CANCEL(coroutine, cancellation, true);
+	} else if (async_coroutine_is_end_waiting(coroutine)) {
+		((async_coroutine_t *) coroutine)->end_cancelled = true;
+		ZEND_ASYNC_WAKER_APPLY_CANCELLATION(coroutine->waker, cancellation, true);
+		async_scheduler_coroutine_enqueue(coroutine);
+	} else {
+		OBJ_RELEASE(cancellation);
+	}
+}
+
 static void async_reactor_tick(void)
 {
 	ZEND_ASYNC_SCHEDULER_CONTEXT = true;
@@ -922,6 +941,12 @@ static void cancel_zombies(void)
 		coroutine->orphan_cancelled = true;
 		ASYNC_G(orphan_cancelled_count)++;
 
+		if (UNEXPECTED(ZEND_COROUTINE_IS_FINISHED(&coroutine->coroutine))) {
+			GC_ADDREF(cancellation);
+			tell_to_end(&coroutine->coroutine, cancellation);
+			continue;
+		}
+
 		if (coroutine->cancellation_thrown) {
 			continue;
 		}
@@ -1067,13 +1092,7 @@ static bool resolve_deadlocks(void)
 
 		ZEND_ASSERT(coroutine->coroutine.waker != NULL && "The Coroutine has no waker object");
 
-		// In case a deadlock condition is detected, cancellation protection flags no longer apply.
-		if (ZEND_COROUTINE_IS_PROTECTED(&coroutine->coroutine)) {
-			ZEND_COROUTINE_CLR_PROTECTED(&coroutine->coroutine);
-		}
-
-		ZEND_ASYNC_CANCEL(
-				&coroutine->coroutine, async_new_exception(async_ce_cancellation_exception, "Deadlock detected"), true);
+		tell_to_end(&coroutine->coroutine, async_new_exception(async_ce_cancellation_exception, "Deadlock detected"));
 
 		if (UNEXPECTED(EG(exception) != NULL)) {
 			process_resumed_coroutines();
@@ -1100,9 +1119,14 @@ typedef struct {
 	uint32_t fires;
 } shutdown_timer_callback_t;
 
-/* The shutdown has spared these: they are told to end when the grace is over, and terminated after another one. */
-static bool is_spared_by_shutdown(const async_coroutine_t *coroutine)
+/* Nobody has told these to end yet: they are told when the grace is over, and terminated after another one. The shutdown has
+ * spared them; in a finished coroutine it is code that waits since, such as an exception handler of its scope. */
+static bool is_spared(const async_coroutine_t *coroutine)
 {
+	if (UNEXPECTED(ZEND_COROUTINE_IS_FINISHED(&coroutine->coroutine))) {
+		return async_coroutine_is_end_waiting(&coroutine->coroutine) && false == coroutine->end_cancelled;
+	}
+
 	return coroutine->runs_finally_handlers && false == coroutine->cancellation_thrown;
 }
 
@@ -1122,15 +1146,17 @@ static void shutdown_timer_callback(zend_async_event_t *event,
 
 	if (false == zombies_only) {
 		ASYNC_G(shutdown_grace_over) = true;
-
-		ZEND_HASH_FOREACH_VAL(&ASYNC_G(coroutines), current)
-		{
-			if (is_spared_by_shutdown(Z_PTR_P(current))) {
-				count--;
-			}
-		}
-		ZEND_HASH_FOREACH_END();
 	}
+
+	ZEND_HASH_FOREACH_VAL(&ASYNC_G(coroutines), current)
+	{
+		const async_coroutine_t *coroutine = Z_PTR_P(current);
+
+		if ((false == zombies_only || coroutine->orphan_cancelled) && is_spared(coroutine)) {
+			count--;
+		}
+	}
+	ZEND_HASH_FOREACH_END();
 
 	shutdown_timer_callback_t *timer_callback = (shutdown_timer_callback_t *) callback;
 
@@ -1159,9 +1185,10 @@ static void shutdown_timer_callback(zend_async_event_t *event,
 			continue;
 		}
 
-		if (false == zombies_only && is_spared_by_shutdown(coroutine)) {
+		if (is_spared(coroutine)) {
 			/* One that has not started yet is in the queue and gets its turn first. */
-			if (false == ZEND_COROUTINE_IS_STARTED(&coroutine->coroutine)) {
+			if (false == ZEND_COROUTINE_IS_STARTED(&coroutine->coroutine)
+				&& false == ZEND_COROUTINE_IS_FINISHED(&coroutine->coroutine)) {
 				continue;
 			}
 
@@ -1173,8 +1200,7 @@ static void shutdown_timer_callback(zend_async_event_t *event,
 				cancellation = new_shutdown_cancellation(NULL, 0);
 			}
 
-			ZEND_COROUTINE_CLR_PROTECTED(&coroutine->coroutine);
-			ZEND_ASYNC_CANCEL(&coroutine->coroutine, cancellation, true);
+			tell_to_end(&coroutine->coroutine, cancellation);
 		} else {
 			async_coroutine_terminate(&coroutine->coroutine, exit_token);
 		}
@@ -1298,18 +1324,16 @@ static void cancel_queued_coroutines(zend_object *cancellation, const bool only_
 	{
 		zend_coroutine_t *coroutine = Z_PTR_P(current);
 
-		/* Its exception handler runs while it is finalized, and may ask for this shutdown. */
-		if (ZEND_COROUTINE_IS_FINISHED(coroutine)) {
-			continue;
-		}
+		/* Its exception handler runs while it is finalized, and may ask for this shutdown. One that waits is told to end. */
+		const bool is_finished = ZEND_COROUTINE_IS_FINISHED(coroutine);
 
-		if (only_new && ((async_coroutine_t *) coroutine)->cancellation_thrown) {
+		if (only_new && (is_finished || ((async_coroutine_t *) coroutine)->cancellation_thrown)) {
 			continue;
 		}
 
 		/* Those that already waited when the shutdown began are cancelled like any coroutine. Nothing may run on
 		 * after a fatal error. */
-		if (((async_coroutine_t *) coroutine)->runs_finally_handlers && false == CG(unclean_shutdown) &&
+		if (((async_coroutine_t *) coroutine)->runs_finally_handlers && false == CG(unclean_shutdown) && false == is_finished &&
 			(only_new || false == ZEND_COROUTINE_IS_STARTED(coroutine))) {
 			continue;
 		}
@@ -1322,7 +1346,7 @@ static void cancel_queued_coroutines(zend_object *cancellation, const bool only_
 			cancellation_exception = new_shutdown_cancellation(filename, lineno);
 		}
 
-		if (false == ZEND_COROUTINE_IS_STARTED(coroutine)) {
+		if (false == ZEND_COROUTINE_IS_STARTED(coroutine) && false == is_finished) {
 			// No need to cancel the fiber if it has not been started.
 			coroutine->waker->status = ZEND_ASYNC_WAKER_IGNORED;
 			ZEND_COROUTINE_SET_CANCELLED(coroutine);
@@ -1333,12 +1357,7 @@ static void cancel_queued_coroutines(zend_object *cancellation, const bool only_
 				OBJ_RELEASE(cancellation_exception);
 			}
 		} else {
-			// In case a deadlock condition is detected, cancellation protection flags no longer apply.
-			if (ZEND_COROUTINE_IS_PROTECTED(coroutine)) {
-				ZEND_COROUTINE_CLR_PROTECTED(coroutine);
-			}
-
-			ZEND_ASYNC_CANCEL(coroutine, cancellation_exception, true);
+			tell_to_end(coroutine, cancellation_exception);
 		}
 
 		if (*exception) {
@@ -1398,7 +1417,9 @@ void bailout_all_coroutines(void)
 			zend_coroutine_t *coroutine = Z_PTR_P(current);
 			async_coroutine_t *async_coroutine = (async_coroutine_t *) coroutine;
 
-			if (ZEND_COROUTINE_IS_FINISHED(coroutine) || ZEND_ASYNC_WAKER_IN_QUEUE(coroutine->waker)) {
+			/* A finished one may still wait, in an exception handler of its scope. */
+			if (ZEND_ASYNC_WAKER_IN_QUEUE(coroutine->waker) ||
+				(ZEND_COROUTINE_IS_FINISHED(coroutine) && false == async_coroutine_is_end_waiting(coroutine))) {
 				continue;
 			}
 

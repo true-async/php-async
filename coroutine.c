@@ -1181,6 +1181,10 @@ void async_coroutine_finalize(async_coroutine_t *coroutine)
 	zend_catch
 	{
 		do_bailout = true;
+
+		/* It may have ended code that waited here, for a timer that would keep the event loop alive. */
+		ZEND_ASYNC_WAKER_DESTROY(&coroutine->coroutine);
+		ZEND_COROUTINE_CLR_IN_HANDLER(&coroutine->coroutine);
 	}
 	zend_end_try();
 
@@ -1689,6 +1693,11 @@ bool async_hold_cancellation(const bool hold)
 void async_coroutine_terminate(zend_coroutine_t *coroutine, zend_object *exit_token)
 {
 	if (ZEND_COROUTINE_IS_FINISHED(coroutine)) {
+		if (async_coroutine_is_end_waiting(coroutine)) {
+			((async_coroutine_t *) coroutine)->terminated = true;
+			ZEND_ASYNC_RESUME_WITH_ERROR(coroutine, exit_token, false);
+		}
+
 		return;
 	}
 

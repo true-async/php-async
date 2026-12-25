@@ -97,6 +97,10 @@ struct _async_coroutine_s
 	/* The handlers of its scope have had the exception it ends with, and none has taken it: they are not called again. */
 	bool exception_refused;
 
+	/* The end of the script has told the code to end that waits in this finished coroutine: see
+	 * async_coroutine_is_end_waiting(). */
+	bool end_cancelled;
+
 	/* How many await functions that collect errors instead of throwing them were given this coroutine and had
 	 * enough results before it ended: an exception it still throws counts as handled if there is one. */
 	uint32_t late_error_ignored;
@@ -150,6 +154,13 @@ static zend_always_inline bool async_coroutine_is_told_to_end(const zend_corouti
 			&& (false == ZEND_COROUTINE_IS_ZOMBIE(coroutine) || ((const async_coroutine_t *) coroutine)->cancellation_thrown);
 }
 
+/* Whether code of the script still waits in a finished coroutine: an exception handler of its scope, an output callback. */
+static zend_always_inline bool async_coroutine_is_end_waiting(const zend_coroutine_t *coroutine)
+{
+	return ZEND_COROUTINE_IS_FINISHED(coroutine)
+			&& (coroutine->waker->status == ZEND_ASYNC_WAKER_WAITING || coroutine->waker->status == ZEND_ASYNC_WAKER_QUEUED);
+}
+
 bool async_event_is_coroutine(const zend_async_event_t *event);
 bool async_coroutine_resume(zend_coroutine_t *coroutine, zend_object *error, const bool transfer_error);
 bool async_coroutine_cancel(zend_coroutine_t *zend_coroutine,
@@ -169,7 +180,8 @@ bool async_hold_cancellation(bool hold);
  * A coroutine that never ran is cancelled. A started one loses its cancellation
  * protection and is resumed with `exit_token`, an UnwindExit object the caller
  * owns: catch blocks do not take it and finally blocks do not run; destructors
- * do. Its awaiters see an AsyncCancellation. A finished coroutine is left alone.
+ * do. Its awaiters see an AsyncCancellation. In a finished one that ends the
+ * code of the script that still waits in it.
  * Nothing ends inside this call: the coroutine unwinds when the scheduler next resumes it,
  * and a destructor that suspends keeps it alive until it is terminated again.
  */
