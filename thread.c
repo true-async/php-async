@@ -3401,12 +3401,14 @@ void async_thread_create_closure(
  * intentionally not touched here — the caller hands the transferred values
  * to the parent event under a lock once the whole run is finished.
  *
+ * @param context        Of the thread
  * @param copy           Deep-copied closure from snapshot
  * @param out_exception  Output: transferred (persistent) exception on failure
  * @param retval         Output: return value (UNDEF on exception or void return)
  * @return true on success, false if exception was captured
  */
 static bool thread_call_closure(
+	zend_async_thread_context_t *context,
 	const async_thread_closure_copy_t *copy,
 	zend_object **out_exception,
 	zval *retval)
@@ -3443,7 +3445,18 @@ static bool thread_call_closure(
 	/* EG(exception) is set when closure creation failed (e.g. scope class
 	 * missing in this thread) or the closure threw — no bailout occurred. */
 	const bool has_exception = EG(exception) != NULL;
-	if (UNEXPECTED(has_exception)) {
+	if (UNEXPECTED(has_exception && thread_is_exit_token(EG(exception)))) {
+		/* exit() and the memory limit unwind with a token that is no exception: reported as a bailout is. */
+		zend_clear_exception();
+
+		if (ZEND_HAS_OOM() && PG(last_error_message) != NULL) {
+			context->bailout_error_message = pestrdup(ZSTR_VAL(PG(last_error_message)), 1);
+		} else {
+			context->bailout_error_message = pestrdup("The thread was terminated via exit()", 1);
+			/* It ends the other coroutines of the thread, as those of a script. */
+			ZEND_ASYNC_SHUTDOWN();
+		}
+	} else if (UNEXPECTED(has_exception)) {
 		zval exception_zval, transferred_exception;
 		ZVAL_OBJ_COPY(&exception_zval, EG(exception));
 		zend_clear_exception();
@@ -3583,13 +3596,13 @@ void async_thread_run(void *arg)
 
 		/* Bootloader (optional) */
 		if (snapshot->bootloader.func != NULL) {
-			if (!thread_call_closure(&snapshot->bootloader, &thread_exception, &retval)) {
+			if (!thread_call_closure(context, &snapshot->bootloader, &thread_exception, &retval)) {
 				goto cleanup;
 			}
 		}
 
 		/* Entry closure */
-		if (thread_call_closure(&snapshot->entry, &thread_exception, &retval)) {
+		if (thread_call_closure(context, &snapshot->entry, &thread_exception, &retval)) {
 			if (!Z_ISUNDEF(retval)) {
 				async_thread_transfer_zval(&thread_result, &retval);
 
