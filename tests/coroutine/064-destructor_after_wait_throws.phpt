@@ -9,6 +9,7 @@ use Async\Scope;
 use function Async\await;
 use function Async\delay;
 use function Async\spawn;
+use function Async\suspend;
 
 class Slow
 {
@@ -48,7 +49,12 @@ delay(500);
 
 /* A cancellation comes while the destructor waits: again as with a variable. */
 $coroutine = spawn(fn($argument) => 5, new Slow('cancelled'));
-delay(1);
+
+/* Cancelled before it starts, it would let the destructor end. */
+while (!$coroutine->isStarted()) {
+    suspend();
+}
+
 $coroutine->cancel();
 
 try {
