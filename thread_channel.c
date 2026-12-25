@@ -608,8 +608,6 @@ static void async_thread_channel_dtor_object(zend_object *object)
 		unregister_trigger(&obj->channel->sender_triggers, obj);
 		ASYNC_MUTEX_UNLOCK(obj->channel->mutex);
 	}
-
-	zend_object_std_dtor(object);
 }
 
 /* Drops a reference, and the channel with its messages when only the registry of this thread is left. Others may wait
@@ -651,6 +649,8 @@ static zend_object *async_thread_channel_transfer_obj(
 static void async_thread_channel_free_object(zend_object *object)
 {
 	thread_channel_object_t *obj = ASYNC_THREAD_CHANNEL_FROM_OBJ(object);
+
+	zend_object_std_dtor(object);
 
 	if (obj->event != NULL) {
 		obj->event->dispose(obj->event);

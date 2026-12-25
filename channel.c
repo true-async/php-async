@@ -911,13 +911,14 @@ static void async_channel_dtor_object(zend_object *object)
 	async_channel_t *channel = ASYNC_CHANNEL_FROM_OBJ(object);
 
 	channel_close(channel, CHANNEL_CLOSE_DISPOSED);
-
-	zend_object_std_dtor(object);
 }
 
 static void async_channel_free_object(zend_object *object)
 {
 	async_channel_t *channel = ASYNC_CHANNEL_FROM_OBJ(object);
+
+	/* First: the destructor of a value below must not get the channel from a weak reference. */
+	zend_object_std_dtor(object);
 
 	channel_unbind_from_owner_scope(channel);
 	channel_disarm_deadlock_timer(channel);
