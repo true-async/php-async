@@ -961,6 +961,24 @@ void async_coroutine_set_background(async_coroutine_t *coroutine)
 	ASYNC_G(background_coroutines)++;
 }
 
+/* Takes the token that exit() unwinds with out of EG(exception), if it is there. Returns whether it was an exit(): a
+ * memory-limit error and a forced termination unwind with it too, and a graceful exit ends only its coroutine. */
+static bool coroutine_take_exit(const async_coroutine_t *coroutine)
+{
+	const zend_object *const token = EG(exception);
+
+	if (EXPECTED(token == NULL) || (false == zend_is_unwind_exit(token) && false == zend_is_graceful_exit(token))) {
+		return false;
+	}
+
+	const bool is_exit = zend_is_unwind_exit(token) && false == ZEND_HAS_OOM() && false == coroutine->terminated;
+
+	ASYNC_G(exit_called) = ASYNC_G(exit_called) || is_exit;
+	zend_clear_exception();
+
+	return is_exit;
+}
+
 void async_coroutine_finalize(async_coroutine_t *coroutine)
 {
 	// Before finalizing the coroutine
@@ -1118,6 +1136,9 @@ void async_coroutine_finalize(async_coroutine_t *coroutine)
 			exception = NULL;
 		}
 
+		/* A handler of the scope has called exit(): what follows is not done over a pending token. */
+		exit_called = coroutine_take_exit(coroutine) || exit_called;
+
 		/* Nobody else holds the coroutine, and its object goes next. What it owns is released while it is still in its
 		 * scope: whoever waits for the scope waits for the destructors too. */
 		if (GC_REFCOUNT(&coroutine->std) == 1 && coroutine_has_values(coroutine) &&
@@ -1155,12 +1176,7 @@ void async_coroutine_finalize(async_coroutine_t *coroutine)
 	}
 	zend_end_try();
 
-	if (UNEXPECTED(*exception_ptr && (zend_is_graceful_exit(*exception_ptr) || zend_is_unwind_exit(*exception_ptr)))) {
-		exit_called = exit_called
-				|| (zend_is_unwind_exit(*exception_ptr) && false == ZEND_HAS_OOM() && false == coroutine->terminated);
-		ASYNC_G(exit_called) = ASYNC_G(exit_called) || exit_called;
-		zend_clear_exception();
-	}
+	exit_called = coroutine_take_exit(coroutine) || exit_called;
 
 	if (EXPECTED(ZEND_ASYNC_SCHEDULER != &coroutine->coroutine)) {
 		// Permanently remove the coroutine from the Scheduler.

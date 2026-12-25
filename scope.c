@@ -1778,18 +1778,19 @@ static HashTable *scope_object_gc(zend_object *object, zval **table, int *num)
 static void scope_object_free(zend_object *object)
 {
 	async_scope_object_t *scope_object = (async_scope_object_t *) object;
-
 	async_scope_t *scope = scope_object->scope;
 
-	if (scope == NULL) {
-		return;
+	if (scope != NULL) {
+		scope_object->scope = NULL;
+		scope->scope.scope_object = NULL;
 	}
 
-	scope_object->scope = NULL;
-	scope->scope.scope_object = NULL;
-	zend_object_std_dtor(&scope_object->std);
+	zend_object_std_dtor(object);
 
-	scope_dispose_with_object(scope);
+	/* The destructor has done it, unless a fatal error has kept it from running. */
+	if (scope != NULL) {
+		scope_dispose_with_object(scope);
+	}
 }
 
 void async_register_scope_ce(void)
@@ -1958,6 +1959,14 @@ static void scope_check_completion_and_notify(async_scope_t *scope, bool with_zo
 	}
 }
 
+/* Whether the handler has taken the exception. An exit() in it does too: the token stays in EG(exception) and unwinds
+ * the coroutine, whose end tells an exit() from the memory limit and a forced termination. */
+static zend_always_inline bool is_exception_taken(const zend_result result)
+{
+	return result == SUCCESS &&
+		(EG(exception) == NULL || zend_is_unwind_exit(EG(exception)) || zend_is_graceful_exit(EG(exception)));
+}
+
 static zend_always_inline bool try_to_handle_exception(async_scope_t *current_scope,
 													   async_scope_t *from_scope,
 													   zend_object *exception,
@@ -2031,7 +2040,7 @@ static zend_always_inline bool try_to_handle_exception(async_scope_t *current_sc
 		exception_fci->param_count = 0;
 		exception_fci->params = NULL;
 
-		if (result == SUCCESS && EG(exception) == NULL) {
+		if (is_exception_taken(result)) {
 			if (UNEXPECTED(scope_object != NULL)) {
 				scope_object->scope = NULL; // Clear reference to avoid double release
 				if (GC_REFCOUNT(&scope_object->std) > 1) {
@@ -2059,7 +2068,7 @@ static zend_always_inline bool try_to_handle_exception(async_scope_t *current_sc
 		exception_fci->param_count = 0;
 		exception_fci->params = NULL;
 
-		if (result == SUCCESS && EG(exception) == NULL) {
+		if (is_exception_taken(result)) {
 			if (UNEXPECTED(scope_object != NULL)) {
 				scope_object->scope = NULL;
 				if (GC_REFCOUNT(&scope_object->std) > 1) {
