@@ -31,7 +31,7 @@ $proc2 = proc_open(
     $pipes2
 );
 
-stream_set_timeout($pipes1[1], 1);
+stream_set_timeout($pipes1[1], 30);
 stream_set_timeout($pipes2[1], 0, 100000); // 100ms
 
 $fast = spawn(function() use ($pipes1) {

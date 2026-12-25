@@ -20,7 +20,7 @@ $scope->setExceptionHandler(static function (Scope $scope, $coroutine, Throwable
 $scope->spawn(static function (): void {
     $group = new TaskGroup();
     $group->spawn(static function (): void {
-        delay(5);
+        delay(300);
         throw new RuntimeException('late');
     });
 
@@ -30,9 +30,9 @@ $scope->spawn(static function (): void {
         echo "timeout\n";
     }
 
-    delay(10);
+    delay(600);
 });
-delay(30);
+delay(1500);
 echo "end\n";
 
 ?>

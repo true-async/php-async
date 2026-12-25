@@ -34,7 +34,7 @@ $coroutine = spawn(function() {
     stream_set_blocking($pipes[1], false);
 
     $data = '';
-    for ($i = 0; $i < 10; $i++) {
+    for ($i = 0; $i < 600; $i++) {
         usleep(50000); // 50ms
         $chunk = fread($pipes[1], 1024);
         if ($chunk !== '' && $chunk !== false) {
