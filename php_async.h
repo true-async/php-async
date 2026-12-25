@@ -162,9 +162,10 @@ bool shutdown_grace_over;
  * reason "deadlock_resolved" rather than as a generic Deadlock error. */
 HashTable deadlock_channels;
 
-/* Lower-case names of the classes for which the load of a value has called an autoloader that has not returned.
- * The entries belong to thread.c. */
-HashTable thread_class_loads;
+/* See class_load.h: the lookups that call an autoloader or that a class being linked needs, in all coroutines, and the
+ * one that a coroutine waits in, by the address of the coroutine. */
+struct _async_class_load_s *class_loads;
+HashTable class_waits;
 
 /* Thread channels created on THIS thread (holds a ref each). Closed at this
  * thread's shutdown so workers parked on recv()/send() of a channel whose owner

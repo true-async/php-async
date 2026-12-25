@@ -1366,6 +1366,11 @@ scope_replay(zend_async_event_t *event, zend_async_event_callback_t *callback, z
 	return true;
 }
 
+bool async_event_is_scope(const zend_async_event_t *event)
+{
+	return event->info == scope_info;
+}
+
 static zend_string *scope_info(zend_async_event_t *event)
 {
 	async_scope_t *scope = (async_scope_t *) event;

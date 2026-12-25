@@ -1094,124 +1094,14 @@ static void thread_load_zval_inner(thread_transfer_ctx_t *ctx, zval *dst, const 
 static HashTable *thread_load_hash_table(thread_transfer_ctx_t *ctx, const HashTable *src);
 static zend_object *thread_load_object(thread_transfer_ctx_t *ctx, const zend_object *src);
 
-/* An autoloader that the load of a value has called and that has not returned. */
-typedef struct
-{
-	const zend_coroutine_t *coroutine;
-	/* Completed when the autoloader returns; NULL while no other load waits for that. */
-	zend_future_t *returned;
-} thread_class_load_t;
-
-/* Waits until the load of another coroutine is done with the class. False with an exception, or when waiting is not
- * possible here. */
-static bool thread_class_load_wait(thread_class_load_t *load)
-{
-	zend_coroutine_t *const coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
-
-	if (coroutine == NULL || load->coroutine == coroutine || EG(exception) != NULL || false == async_can_wait()) {
-		return false;
-	}
-
-	if (load->returned == NULL) {
-		load->returned = async_new_future(false, 0);
-		ZEND_FUTURE_SET_IGNORED(load->returned);
-	}
-
-	zend_async_event_t *const event = &load->returned->event;
-	ZEND_ASYNC_EVENT_ADD_REF(event);
-	ZEND_ASYNC_WAKER_NEW(coroutine);
-
-	if (EXPECTED(EG(exception) == NULL)
-		&& EXPECTED(zend_async_resume_when(coroutine, event, false, zend_async_waker_callback_resolve, NULL))) {
-		ZEND_ASYNC_SUSPEND();
-	}
-
-	ZEND_ASYNC_WAKER_DESTROY(coroutine);
-	ZEND_ASYNC_EVENT_RELEASE(event);
-
-	return EG(exception) == NULL;
-}
-
-static void thread_class_load_end(const zend_string *key, const thread_class_load_t *load)
-{
-	zend_hash_del(&ASYNC_G(thread_class_loads), (zend_string *) key);
-
-	if (load->returned == NULL) {
-		return;
-	}
-
-	/* With the exception of the autoloader pending only the first one would be told. */
-	async_exception_stash_t stash;
-	async_exception_stash(&stash);
-
-	zval nothing;
-	ZVAL_NULL(&nothing);
-
-	const bool was_in_scheduler_context = async_scheduler_notify_begin();
-	ZEND_FUTURE_COMPLETE(load->returned, &nothing);
-	async_scheduler_notify_end(was_in_scheduler_context);
-	ZEND_ASYNC_EVENT_RELEASE(&load->returned->event);
-
-	async_exception_unstash(&stash);
-}
-
-/**
- * The class of a value that another thread has sent, or NULL, with an exception if the autoloader threw one.
- *
- * To the engine a class is unknown while its autoloader runs, in whichever coroutine: a second value of the class
- * would be lost while the autoloader waits for the first one. It waits for that autoloader here.
+/* The class of a value that another thread has sent, or NULL, with an exception if the autoloader threw one.
  *
  * @param class_name Persistent and foreign: a lookup needs a local copy
  */
 static zend_class_entry *thread_lookup_class(const zend_string *class_name)
 {
 	zend_string *const name = zend_string_init(ZSTR_VAL(class_name), ZSTR_LEN(class_name), 0);
-	zend_class_entry *ce = zend_lookup_class_ex(name, NULL, ZEND_FETCH_CLASS_NO_AUTOLOAD);
-
-	if (EXPECTED(ce != NULL)) {
-		zend_string_release(name);
-		return ce;
-	}
-
-	zend_string *const key = zend_string_tolower(name);
-	thread_class_load_t *other;
-
-	while (ce == NULL && (other = zend_hash_find_ptr(&ASYNC_G(thread_class_loads), key)) != NULL
-		   && thread_class_load_wait(other)) {
-		ce = zend_lookup_class_ex(name, NULL, ZEND_FETCH_CLASS_NO_AUTOLOAD);
-	}
-
-	if (ce != NULL || EG(exception) != NULL) {
-		goto done;
-	}
-
-	thread_class_load_t load = { .coroutine = ZEND_ASYNC_CURRENT_COROUTINE, .returned = NULL };
-
-	if (UNEXPECTED(zend_hash_add_ptr(&ASYNC_G(thread_class_loads), key, &load) == NULL)) {
-		/* The autoloader of the class loads another value of it. */
-		goto done;
-	}
-
-	volatile bool bailed_out = false;
-
-	zend_try
-	{
-		ce = zend_lookup_class(name);
-	}
-	zend_catch
-	{
-		bailed_out = true;
-	}
-	zend_end_try();
-
-	thread_class_load_end(key, &load);
-
-	if (UNEXPECTED(bailed_out)) {
-		zend_bailout();
-	}
-
-done:
-	zend_string_release(key);
+	zend_class_entry *const ce = zend_lookup_class(name);
 	zend_string_release(name);
 
 	return ce;

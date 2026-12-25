@@ -470,6 +470,41 @@ static bool task_group_replay(zend_async_event_t *event,
 	return false;
 }
 
+void async_task_group_each_running(const zend_async_event_t *event,
+								   void (*visit)(const zend_coroutine_t *, void *),
+								   void *arg)
+{
+	const async_task_group_t *group;
+
+	if (event->dispose == task_group_dispose) {
+		group = ASYNC_TASK_GROUP_FROM_EVENT(event);
+	} else if (event->dispose == waiter_iterator_dispose || event->dispose == waiter_future_dispose) {
+		group = ((const task_group_waiter_event_t *) event)->group;
+	} else {
+		return;
+	}
+
+	if (group == NULL) {
+		return;
+	}
+
+	const zval *task;
+
+	ZEND_HASH_FOREACH_VAL(&group->tasks, task)
+	{
+		if (Z_TYPE_P(task) != IS_PTR) {
+			continue;
+		}
+
+		const task_entry_t *const entry = Z_PTR_P(task);
+
+		if (entry->state == TASK_STATE_RUNNING) {
+			visit((const zend_coroutine_t *) ZEND_ASYNC_OBJECT_TO_EVENT(entry->coroutine), arg);
+		}
+	}
+	ZEND_HASH_FOREACH_END();
+}
+
 static zend_string *task_group_info(zend_async_event_t *event)
 {
 	const async_task_group_t *group = ASYNC_TASK_GROUP_FROM_EVENT(event);

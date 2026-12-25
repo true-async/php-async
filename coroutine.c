@@ -126,6 +126,11 @@ void async_waker_destroy(zend_coroutine_t *coroutine)
 	ZEND_ASYNC_WAKER_CLEAN_EVENTS(waker);
 }
 
+bool async_event_is_coroutine(const zend_async_event_t *event)
+{
+	return event->dispose == coroutine_dispose;
+}
+
 static zend_object *coroutine_object_create(zend_class_entry *class_entry)
 {
 	async_coroutine_t *coroutine = zend_object_alloc(sizeof(async_coroutine_t), class_entry);
