@@ -842,7 +842,8 @@ static void future_failure_coroutine_entry(void)
 		return;
 	}
 
-	if (Z_TYPE(EG(user_exception_handler)) == IS_UNDEF) {
+	/* An uncaught exception ends the script, and what ends it goes to set_exception_handler(). */
+	if (false == is_script_over || Z_TYPE(EG(user_exception_handler)) == IS_UNDEF) {
 		async_rethrow_exception(exception);
 		return;
 	}
@@ -858,26 +859,7 @@ static void future_failure_coroutine_entry(void)
 	}
 
 	/* What a handler of the scope has thrown takes its place. */
-	exception = zend_exception_merge(exception, true, true);
-
-	if (is_script_over) {
-		future_failure_report(exception, true);
-		return;
-	}
-
-	/* An uncaught exception ends the script. Its handler has had it, and does not get the cancellation that ends the
-	 * main coroutine. */
-	zval handler;
-	ZVAL_COPY(&handler, &EG(user_exception_handler));
-	future_failure_report(exception, true);
-
-	if (Z_TYPE(EG(user_exception_handler)) != IS_UNDEF && zend_is_identical(&handler, &EG(user_exception_handler))) {
-		zend_stack_push(&EG(user_exception_handlers), &EG(user_exception_handler));
-		ZVAL_UNDEF(&EG(user_exception_handler));
-	}
-
-	zval_ptr_dtor(&handler);
-	ZEND_ASYNC_SHUTDOWN();
+	future_failure_report(zend_exception_merge(exception, true, true), true);
 }
 
 static void future_failure_coroutine_dispose(zend_coroutine_t *coroutine)

@@ -1261,6 +1261,8 @@ bool async_coroutine_suspend(const bool from_main, const bool is_bailout)
 		/* The first generation goes to set_exception_handler(), the second, failures of reporting the
 		 * first, is fatal; later ones are dropped, or a report that fails again never ends. */
 		uint32_t generation = 0;
+		/* The same for the exception that has ended the script: a failure of what the handler has started is fatal. */
+		bool is_handler_called = false;
 		bool result = true;
 
 		bool with_bailout = is_bailout;
@@ -1278,11 +1280,17 @@ bool async_coroutine_suspend(const bool from_main, const bool is_bailout)
 				result = async_scheduler_main_coroutine_suspend(with_bailout);
 			}
 
-			if (false == report || zend_hash_num_elements(&ASYNC_G(unobserved_exceptions)) == 0) {
+			/* An uncaught exception of a coroutine has ended the script. Zend calls the handler for one of the main script
+			 * only. */
+			const bool is_uncaught = EG(exception) != NULL && false == is_handler_called
+					&& Z_TYPE(EG(user_exception_handler)) != IS_UNDEF;
+
+			if (false == is_uncaught
+				&& (false == report || zend_hash_num_elements(&ASYNC_G(unobserved_exceptions)) == 0)) {
 				break;
 			}
 
-			if (generation >= COROUTINE_REPORTED_GENERATIONS) {
+			if (false == is_uncaught && generation >= COROUTINE_REPORTED_GENERATIONS) {
 				coroutine_drop_unobserved_exceptions();
 				continue;
 			}
@@ -1294,7 +1302,11 @@ bool async_coroutine_suspend(const bool from_main, const bool is_bailout)
 
 			zend_try
 			{
-				async_coroutine_report_unobserved_exceptions(generation == 0);
+				if (is_uncaught) {
+					zend_user_exception_handler();
+				} else {
+					async_coroutine_report_unobserved_exceptions(generation == 0);
+				}
 			}
 			zend_catch
 			{
@@ -1310,7 +1322,12 @@ bool async_coroutine_suspend(const bool from_main, const bool is_bailout)
 				zend_bailout();
 			}
 
-			generation++;
+			if (is_uncaught) {
+				is_handler_called = true;
+				result = EG(exception) == NULL;
+			} else {
+				generation++;
+			}
 		} while (EG(exception) == NULL
 				 && (coroutine_scheduler_has_work() || zend_hash_num_elements(&ASYNC_G(unobserved_exceptions)) > 0));
 
