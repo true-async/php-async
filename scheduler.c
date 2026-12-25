@@ -2263,6 +2263,64 @@ static void standard_state_unpark(const standard_state_t *parked)
 	basic->user_compare_fci_cache = parked->compare_cache;
 }
 
+/* What the engine keeps per thread for the calls that the current coroutine is in. Rarely is there any. */
+static zend_always_inline bool has_thread_state(const bool is_class_loading)
+{
+	return is_class_loading | (EG(delayed_oom).state != ZEND_OOM_STATE_NONE) | (EG(call_marks) != NULL)
+		| standard_state_is_used();
+}
+
+/* Another coroutine must not meet that state: this one takes it along while it waits. */
+static zend_never_inline bool scheduler_next_tick_without_thread_state(const bool is_class_loading)
+{
+	zend_oom_info parked_oom;
+	const bool is_oom_parked = ZEND_HAS_OOM();
+
+	if (UNEXPECTED(is_oom_parked)) {
+		delayed_oom_park(&parked_oom);
+	}
+
+	async_class_linking_t linking;
+
+	if (UNEXPECTED(is_class_loading)) {
+		async_class_linking_park(&linking);
+	}
+
+	standard_state_t standard_state;
+	const bool is_standard_parked = standard_state_is_used();
+
+	if (UNEXPECTED(is_standard_parked)) {
+		standard_state_park(&standard_state);
+	}
+
+	zend_call_mark *const call_marks = EG(call_marks);
+
+	if (UNEXPECTED(call_marks != NULL)) {
+		zend_call_marks_park();
+	}
+
+	const bool is_bailout = scheduler_next_tick();
+
+	if (UNEXPECTED(call_marks != NULL)) {
+		zend_call_marks_unpark(call_marks);
+	}
+
+	/* A bailout does not return to the call. That of the marks takes them off itself. */
+	if (UNEXPECTED(is_standard_parked) && false == is_bailout) {
+		standard_state_unpark(&standard_state);
+	}
+
+	if (UNEXPECTED(is_class_loading)) {
+		async_class_linking_unpark(&linking);
+	}
+
+	if (UNEXPECTED(is_oom_parked)) {
+		delayed_oom_unpark(&parked_oom);
+	}
+
+	return is_bailout;
+}
+
 bool async_scheduler_coroutine_suspend(void)
 {
 	//
@@ -2379,50 +2437,9 @@ bool async_scheduler_coroutine_suspend(void)
 		zend_apply_current_filename_and_line(&coroutine->waker->filename, &coroutine->waker->lineno);
 	}
 
-	zend_oom_info parked_oom;
-	const bool is_oom_parked = ZEND_HAS_OOM();
-
-	if (UNEXPECTED(is_oom_parked)) {
-		delayed_oom_park(&parked_oom);
-	}
-
-	async_class_linking_t linking;
-
-	if (UNEXPECTED(is_class_loading)) {
-		async_class_linking_park(&linking);
-	}
-
-	standard_state_t standard_state;
-	const bool is_standard_parked = standard_state_is_used();
-
-	if (UNEXPECTED(is_standard_parked)) {
-		standard_state_park(&standard_state);
-	}
-
-	zend_call_mark *const call_marks = EG(call_marks);
-
-	if (UNEXPECTED(call_marks != NULL)) {
-		zend_call_marks_park();
-	}
-
-	const bool is_bailout = scheduler_next_tick();
-
-	if (UNEXPECTED(call_marks != NULL)) {
-		zend_call_marks_unpark(call_marks);
-	}
-
-	/* A bailout does not return to the call. That of the marks takes them off itself. */
-	if (UNEXPECTED(is_standard_parked) && false == is_bailout) {
-		standard_state_unpark(&standard_state);
-	}
-
-	if (UNEXPECTED(is_class_loading)) {
-		async_class_linking_unpark(&linking);
-	}
-
-	if (UNEXPECTED(is_oom_parked)) {
-		delayed_oom_unpark(&parked_oom);
-	}
+	const bool is_bailout = EXPECTED(false == has_thread_state(is_class_loading))
+			? scheduler_next_tick()
+			: scheduler_next_tick_without_thread_state(is_class_loading);
 
 	if (UNEXPECTED(is_bailout)) {
 		/* Bailout received. Restore our coroutine context before propagating. */
