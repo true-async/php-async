@@ -205,8 +205,9 @@ static bool thread_pool_send_task(async_thread_pool_t *pool, zval *task)
 
 /* Throw the reason a submit failed against a closed pool: the real bootloader
  * error if a worker recorded one before closing the channel, otherwise the
- * given generic message. A pending generic channel-closed exception is replaced
- * by the bootloader error so the awaiter sees the true cause, not the symptom. */
+ * given generic message. A pending exception of the closed channel is replaced by
+ * either: the pool closed between the check and the send, or while the send waited
+ * for room in the queue. Any other one, a cancellation for example, stays. */
 static void thread_pool_throw_closed(async_thread_pool_t *pool, const char *fallback)
 {
 	if (pool->bootloader_error != NULL) {
@@ -217,7 +218,11 @@ static void thread_pool_throw_closed(async_thread_pool_t *pool, const char *fall
 		return;
 	}
 
-	if (!EG(exception)) {
+	if (EG(exception) != NULL && EG(exception)->ce == async_ce_thread_channel_exception) {
+		zend_clear_exception();
+	}
+
+	if (EG(exception) == NULL) {
 		zend_throw_exception(async_ce_thread_pool_exception, fallback, 0);
 	}
 }
@@ -2006,7 +2011,7 @@ static zend_async_event_t *thread_pool_submit_internal_impl(
 		zval_ptr_dtor(&task);
 		async_future_shared_state_delref(state);
 		ZEND_ASYNC_EVENT_RELEASE(&remote->future.event);
-		thread_pool_throw_closed(pool, "ThreadPool channel is closed");
+		thread_pool_throw_closed(pool, "ThreadPool is closed");
 		return NULL;
 	}
 
@@ -2480,7 +2485,7 @@ METHOD(submit)
 		async_thread_snapshot_destroy(snapshot);
 		async_future_shared_state_delref(state);
 		ZEND_ASYNC_EVENT_RELEASE(&remote->future.event);
-		thread_pool_throw_closed(pool, "ThreadPool channel is closed");
+		thread_pool_throw_closed(pool, "ThreadPool is closed");
 		RETURN_THROWS();
 	}
 
@@ -2595,7 +2600,7 @@ METHOD(map)
 			async_future_shared_state_delref(state);
 			ZEND_ASYNC_EVENT_RELEASE(&remote->future.event);
 			zval_ptr_dtor(&futures_arr);
-			thread_pool_throw_closed(pool, "ThreadPool channel is closed");
+			thread_pool_throw_closed(pool, "ThreadPool is closed");
 			RETURN_THROWS();
 		}
 
