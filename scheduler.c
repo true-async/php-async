@@ -22,14 +22,17 @@
 #include "class_load.h"
 #include "coroutine.h"
 #include "internal/zval_circular_buffer.h"
+#include "once.h"
 #include "scheduler.h"
 #include "php_async.h"
 #include "exceptions.h"
 #include "scope.h"
 #include "channel.h"
+#include "zend_call_marks.h"
 #include "zend_common.h"
 #include "zend_observer.h"
 #include "main/php_output.h"
+#include "ext/standard/basic_functions.h"
 
 ///////////////////////////////////////////////////////////
 /// STATIC DECLARATIONS AND CONSTANTS
@@ -943,7 +946,7 @@ static void cancel_zombies(void)
 
 static bool resolve_deadlocks(void)
 {
-	if (UNEXPECTED(async_class_load_break_deadlock())) {
+	if (UNEXPECTED(async_once_break_deadlock())) {
 		return false;
 	}
 
@@ -2196,6 +2199,128 @@ static void delayed_oom_unpark(const zend_oom_info *parked)
 	*info = *parked;
 }
 
+#ifdef ZTS
+#define PHP_BASIC_GLOBALS TSRMG_BULK_STATIC(basic_globals_id, php_basic_globals *)
+#else
+#define PHP_BASIC_GLOBALS (&basic_globals)
+#endif
+
+/* What ext/standard keeps per thread for the calls that a coroutine is in and other coroutines must not meet. */
+typedef struct
+{
+	/* serialize() and unserialize(): the table of back references of the running call, for the calls nested in it, and
+	 * the lock that gives a call from a magic method a table of its own. */
+	struct php_serialize_data *serialize_data;
+	struct php_unserialize_data *unserialize_data;
+	unsigned serialize_level;
+	unsigned unserialize_level;
+	unsigned lock;
+	/* The comparison function of the running usort() */
+	zend_fcall_info compare;
+	zend_fcall_info_cache compare_cache;
+} standard_state_t;
+
+static zend_always_inline bool standard_state_is_used(void)
+{
+	const php_basic_globals *const basic = PHP_BASIC_GLOBALS;
+
+	return (basic->serialize_lock | basic->serialize.level | basic->unserialize.level | basic->user_compare_fci.size) != 0;
+}
+
+static void standard_state_park(standard_state_t *parked)
+{
+	php_basic_globals *const basic = PHP_BASIC_GLOBALS;
+
+	*parked = (standard_state_t) {
+		.serialize_data = basic->serialize.data,
+		.unserialize_data = basic->unserialize.data,
+		.serialize_level = basic->serialize.level,
+		.unserialize_level = basic->unserialize.level,
+		.lock = basic->serialize_lock,
+		.compare = basic->user_compare_fci,
+		.compare_cache = basic->user_compare_fci_cache,
+	};
+
+	basic->serialize.data = NULL;
+	basic->unserialize.data = NULL;
+	basic->serialize.level = 0;
+	basic->unserialize.level = 0;
+	basic->serialize_lock = 0;
+	basic->user_compare_fci = empty_fcall_info;
+	basic->user_compare_fci_cache = empty_fcall_info_cache;
+}
+
+static void standard_state_unpark(const standard_state_t *parked)
+{
+	php_basic_globals *const basic = PHP_BASIC_GLOBALS;
+
+	basic->serialize.data = parked->serialize_data;
+	basic->unserialize.data = parked->unserialize_data;
+	basic->serialize.level = parked->serialize_level;
+	basic->unserialize.level = parked->unserialize_level;
+	basic->serialize_lock = parked->lock;
+	basic->user_compare_fci = parked->compare;
+	basic->user_compare_fci_cache = parked->compare_cache;
+}
+
+/* What the engine keeps per thread for the calls that the current coroutine is in. Rarely is there any. */
+static zend_always_inline bool has_thread_state(const bool is_class_loading)
+{
+	return is_class_loading | (EG(delayed_oom).state != ZEND_OOM_STATE_NONE) | (EG(call_marks) != NULL)
+		| standard_state_is_used();
+}
+
+/* Another coroutine must not meet that state: this one takes it along while it waits. */
+static zend_never_inline bool scheduler_next_tick_without_thread_state(const bool is_class_loading)
+{
+	zend_oom_info parked_oom;
+	const bool is_oom_parked = ZEND_HAS_OOM();
+
+	if (UNEXPECTED(is_oom_parked)) {
+		delayed_oom_park(&parked_oom);
+	}
+
+	async_class_linking_t linking;
+
+	if (UNEXPECTED(is_class_loading)) {
+		async_class_linking_park(&linking);
+	}
+
+	standard_state_t standard_state;
+	const bool is_standard_parked = standard_state_is_used();
+
+	if (UNEXPECTED(is_standard_parked)) {
+		standard_state_park(&standard_state);
+	}
+
+	zend_call_mark *const call_marks = EG(call_marks);
+
+	if (UNEXPECTED(call_marks != NULL)) {
+		zend_call_marks_park();
+	}
+
+	const bool is_bailout = scheduler_next_tick();
+
+	if (UNEXPECTED(call_marks != NULL)) {
+		zend_call_marks_unpark(call_marks);
+	}
+
+	/* A bailout does not return to the call. That of the marks takes them off itself. */
+	if (UNEXPECTED(is_standard_parked) && false == is_bailout) {
+		standard_state_unpark(&standard_state);
+	}
+
+	if (UNEXPECTED(is_class_loading)) {
+		async_class_linking_unpark(&linking);
+	}
+
+	if (UNEXPECTED(is_oom_parked)) {
+		delayed_oom_unpark(&parked_oom);
+	}
+
+	return is_bailout;
+}
+
 bool async_scheduler_coroutine_suspend(void)
 {
 	//
@@ -2272,8 +2397,8 @@ bool async_scheduler_coroutine_suspend(void)
 		*in_scheduler_context = true;
 		start_waker_events(waker);
 
-		if (UNEXPECTED(is_class_loading && zend_hash_num_elements(&ASYNC_G(class_waits)) != 0)) {
-			async_class_load_break_cycles(coroutine);
+		if (UNEXPECTED(zend_hash_num_elements(&ASYNC_G(once_waits)) != 0)) {
+			async_once_break_cycles(coroutine);
 		}
 
 		*in_scheduler_context = prev_in_scheduler_context;
@@ -2312,28 +2437,9 @@ bool async_scheduler_coroutine_suspend(void)
 		zend_apply_current_filename_and_line(&coroutine->waker->filename, &coroutine->waker->lineno);
 	}
 
-	zend_oom_info parked_oom;
-	const bool is_oom_parked = ZEND_HAS_OOM();
-
-	if (UNEXPECTED(is_oom_parked)) {
-		delayed_oom_park(&parked_oom);
-	}
-
-	async_class_linking_t linking;
-
-	if (UNEXPECTED(is_class_loading)) {
-		async_class_linking_park(&linking);
-	}
-
-	const bool is_bailout = scheduler_next_tick();
-
-	if (UNEXPECTED(is_class_loading)) {
-		async_class_linking_unpark(&linking);
-	}
-
-	if (UNEXPECTED(is_oom_parked)) {
-		delayed_oom_unpark(&parked_oom);
-	}
+	const bool is_bailout = EXPECTED(false == has_thread_state(is_class_loading))
+			? scheduler_next_tick()
+			: scheduler_next_tick_without_thread_state(is_class_loading);
 
 	if (UNEXPECTED(is_bailout)) {
 		/* Bailout received. Restore our coroutine context before propagating. */

@@ -27,20 +27,11 @@
  * coroutines: a recursion is answered as before, and a lookup of another coroutine waits for the autoloader and looks
  * again. The same goes for a class that is declared but not linked yet, because the autoloader of its parent waits.
  *
- * A lookup is answered as a recursion when it cannot wait (see async_can_wait()), in a Fiber, for an autoloader called
- * in a Fiber, and when the other coroutine waits for this one, directly or through others.
+ * See once.h for how it waits, and when it is answered as a recursion instead.
  */
 
 /* Takes over the autoloader call of the engine. */
 void async_class_load_startup(void);
-
-/* A coroutine starts to wait, with its events in the waker. If a class lookup and it wait for each other now, the lookup
- * is resumed and answered as a recursion. Called in the scheduler context. */
-void async_class_load_break_cycles(zend_coroutine_t *coroutine);
-
-/* Nothing is left that could wake a coroutine. Ends one wait of a lookup, which waits for the others in a way that
- * async_class_load_break_cycles() does not see, a channel for one. Returns false when no lookup waits. */
-bool async_class_load_break_deadlock(void);
 
 /* What the engine keeps per thread for the class it is linking. A coroutine that waits meanwhile takes it along. It is
  * empty while no lookup is under way, see ASYNC_G(class_loads). */

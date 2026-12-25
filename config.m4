@@ -24,7 +24,7 @@ if test "$PHP_ASYNC" = "yes"; then
   dnl macros through __thread storage (TSRMLS_CACHE) instead of pthread_getspecific.
   dnl On the bench profile this category accounts for ~4% of total CPU.
   PHP_NEW_EXTENSION([async],
-    [async.c coroutine.c scope.c scheduler.c exceptions.c iterator.c release.c class_load.c async_API.c \
+    [async.c coroutine.c scope.c scheduler.c exceptions.c iterator.c release.c once.c class_load.c async_API.c \
      context.c libuv_reactor.c future.c channel.c pool.c task_group.c fs_watcher.c \
      thread.c thread_channel.c thread_pool.c shared_table.c cpu_info.c \
      internal/allocator.c internal/circular_buffer.c internal/fuzz.c \
@@ -33,7 +33,7 @@ if test "$PHP_ASYNC" = "yes"; then
 
   dnl Optionally install headers (if desired for public use).
   PHP_INSTALL_HEADERS([ext/async],
-    [php_async.h coroutine.h scope.h scheduler.h exceptions.h iterator.h release.h class_load.h async_API.h context.h future.h channel.h thread_channel.h thread_pool.h pool.h task_group.h fs_watcher.h thread.h cpu_info.h])
+    [php_async.h coroutine.h scope.h scheduler.h exceptions.h iterator.h release.h once.h class_load.h async_API.h context.h future.h channel.h thread_channel.h thread_pool.h pool.h task_group.h fs_watcher.h thread.h cpu_info.h])
 
 
     AC_PATH_PROG(PKG_CONFIG, pkg-config, no)

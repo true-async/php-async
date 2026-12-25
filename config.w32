@@ -4,7 +4,7 @@ ARG_ENABLE('async', 'Enable True Async', 'no');
 
 if (PHP_ASYNC == "yes") {
 
-    EXTENSION("async", "async.c coroutine.c scope.c scheduler.c exceptions.c iterator.c release.c class_load.c async_API.c zend_common.c context.c libuv_reactor.c future.c channel.c pool.c task_group.c fs_watcher.c thread.c thread_channel.c thread_pool.c shared_table.c cpu_info.c");
+    EXTENSION("async", "async.c coroutine.c scope.c scheduler.c exceptions.c iterator.c release.c once.c class_load.c async_API.c zend_common.c context.c libuv_reactor.c future.c channel.c pool.c task_group.c fs_watcher.c thread.c thread_channel.c thread_pool.c shared_table.c cpu_info.c");
     ADD_SOURCES("ext/async/internal", "allocator.c circular_buffer.c");
 
     ADD_FLAG("CFLAGS", "/D PHP_ASYNC");
@@ -17,6 +17,7 @@ if (PHP_ASYNC == "yes") {
     PHP_INSTALL_HEADERS("ext/async", "exceptions.h");
     PHP_INSTALL_HEADERS("ext/async", "iterator.h");
     PHP_INSTALL_HEADERS("ext/async", "release.h");
+    PHP_INSTALL_HEADERS("ext/async", "once.h");
     PHP_INSTALL_HEADERS("ext/async", "class_load.h");
     PHP_INSTALL_HEADERS("ext/async", "async_API.h");
     PHP_INSTALL_HEADERS("ext/async", "context.h");

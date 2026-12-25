@@ -162,10 +162,11 @@ bool shutdown_grace_over;
  * reason "deadlock_resolved" rather than as a generic Deadlock error. */
 HashTable deadlock_channels;
 
-/* See class_load.h: the lookups that call an autoloader or that a class being linked needs, in all coroutines, and the
- * one that a coroutine waits in, by the address of the coroutine. */
+/* See class_load.h: the lookups that call an autoloader or that a class being linked needs, in all coroutines. */
 struct _async_class_load_s *class_loads;
-HashTable class_waits;
+
+/* See once.h: the wait for the work of another coroutine that a coroutine is in, by the address of the coroutine. */
+HashTable once_waits;
 
 /* Thread channels created on THIS thread (holds a ref each). Closed at this
  * thread's shutdown so workers parked on recv()/send() of a channel whose owner
