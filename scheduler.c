@@ -1752,6 +1752,10 @@ bool async_scheduler_launch(void)
 		return false;
 	}
 
+	if (UNEXPECTED(EG(exception) != NULL)) {
+		return false;
+	}
+
 	/* First of all: without a stack for it nothing starts, and the next call may try again. */
 	async_fiber_context_t *const scheduler_context = async_fiber_context_create();
 
@@ -1763,10 +1767,6 @@ bool async_scheduler_launch(void)
 
 	ZEND_ASYNC_GRACEFUL_SHUTDOWN = false;
 	ASYNC_G(shutdown_grace_over) = false;
-
-	if (UNEXPECTED(EG(exception) != NULL)) {
-		return false;
-	}
 
 	//
 	// We convert the current main execution flow into the main coroutine.
