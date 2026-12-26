@@ -35,6 +35,7 @@
 #include "zend_generators.h"
 #include "zend_ini.h"
 #include "zend_builtin_functions.h"
+#include "main/php_output.h"
 
 #define METHOD(name) PHP_METHOD(Async_Coroutine, name)
 #define THIS_COROUTINE ((async_coroutine_t *) ZEND_ASYNC_OBJECT_TO_EVENT(Z_OBJ_P(ZEND_THIS)))
@@ -955,6 +956,19 @@ ZEND_STACK_ALIGNED void async_coroutine_execute(async_coroutine_t *coroutine)
 	if (UNEXPECTED(is_bailout || ZEND_HAS_OOM()) && coroutine_survive_fatal_error(fails_alone, is_bailout, frame)) {
 		is_bailout = false;
 		coroutine_throw_fatal_error();
+	}
+
+	/* The output buffers that the code has left open: their callbacks are code of the coroutine as well. */
+	if (UNEXPECTED(coroutine->coroutine.internal_context != NULL) && UNEXPECTED(php_output_get_level() > 0)) {
+		const bool is_completed = async_coroutine_flush_output();
+
+		if (UNEXPECTED(false == is_completed || ZEND_HAS_OOM())) {
+			if (coroutine_survive_fatal_error(fails_alone, false == is_completed, frame)) {
+				coroutine_throw_fatal_error();
+			} else {
+				is_bailout = is_bailout || false == is_completed;
+			}
+		}
 	}
 
 	zend_try

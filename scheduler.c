@@ -1808,10 +1808,10 @@ bool async_scheduler_launch(void)
 	return zend_async_call_main_coroutine_start_handlers(&main_coroutine->coroutine);
 }
 
-/* Output callbacks are user code that may suspend, a read of a file included. The buffers of the
- * main coroutine are flushed here, while it still has the context to suspend with: its finalization
+/* Output callbacks are user code that may suspend, a read of a file included. The buffers of a
+ * coroutine are flushed here, while it still has the context to suspend with: its finalization
  * finds none left. False: a callback ended with a bailout. */
-static bool main_coroutine_flush_output(void)
+bool async_coroutine_flush_output(void)
 {
 	zend_object **exception_ptr = &EG(exception);
 	zend_object *prev_exception = NULL;
@@ -1838,6 +1838,7 @@ static bool main_coroutine_flush_output(void)
 		EG(current_execute_data) = prev_execute_data;
 
 		if (UNEXPECTED(EG(exception) != NULL && Z_TYPE(EG(user_exception_handler)) != IS_UNDEF
+				&& ZEND_COROUTINE_IS_MAIN(ZEND_ASYNC_CURRENT_COROUTINE)
 				&& false == zend_is_unwind_exit(EG(exception)) && false == zend_is_graceful_exit(EG(exception))
 				&& false == instanceof_function(EG(exception)->ce, async_ce_cancellation_exception))) {
 			zend_user_exception_handler();
@@ -1852,6 +1853,14 @@ static bool main_coroutine_flush_output(void)
 	zend_end_try();
 
 	EG(current_execute_data) = prev_execute_data;
+
+	/* An exit() in a callback does not hide the exception that has ended the coroutine. */
+	if (UNEXPECTED(EG(exception) != NULL && zend_is_unwind_exit(EG(exception)) && prev_exception != NULL
+			&& false == zend_is_unwind_exit(prev_exception) && false == zend_is_graceful_exit(prev_exception)
+			&& false == instanceof_function(prev_exception->ce, async_ce_cancellation_exception))) {
+		zend_clear_exception();
+	}
+
 	zend_exception_restore_fast(exception_ptr, prev_exception_ptr);
 
 	return completed;
@@ -1902,7 +1911,7 @@ bool async_scheduler_main_coroutine_suspend(bool with_bailout)
 	}
 
 	/* A fatal error in a callback ends the request, the other coroutines with it. */
-	if (UNEXPECTED(false == main_coroutine_flush_output())) {
+	if (UNEXPECTED(false == async_coroutine_flush_output())) {
 		with_bailout = true;
 		do_bailout = true;
 	}

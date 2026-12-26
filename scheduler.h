@@ -59,6 +59,7 @@ void async_scheduler_notify_end(bool was_in_scheduler_context);
  */
 bool async_scheduler_coroutine_suspend(void);
 bool async_scheduler_main_coroutine_suspend(bool with_bailout);
+bool async_coroutine_flush_output(void);
 bool async_scheduler_flush_output_at_shutdown(void);
 bool async_scheduler_coroutine_enqueue(zend_coroutine_t *coroutine);
 void bailout_all_coroutines(void);
