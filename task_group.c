@@ -1212,6 +1212,11 @@ task_group_spawn_coroutine(async_task_group_t *group, zend_fcall_t *fcall, zval 
 	async_coroutine_t *coroutine = (async_coroutine_t *) ZEND_ASYNC_SPAWN_WITH(&group->scope->scope);
 
 	if (UNEXPECTED(coroutine == NULL || EG(exception))) {
+		/* A pending entry keeps its call. */
+		if (pending_entry == NULL) {
+			zend_fcall_release(fcall);
+		}
+
 		return;
 	}
 

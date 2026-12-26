@@ -1697,6 +1697,13 @@ bool async_scheduler_launch(void)
 		return false;
 	}
 
+	/* First of all: without a stack for it nothing starts, and the next call may try again. */
+	async_fiber_context_t *const scheduler_context = async_fiber_context_create();
+
+	if (UNEXPECTED(scheduler_context == NULL)) {
+		return false;
+	}
+
 	fiber_pool_init();
 
 	ZEND_ASYNC_GRACEFUL_SHUTDOWN = false;
@@ -1811,7 +1818,7 @@ bool async_scheduler_launch(void)
 	}
 
 	scheduler_coroutine->internal_entry = NULL;
-	((async_coroutine_t *) scheduler_coroutine)->fiber_context = async_fiber_context_create();
+	((async_coroutine_t *) scheduler_coroutine)->fiber_context = scheduler_context;
 	ZEND_ASYNC_SCHEDULER = scheduler_coroutine;
 	ZEND_ASYNC_ACTIVATE;
 
@@ -1915,7 +1922,14 @@ bool async_scheduler_main_coroutine_suspend(bool with_bailout)
 	bool do_bailout = with_bailout;
 
 	if (UNEXPECTED(ZEND_ASYNC_SCHEDULER == NULL)) {
+		const bool has_exception = EG(exception) != NULL;
+
 		if (!async_scheduler_launch()) {
+			/* No coroutine waits, and the script that has ended has not asked for one. */
+			if (false == has_exception) {
+				zend_clear_exception();
+			}
+
 			return false;
 		}
 	}

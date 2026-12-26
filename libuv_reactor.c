@@ -5016,7 +5016,11 @@ static int libuv_exec(zend_async_exec_mode exec_mode,
 	zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
 
 	if (UNEXPECTED(coroutine == NULL)) {
-		zend_throw_error(NULL, "Cannot call async_exec() outside of an async context");
+		/* The scheduler may have failed to start. */
+		if (EG(exception) == NULL) {
+			zend_throw_error(NULL, "Cannot call async_exec() outside of an async context");
+		}
+
 		return -1;
 	}
 
