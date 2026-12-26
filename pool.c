@@ -216,6 +216,12 @@ static void pool_destroy_resource(async_pool_t *pool, zval *resource)
 
 		zval_ptr_dtor(&args[0]);
 		zval_ptr_dtor(&retval);
+
+		/* Nothing replaces an exit(). */
+		if (UNEXPECTED(parked != NULL && EG(exception) != NULL && zend_is_unwind_exit(parked))) {
+			zend_clear_exception();
+		}
+
 		zend_exception_restore_fast(&EG(exception), &parked);
 	}
 
@@ -407,7 +413,7 @@ static void pool_strategy_report_success(async_pool_t *pool)
 
 	zend_call_method_with_1_params(base->strategy.object, NULL, NULL, "reportSuccess", &retval, &source);
 
-	if (EG(exception)) {
+	if (EG(exception) && false == pool_exception_ends_coroutine(EG(exception))) {
 		zend_clear_exception();
 	}
 
@@ -465,7 +471,7 @@ static void pool_strategy_report_failure(async_pool_t *pool, zend_object *error)
 
 	zend_call_method_with_2_params(base->strategy.object, NULL, NULL, "reportFailure", &retval, &source, &error_zval);
 
-	if (EG(exception)) {
+	if (EG(exception) && false == pool_exception_ends_coroutine(EG(exception))) {
 		zend_clear_exception();
 	}
 
@@ -1392,6 +1398,11 @@ void zend_async_pool_close(async_pool_t *pool)
 				GC_ADDREF(exception);
 				zend_clear_exception();
 
+				if (UNEXPECTED(first_exception != NULL && zend_is_unwind_exit(first_exception))) {
+					OBJ_RELEASE(exception);
+					continue;
+				}
+
 				if (first_exception != NULL) {
 					zend_exception_set_previous(exception, first_exception);
 				}
@@ -1402,9 +1413,7 @@ void zend_async_pool_close(async_pool_t *pool)
 	}
 
 	if (first_exception != NULL) {
-		zval ex_zval;
-		ZVAL_OBJ(&ex_zval, first_exception);
-		zend_throw_exception_object(&ex_zval);
+		zend_throw_exception_internal(first_exception);
 	}
 
 	zend_exception_restore_fast(exception_ptr, parked_exception_ptr);

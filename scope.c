@@ -1187,6 +1187,7 @@ static bool scope_catch_or_cancel(zend_async_scope_t *scope,
 	}
 
 	bool result = true;
+	const zend_object *const caught = exception;
 
 	//
 	// Exception propagation algorithm through the Scope hierarchy:
@@ -1196,6 +1197,9 @@ static bool scope_catch_or_cancel(zend_async_scope_t *scope,
 	// 3. Otherwise, we cancel the Scope.
 	// 4. We invoke all callback functions. If they absorb the exception, we stop unwinding the Scope hierarchy.
 	// 5. Otherwise, we move to the next parent or exit.
+	//
+	// What a handler throws goes on instead, with the exception it was called for as the previous one. If nobody takes that
+	// either, it is left in EG(exception).
 	//
 
 	if (false == is_cancellation && (async_scope->exception_fci != NULL || async_scope->child_exception_fci != NULL) &&
@@ -1263,8 +1267,16 @@ static bool scope_catch_or_cancel(zend_async_scope_t *scope,
 	if (false == is_cancellation && async_scope->scope.parent_scope != NULL) {
 		zend_async_scope_t *parent_scope = async_scope->scope.parent_scope;
 
-		return parent_scope->catch_or_cancel(
-				parent_scope, coroutine, &async_scope->scope, exception, transfer_error, is_safely, false);
+		if (parent_scope->catch_or_cancel(
+					parent_scope, coroutine, &async_scope->scope, exception, false, is_safely, false)) {
+			goto exit_true;
+		}
+	}
+
+	/* A handler has thrown it and none above has taken it. The caller knows only of the one it was called for. */
+	if (exception != caught && EG(exception) == NULL) {
+		EG(exception) = exception;
+		transfer_error = false;
 	}
 
 exit_false:
@@ -1959,14 +1971,64 @@ static void scope_check_completion_and_notify(async_scope_t *scope, bool with_zo
 	}
 }
 
-/* Whether the handler has taken the exception. An exit() in it does too: the token stays in EG(exception) and unwinds
- * the coroutine, whose end tells an exit() from the memory limit and a forced termination. */
-static zend_always_inline bool is_exception_taken(const zend_result result)
+/* Whether the handler that runs in the current coroutine was told to end while it waited. */
+static zend_always_inline bool is_handler_told_to_end(void)
 {
-	return result == SUCCESS &&
-		(EG(exception) == NULL || zend_is_unwind_exit(EG(exception)) || zend_is_graceful_exit(EG(exception)));
+	const async_coroutine_t *const coroutine = (async_coroutine_t *) ZEND_ASYNC_CURRENT_COROUTINE;
+
+	if (UNEXPECTED(coroutine == NULL)) {
+		return false;
+	}
+
+	return ZEND_COROUTINE_IS_FINISHED(&coroutine->coroutine) ? coroutine->end_cancelled
+															 : async_coroutine_is_told_to_end(&coroutine->coroutine);
 }
 
+/* Calls an exception handler of a scope. Returns whether it has taken the exception; one that has thrown has not, and what
+ * it threw stays in EG(exception). An exit() in it does take it: the token stays too and unwinds the coroutine, whose end
+ * tells an exit() from the memory limit and a forced termination. So does a handler that ends by the cancellation it was
+ * told to end with: as with finally() handlers, that is no failure of it. */
+static bool call_exception_handler(const zend_fcall_info *handler, zend_fcall_info_cache *handler_cache, zval *parameters)
+{
+	zend_coroutine_t *const coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
+	const bool is_finished = coroutine != NULL && ZEND_COROUTINE_IS_FINISHED(coroutine);
+	zval retval;
+
+	/* A copy: the handler may wait, and another coroutine may call it meanwhile. */
+	zend_fcall_info fci = *handler;
+	fci.retval = &retval;
+	fci.param_count = 3;
+	fci.params = parameters;
+
+	if (is_finished) {
+		ZEND_COROUTINE_SET_IN_HANDLER(coroutine);
+	}
+
+	const zend_result result = zend_call_function(&fci, handler_cache);
+	zval_ptr_dtor(&retval);
+
+	if (is_finished) {
+		ZEND_COROUTINE_CLR_IN_HANDLER(coroutine);
+	}
+
+	if (EXPECTED(EG(exception) == NULL)) {
+		return result == SUCCESS;
+	}
+
+	if (zend_is_unwind_exit(EG(exception)) || zend_is_graceful_exit(EG(exception))) {
+		return true;
+	}
+
+	if (is_handler_told_to_end() && async_find_only_cancellation(EG(exception)) != NULL) {
+		zend_clear_exception();
+		return true;
+	}
+
+	return false;
+}
+
+/* Returns false when no handler of the scope has taken the exception. If one has thrown, EG(exception) is then what the last
+ * of them threw, with what it was called for as the previous one. */
 static zend_always_inline bool try_to_handle_exception(async_scope_t *current_scope,
 													   async_scope_t *from_scope,
 													   zend_object *exception,
@@ -2016,80 +2078,49 @@ static zend_always_inline bool try_to_handle_exception(async_scope_t *current_sc
 	}
 
 	// Prototype: function (Async\Scope $scope, Async\Coroutine $coroutine, Throwable $e)
-	zval retval;
 	zval parameters[3];
-	ZVAL_UNDEF(&retval);
 	ZVAL_OBJ(&parameters[0], scope_object != NULL ? &scope_object->std : current_scope->scope.scope_object);
 	ZVAL_OBJ(&parameters[1], &coroutine->std);
 	ZVAL_OBJ(&parameters[2], exception);
+
+	bool is_taken = false;
+	zend_object *thrown = NULL;
 
 	// If the exception came from another child Scope,
 	// we first try to handle it using the child Scope exception handler.
 	if (from_scope != NULL && current_scope->child_exception_fci != NULL &&
 		current_scope->child_exception_fcc != NULL) {
+		is_taken = call_exception_handler(
+				current_scope->child_exception_fci, current_scope->child_exception_fcc, parameters);
 
-		zend_fcall_info *exception_fci = current_scope->child_exception_fci;
-
-		exception_fci->retval = &retval;
-		exception_fci->param_count = 3;
-		exception_fci->params = &parameters[0];
-
-		zend_result result = zend_call_function(exception_fci, current_scope->child_exception_fcc);
-		Z_TRY_DELREF(retval);
-		exception_fci->retval = NULL;
-		exception_fci->param_count = 0;
-		exception_fci->params = NULL;
-
-		if (is_exception_taken(result)) {
-			if (UNEXPECTED(scope_object != NULL)) {
-				scope_object->scope = NULL; // Clear reference to avoid double release
-				if (GC_REFCOUNT(&scope_object->std) > 1) {
-					GC_DELREF(&scope_object->std);
-				}
-				OBJ_RELEASE(&scope_object->std);
-			}
-
-			return true;
+		if (UNEXPECTED(false == is_taken && EG(exception) != NULL)) {
+			thrown = zend_exception_merge(exception, true, false);
+			ZVAL_OBJ(&parameters[2], thrown);
 		}
 	}
 
 	// Second attempt is to handle the exception using the current Scope's exception handler.
-	if (current_scope->exception_fci != NULL && current_scope->exception_fcc != NULL) {
+	if (false == is_taken && current_scope->exception_fci != NULL && current_scope->exception_fcc != NULL) {
+		is_taken = call_exception_handler(current_scope->exception_fci, current_scope->exception_fcc, parameters);
+	}
 
-		zend_fcall_info *exception_fci = current_scope->exception_fci;
-
-		exception_fci->retval = &retval;
-		exception_fci->param_count = 3;
-		exception_fci->params = &parameters[0];
-
-		zend_result result = zend_call_function(exception_fci, current_scope->exception_fcc);
-		Z_TRY_DELREF(retval);
-		exception_fci->retval = NULL;
-		exception_fci->param_count = 0;
-		exception_fci->params = NULL;
-
-		if (is_exception_taken(result)) {
-			if (UNEXPECTED(scope_object != NULL)) {
-				scope_object->scope = NULL;
-				if (GC_REFCOUNT(&scope_object->std) > 1) {
-					GC_DELREF(&scope_object->std);
-				}
-				OBJ_RELEASE(&scope_object->std);
-			}
-
-			return true;
+	if (UNEXPECTED(thrown != NULL)) {
+		if (is_taken) {
+			OBJ_RELEASE(thrown);
+		} else {
+			EG(exception) = zend_exception_merge(thrown, true, true);
 		}
 	}
 
 	if (UNEXPECTED(scope_object != NULL)) {
-		scope_object->scope = NULL;
+		scope_object->scope = NULL; // Clear reference to avoid double release
 		if (GC_REFCOUNT(&scope_object->std) > 1) {
 			GC_DELREF(&scope_object->std);
 		}
 		OBJ_RELEASE(&scope_object->std);
 	}
 
-	return false; // Exception not handled
+	return is_taken;
 }
 
 static void async_scope_call_finally_handlers_dtor(finally_handlers_context_t *context)

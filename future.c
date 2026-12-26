@@ -753,11 +753,13 @@ static void future_failure_print(zend_object *exception)
 	async_exception_unstash(&stash);
 }
 
-/* A script may outlive a fatal error: the HTTP server answers a request over the memory limit with 500 and goes on. */
+/* A script may outlive a fatal error: the HTTP server answers a request over the memory limit with 500, gives the exit
+ * status back and goes on. */
 static bool future_failure_is_after_fatal_error(void)
 {
-	return CG(unclean_shutdown)
-			|| (ASYNC_G(fatal_error) && ((EG(flags) & EG_FLAGS_IN_SHUTDOWN) || ZEND_ASYNC_GRACEFUL_SHUTDOWN));
+	return EG(exit_status) != 0
+			&& (CG(unclean_shutdown)
+				|| (ASYNC_G(fatal_error) && ((EG(flags) & EG_FLAGS_IN_SHUTDOWN) || ZEND_ASYNC_GRACEFUL_SHUTDOWN)));
 }
 
 /** What the coroutine of a failure throws: the exception, or that of the Future if nobody has taken it by then. */
@@ -842,7 +844,8 @@ static void future_failure_coroutine_entry(void)
 		return;
 	}
 
-	if (Z_TYPE(EG(user_exception_handler)) == IS_UNDEF) {
+	/* An uncaught exception ends the script, and what ends it goes to set_exception_handler(). */
+	if (false == is_script_over || Z_TYPE(EG(user_exception_handler)) == IS_UNDEF) {
 		async_rethrow_exception(exception);
 		return;
 	}
@@ -857,24 +860,8 @@ static void future_failure_coroutine_entry(void)
 		return;
 	}
 
-	if (is_script_over) {
-		future_failure_report(exception, true);
-		return;
-	}
-
-	/* An uncaught exception ends the script. Its handler has had it, and does not get the cancellation that ends the
-	 * main coroutine. */
-	zval handler;
-	ZVAL_COPY(&handler, &EG(user_exception_handler));
-	future_failure_report(exception, true);
-
-	if (Z_TYPE(EG(user_exception_handler)) != IS_UNDEF && zend_is_identical(&handler, &EG(user_exception_handler))) {
-		zend_stack_push(&EG(user_exception_handlers), &EG(user_exception_handler));
-		ZVAL_UNDEF(&EG(user_exception_handler));
-	}
-
-	zval_ptr_dtor(&handler);
-	ZEND_ASYNC_SHUTDOWN();
+	/* What a handler of the scope has thrown takes its place. */
+	future_failure_report(zend_exception_merge(exception, true, true), true);
 }
 
 static void future_failure_coroutine_dispose(zend_coroutine_t *coroutine)

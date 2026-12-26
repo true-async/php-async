@@ -426,7 +426,8 @@ void async_exception_coroutine_dispose(zend_coroutine_t *coroutine)
 			return;
 		}
 
-		async_rethrow_exception(exception_obj);
+		/* What a handler has thrown takes its place. */
+		async_rethrow_exception(zend_exception_merge(exception_obj, true, true));
 	}
 }
 

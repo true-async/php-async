@@ -1124,7 +1124,7 @@ void async_coroutine_finalize(async_coroutine_t *coroutine)
 
 		// Before the exception leads to graceful termination,
 		// we give one last chance to handle it using Scope handlers.
-		if (exception != NULL &&
+		if (exception != NULL && false == coroutine->exception_refused &&
 			ZEND_ASYNC_SCOPE_CATCH(coroutine->coroutine.scope,
 								   &coroutine->coroutine,
 								   NULL,
@@ -1138,6 +1138,14 @@ void async_coroutine_finalize(async_coroutine_t *coroutine)
 
 		/* A handler of the scope has called exit(): what follows is not done over a pending token. */
 		exit_called = coroutine_take_exit(coroutine) || exit_called;
+
+		/* A handler has thrown an exception of its own. That is not what an await() of the coroutine gives, so nobody can
+		 * take it any more. */
+		const bool is_from_handler = exception != NULL && EG(exception) != NULL;
+
+		if (UNEXPECTED(is_from_handler)) {
+			exception = zend_exception_merge(exception, true, true);
+		}
 
 		/* Nobody else holds the coroutine, and its object goes next. What it owns is released while it is still in its
 		 * scope: whoever waits for the scope waits for the destructors too. */
@@ -1159,7 +1167,7 @@ void async_coroutine_finalize(async_coroutine_t *coroutine)
 		// Fiber-backed coroutines also surface eagerly: the fiber awaits via its
 		// yield_event, not the coroutine handle, so a late await() never arrives.
 		// Otherwise the handle is alive and the exception waits for await() or dtor.
-		if (exception != NULL && (GC_REFCOUNT(&coroutine->std) <= 1 ||
+		if (exception != NULL && (is_from_handler || GC_REFCOUNT(&coroutine->std) <= 1 ||
 								  ZEND_COROUTINE_IS_MAIN(&coroutine->coroutine) ||
 								  ZEND_COROUTINE_IS_FIBER(&coroutine->coroutine))) {
 			ZEND_ASYNC_EVENT_SET_EXC_CAUGHT(&coroutine->coroutine.event);
@@ -1173,6 +1181,10 @@ void async_coroutine_finalize(async_coroutine_t *coroutine)
 	zend_catch
 	{
 		do_bailout = true;
+
+		/* It may have ended code that waited here, for a timer that would keep the event loop alive. */
+		ZEND_ASYNC_WAKER_DESTROY(&coroutine->coroutine);
+		ZEND_COROUTINE_CLR_IN_HANDLER(&coroutine->coroutine);
 	}
 	zend_end_try();
 
@@ -1253,6 +1265,8 @@ bool async_coroutine_suspend(const bool from_main, const bool is_bailout)
 		/* The first generation goes to set_exception_handler(), the second, failures of reporting the
 		 * first, is fatal; later ones are dropped, or a report that fails again never ends. */
 		uint32_t generation = 0;
+		/* The same for the exception that has ended the script: a failure of what the handler has started is fatal. */
+		bool is_handler_called = false;
 		bool result = true;
 
 		bool with_bailout = is_bailout;
@@ -1270,11 +1284,17 @@ bool async_coroutine_suspend(const bool from_main, const bool is_bailout)
 				result = async_scheduler_main_coroutine_suspend(with_bailout);
 			}
 
-			if (false == report || zend_hash_num_elements(&ASYNC_G(unobserved_exceptions)) == 0) {
+			/* An uncaught exception of a coroutine has ended the script. Zend calls the handler for one of the main script
+			 * only. */
+			const bool is_uncaught = EG(exception) != NULL && false == is_handler_called
+					&& Z_TYPE(EG(user_exception_handler)) != IS_UNDEF;
+
+			if (false == is_uncaught
+				&& (false == report || zend_hash_num_elements(&ASYNC_G(unobserved_exceptions)) == 0)) {
 				break;
 			}
 
-			if (generation >= COROUTINE_REPORTED_GENERATIONS) {
+			if (false == is_uncaught && generation >= COROUTINE_REPORTED_GENERATIONS) {
 				coroutine_drop_unobserved_exceptions();
 				continue;
 			}
@@ -1286,7 +1306,11 @@ bool async_coroutine_suspend(const bool from_main, const bool is_bailout)
 
 			zend_try
 			{
-				async_coroutine_report_unobserved_exceptions(generation == 0);
+				if (is_uncaught) {
+					zend_user_exception_handler();
+				} else {
+					async_coroutine_report_unobserved_exceptions(generation == 0);
+				}
 			}
 			zend_catch
 			{
@@ -1302,7 +1326,12 @@ bool async_coroutine_suspend(const bool from_main, const bool is_bailout)
 				zend_bailout();
 			}
 
-			generation++;
+			if (is_uncaught) {
+				is_handler_called = true;
+				result = EG(exception) == NULL;
+			} else {
+				generation++;
+			}
 		} while (EG(exception) == NULL
 				 && (coroutine_scheduler_has_work() || zend_hash_num_elements(&ASYNC_G(unobserved_exceptions)) > 0));
 
@@ -1464,6 +1493,15 @@ void async_coroutine_disposal_end(const async_coroutine_disposal_t *disposal)
 	}
 }
 
+/* A zombie has already left the active count: a repeated safe cancellation must not take another one out. */
+static void coroutine_become_zombie(zend_coroutine_t *coroutine)
+{
+	if (false == ZEND_COROUTINE_IS_ZOMBIE(coroutine)) {
+		async_scope_mark_coroutine_zombie((async_coroutine_t *) coroutine);
+		ZEND_ASYNC_DECREASE_COROUTINE_COUNT
+	}
+}
+
 bool async_coroutine_cancel(zend_coroutine_t *zend_coroutine,
 							zend_object *error,
 							bool transfer_error,
@@ -1475,6 +1513,11 @@ bool async_coroutine_cancel(zend_coroutine_t *zend_coroutine,
 
 	// If the coroutine finished, do nothing.
 	if (ZEND_COROUTINE_IS_FINISHED(zend_coroutine)) {
+		/* Its exception handler may still wait, and goes on as a zombie: it does not keep the process alive alone. */
+		if (is_safely && async_coroutine_is_end_waiting(zend_coroutine)) {
+			coroutine_become_zombie(zend_coroutine);
+		}
+
 		if (transfer_error && error != NULL) {
 			OBJ_RELEASE(error);
 		}
@@ -1591,11 +1634,7 @@ bool async_coroutine_cancel(zend_coroutine_t *zend_coroutine,
 	// In safely mode, we don't forcibly terminate the coroutine,
 	// but we do mark it as a Zombie.
 	if (is_safely) {
-		// A zombie has already left the active count: a repeated safe cancellation must not take another one out.
-		if (false == ZEND_COROUTINE_IS_ZOMBIE(zend_coroutine)) {
-			async_scope_mark_coroutine_zombie((async_coroutine_t *) zend_coroutine);
-			ZEND_ASYNC_DECREASE_COROUTINE_COUNT
-		}
+		coroutine_become_zombie(zend_coroutine);
 
 		if (transfer_error && error != NULL) {
 			OBJ_RELEASE(error);
@@ -1664,6 +1703,11 @@ bool async_hold_cancellation(const bool hold)
 void async_coroutine_terminate(zend_coroutine_t *coroutine, zend_object *exit_token)
 {
 	if (ZEND_COROUTINE_IS_FINISHED(coroutine)) {
+		if (async_coroutine_is_end_waiting(coroutine)) {
+			((async_coroutine_t *) coroutine)->terminated = true;
+			ZEND_ASYNC_RESUME_WITH_ERROR(coroutine, exit_token, false);
+		}
+
 		return;
 	}
 
@@ -1943,6 +1987,9 @@ static void finally_handlers_iterator_dtor(zend_async_iterator_t *zend_iterator)
 
 	// Throw CompositeException if any exceptions were collected
 	if (context->composite_exception != NULL) {
+		zend_coroutine_t *const current = ZEND_ASYNC_IS_SCHEDULER_CONTEXT ? NULL : ZEND_ASYNC_CURRENT_COROUTINE;
+		const bool was_cancelled = current != NULL && current->exception != NULL;
+
 		// The handlers of a scope, a TaskGroup or a thread belong to no coroutine: the current one, the last
 		// of those started for them, is reported then.
 		zend_coroutine_t *coroutine =
@@ -1956,6 +2003,19 @@ static void finally_handlers_iterator_dtor(zend_async_iterator_t *zend_iterator)
 								   ZEND_ASYNC_SCOPE_IS_DISPOSE_SAFELY(&scope->scope))) {
 			OBJ_RELEASE(context->composite_exception);
 			context->composite_exception = NULL;
+		} else {
+			/* What a handler of the scope has thrown takes its place. The end of the coroutine does not call the
+			 * handlers again. */
+			context->composite_exception = zend_exception_merge(context->composite_exception, true, true);
+
+			if (current != NULL) {
+				((async_coroutine_t *) current)->exception_refused = true;
+			}
+
+			/* The failure has cancelled the scope, and this coroutine is in it. */
+			if (current != NULL && false == was_cancelled && current->exception != NULL) {
+				async_coroutine_cancelled_while_unwinding(current);
+			}
 		}
 	}
 
