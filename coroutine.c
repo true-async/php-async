@@ -1792,8 +1792,10 @@ bool async_coroutine_cancel(zend_coroutine_t *zend_coroutine,
 
 	((async_coroutine_t *) zend_coroutine)->cancellation_thrown = true;
 
+	/* An exit, which no catch block may take, is not replaced: it unwinds a destroyed Fiber. */
 	if (was_cancelled && waker->error != NULL &&
-		instanceof_function(waker->error->ce, ZEND_ASYNC_GET_CE(ZEND_ASYNC_EXCEPTION_CANCELLATION))) {
+		(instanceof_function(waker->error->ce, ZEND_ASYNC_GET_CE(ZEND_ASYNC_EXCEPTION_CANCELLATION))
+			|| zend_is_graceful_exit(waker->error) || zend_is_unwind_exit(waker->error))) {
 		if (transfer_error) {
 			OBJ_RELEASE(error);
 		}
