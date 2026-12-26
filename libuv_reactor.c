@@ -181,7 +181,9 @@ static void libuv_thread_registry_remove(zend_async_thread_handle_t handle)
 
 /* {{{ libuv_reactor_quiesce — block until every child thread has
  * released TSRM. Called from main thread at the very top of
- * php_module_shutdown, before any module gets destroyed. */
+ * php_module_shutdown, before any module gets destroyed.
+ * After an exit() or a fatal error of a script they have async.shutdown_grace,
+ * as coroutines do: then the process ends without them. */
 static void libuv_reactor_quiesce(void)
 {
 #ifdef ZTS
@@ -192,9 +194,28 @@ static void libuv_reactor_quiesce(void)
 		return;
 	}
 
+	const uint64_t grace = (uint64_t) ASYNC_G(threads_grace) * 1000000;
+	const uint64_t deadline = uv_hrtime() + grace;
+
 	uv_mutex_lock(&child_thread_registry_mutex);
 	while (zend_hash_num_elements(&child_thread_registry) > 0) {
-		uv_cond_wait(&child_thread_registry_cond, &child_thread_registry_mutex);
+		if (EXPECTED(grace == 0)) {
+			uv_cond_wait(&child_thread_registry_cond, &child_thread_registry_mutex);
+			continue;
+		}
+
+		const uint64_t now = uv_hrtime();
+
+		if (now < deadline) {
+			uv_cond_timedwait(&child_thread_registry_cond, &child_thread_registry_mutex, deadline - now);
+			continue;
+		}
+
+		fprintf(stderr, "%u thread(s) did not end within async.shutdown_grace after the end of the script\n",
+				zend_hash_num_elements(&child_thread_registry));
+		libuv_restore_stdio_flags();
+		/* Not exit(): the threads still use what its handlers free. */
+		_exit(EG(exit_status));
 	}
 	uv_mutex_unlock(&child_thread_registry_mutex);
 }

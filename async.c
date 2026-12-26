@@ -24,6 +24,7 @@
 #include "once.h"
 #include "php_async.h"
 #include "ext/standard/info.h"
+#include "SAPI.h"
 #include "class_load.h"
 #include "scheduler.h"
 #include "internal/circular_buffer.h"
@@ -1791,6 +1792,7 @@ static PHP_GINIT_FUNCTION(async)
 	async_globals->debug_deadlock = true;
 
 	async_globals->shutdown_grace = 5000;
+	async_globals->threads_grace = 0;
 	async_globals->shutdown_timer = NULL;
 	async_globals->shutdown_cancellation = NULL;
 	async_globals->shutdown_grace_over = false;
@@ -1934,6 +1936,12 @@ PHP_MINFO_FUNCTION(async)
 PHP_RSHUTDOWN_FUNCTION(async)
 {
 	async_cpu_usage_reset_state();
+
+	/* An exit() in a shutdown function is a bailout. One that the script has survived is not its end.
+	 * The process of another SAPI is not that of the script. */
+	const bool is_bailout = CG(unclean_shutdown) && 0 == (EG(flags) & EG_FLAGS_BAILOUT_SURVIVED);
+	const bool is_told_to_end = ASYNC_G(exit_called) || ASYNC_G(fatal_error) || ASYNC_G(told_to_end) || is_bailout;
+	ASYNC_G(threads_grace) = is_told_to_end && strcmp(sapi_module.name, "cli") == 0 ? MAX(ASYNC_G(shutdown_grace), 0) : 0;
 
 	return SUCCESS;
 }
