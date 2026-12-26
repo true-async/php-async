@@ -1387,7 +1387,8 @@ bool async_coroutine_suspend(const bool from_main, const bool is_bailout)
 		/* The first generation goes to set_exception_handler(), the second, failures of reporting the
 		 * first, is fatal; later ones are dropped, or a report that fails again never ends. */
 		uint32_t generation = 0;
-		/* The same for the exception that has ended the script: a failure of what the handler has started is fatal. */
+		/* The same for the exception that has ended the script: a failure of what the handler has started is fatal, and so is
+		 * what has cut the handler off. */
 		bool is_handler_called = false;
 		bool result = true;
 
@@ -1404,6 +1405,11 @@ bool async_coroutine_suspend(const bool from_main, const bool is_bailout)
 			// so execution can be finished without doing anything.
 			if (coroutine_scheduler_has_work()) {
 				result = async_scheduler_main_coroutine_suspend(with_bailout);
+			}
+
+			if (UNEXPECTED(EG(flags) & EG_FLAGS_EXCEPTION_HANDLER_CUT_OFF)) {
+				EG(flags) &= ~EG_FLAGS_EXCEPTION_HANDLER_CUT_OFF;
+				is_handler_called = true;
 			}
 
 			/* An uncaught exception of a coroutine has ended the script. Zend calls the handler for one of the main script
@@ -1454,8 +1460,16 @@ bool async_coroutine_suspend(const bool from_main, const bool is_bailout)
 			} else {
 				generation++;
 			}
-		} while (EG(exception) == NULL
+
+			/* An exit() of the handler ends the coroutines that it has started as any exit() does. */
+		} while ((EG(exception) == NULL || (zend_is_unwind_exit(EG(exception)) && coroutine_scheduler_has_work()))
 				 && (coroutine_scheduler_has_work() || zend_hash_num_elements(&ASYNC_G(unobserved_exceptions)) > 0));
+
+		/* The status is set, and nothing is left to unwind. */
+		if (UNEXPECTED(EG(exception) != NULL && zend_is_unwind_exit(EG(exception)))) {
+			zend_clear_exception();
+			result = false;
+		}
 
 		return result;
 	}
