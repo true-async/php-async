@@ -180,6 +180,7 @@ static bool release_in_coroutine(const zval *values, const uint32_t count, zend_
 	memcpy(context->values, values, count * sizeof(zval));
 
 	coroutine->internal_entry = async_release_coroutine_entry;
+	ZEND_COROUTINE_SET_ANY_STACK(coroutine);
 	coroutine->extended_data = context;
 	coroutine->event.info = release_coroutine_info;
 	EG(exception) = pending;

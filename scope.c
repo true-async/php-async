@@ -842,6 +842,7 @@ static void scope_timeout_callback(zend_async_event_t *event,
 
 	/* Weak: a scope that ends before the coroutine runs must end as it does without a timer. */
 	coroutine->internal_entry = scope_timeout_coroutine_entry;
+	ZEND_COROUTINE_SET_ANY_STACK(coroutine);
 	coroutine->extended_dispose = scope_timeout_coroutine_dispose;
 	coroutine->extended_data = async_scope_weak_get(&scope->scope);
 	scope->dispose_timeout_fired = true;

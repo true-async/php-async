@@ -959,6 +959,11 @@ static void pool_healthcheck_coroutine_entry(void)
  * are released here, without the destructor callback, as the engine frees what a fatal error left. */
 static void pool_healthcheck_coroutine_dispose(zend_coroutine_t *coroutine)
 {
+	/* There was no fiber for it: the pool works without a healthcheck. */
+	if (UNEXPECTED(false == ZEND_COROUTINE_IS_STARTED(coroutine))) {
+		ZEND_COROUTINE_SET_EXCEPTION_HANDLED(coroutine);
+	}
+
 	async_pool_t *pool = coroutine->extended_data;
 
 	if (pool == NULL) {

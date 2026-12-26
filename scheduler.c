@@ -575,7 +575,8 @@ static zend_always_inline bool is_scheduler_fiber(void)
 }
 
 /* No fiber can be made for a coroutine: it fails with the exception instead of running, and the others go on. Its end,
- * which may run destructors and callbacks, is on the stack of the scheduler, where nothing can wait. */
+ * which may run destructors and callbacks, is on the stack of the scheduler, where nothing can wait. The work of the
+ * engine runs there, see ZEND_COROUTINE_F_ANY_STACK. */
 static switch_status execute_without_fiber(async_coroutine_t *async_coroutine)
 {
 	zend_coroutine_t *const coroutine = &async_coroutine->coroutine;
@@ -589,7 +590,7 @@ static switch_status execute_without_fiber(async_coroutine_t *async_coroutine)
 	}
 
 	/* One that is cancelled ends already. */
-	if (waker->status != ZEND_ASYNC_WAKER_IGNORED) {
+	if (waker->status != ZEND_ASYNC_WAKER_IGNORED && false == ZEND_COROUTINE_IS_ANY_STACK(coroutine)) {
 		waker->status = ZEND_ASYNC_WAKER_IGNORED;
 		waker->error = EG(exception);
 		GC_ADDREF(waker->error);

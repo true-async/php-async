@@ -1230,6 +1230,7 @@ void async_await_futures(zval *iterable,
 
 		await_context->scope = scope;
 		iterator_coroutine->internal_entry = iterator_coroutine_first_entry;
+		ZEND_COROUTINE_SET_ANY_STACK(iterator_coroutine);
 
 		async_await_iterator_t *iterator = ecalloc(1, sizeof(async_await_iterator_t));
 		iterator->zend_iterator = zend_iterator;

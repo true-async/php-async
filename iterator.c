@@ -160,6 +160,7 @@ void iterator_microtask(zend_async_microtask_t *microtask)
 	ZEND_ASYNC_MICROTASK_ADD_REF(microtask);
 	iterator->active_coroutines++;
 	coroutine->internal_entry = coroutine_entry;
+	ZEND_COROUTINE_SET_ANY_STACK(coroutine);
 	((async_coroutine_t *) coroutine)->runs_finally_handlers = iterator->runs_finally_handlers;
 	coroutine->extended_data = iterator;
 	coroutine->extended_dispose = coroutine_extended_dispose;
@@ -619,6 +620,7 @@ void async_iterator_run_in_coroutine(async_iterator_t *iterator, int32_t priorit
 
 	iterator_coroutine->extended_data = iterator;
 	iterator_coroutine->internal_entry = coroutine_entry;
+	ZEND_COROUTINE_SET_ANY_STACK(iterator_coroutine);
 	((async_coroutine_t *) iterator_coroutine)->runs_finally_handlers = iterator->runs_finally_handlers;
 	iterator_coroutine->extended_dispose =
 			throw_exception ? coroutine_extended_dispose_with_exception : coroutine_extended_dispose;

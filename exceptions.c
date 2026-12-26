@@ -478,6 +478,7 @@ bool async_spawn_and_throw(zend_object *exception, zend_async_scope_t *scope, in
 	}
 
 	coroutine->internal_entry = exception_coroutine_entry;
+	ZEND_COROUTINE_SET_ANY_STACK(coroutine);
 	coroutine->extended_data = exception;
 	coroutine->extended_dispose = async_exception_coroutine_dispose;
 	GC_ADDREF(exception);
