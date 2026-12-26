@@ -1390,8 +1390,9 @@ static HashTable *async_future_get_gc(zend_object *object, zval **table, int *n)
 		zend_get_gc_buffer_add_obj(gc_buffer, future->state);
 	} else if (future->event != NULL && ZEND_ASYNC_EVENT_REFCOUNT(future->event) == 1) {
 		/* The producer of a Future that is no child, a channel for one, may know its event without a
-		 * reference: the subscriptions have to stay for the value to come. */
-		future_event_add_gc(object, (zend_future_t *) future->event, gc_buffer, Z_TYPE(future->mapper) != IS_UNDEF);
+		 * reference: the subscriptions have to stay for the value to come. None comes once the script is over. */
+		future_event_add_gc(object, (zend_future_t *) future->event, gc_buffer,
+			Z_TYPE(future->mapper) != IS_UNDEF || (EG(flags) & EG_FLAGS_IN_RESOURCE_SHUTDOWN));
 	}
 
 	if (Z_TYPE(future->mapper) != IS_UNDEF) {

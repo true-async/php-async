@@ -51,8 +51,7 @@ if (isset($argv[1])) {
 
 foreach (array_keys($scripts) as $name) {
     echo "-- $name\n";
-    /* A debug build names the Future of a map() that was never called as a leak, on stderr. */
-    $process = proc_open([PHP_BINARY, '-n', __FILE__, $name], [1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes);
+    $process = proc_open([PHP_BINARY, '-n', __FILE__, $name], [1 => ['pipe', 'w'], 2 => ['redirect', 1]], $pipes);
     $guard = spawn(static function () use ($process): void {
         delay(20000);
         echo "it has not ended\n";
