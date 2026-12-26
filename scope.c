@@ -1129,6 +1129,15 @@ static void scope_cancel_by_user(zend_async_scope_t *scope, zend_object *cancell
 	ZEND_ASYNC_SCOPE_CANCEL(scope, cancellation, transfer_error, is_safely);
 }
 
+/* The finally handlers of what has ended run whatever becomes of the scope, as in a shutdown. Once they run, they are
+ * cancelled like any code. */
+static zend_always_inline bool is_finally_to_come(const async_coroutine_t *coroutine)
+{
+	return coroutine->runs_finally_handlers && coroutine->coroutine.internal_entry != NULL
+		   && false == ZEND_COROUTINE_IS_STARTED(&coroutine->coroutine) && false == ASYNC_G(shutdown_grace_over)
+		   && false == CG(unclean_shutdown);
+}
+
 static bool scope_catch_or_cancel(zend_async_scope_t *scope,
 								  zend_coroutine_t *coroutine,
 								  zend_async_scope_t *from_scope,
@@ -1246,6 +1255,11 @@ static bool scope_catch_or_cancel(zend_async_scope_t *scope,
 	// Then cancel all coroutines
 	for (uint32_t i = 0; i < async_scope->coroutines.length; ++i) {
 		async_coroutine_t *scope_coroutine = async_scope->coroutines.data[i];
+
+		if (UNEXPECTED(is_finally_to_come(scope_coroutine))) {
+			continue;
+		}
+
 		ZEND_ASYNC_CANCEL_EX(&scope_coroutine->coroutine, is_cancellation ? exception : NULL, false, is_safely);
 		if (UNEXPECTED(EG(exception))) {
 			critical_exception = zend_exception_merge(critical_exception, true, true);
