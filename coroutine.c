@@ -1394,6 +1394,12 @@ bool async_coroutine_suspend(const bool from_main, const bool is_bailout)
 
 		bool with_bailout = is_bailout;
 
+		/* A memory-limit error of the main script is a fatal error, and unwinds it with an exit. */
+		if (UNEXPECTED(ZEND_HAS_OOM())) {
+			zend_objects_store_mark_destructed(&EG(objects_store));
+			with_bailout = true;
+		}
+
 		/* A callback that ends fatally takes the coroutines it has started with it. */
 		if ((EG(flags) & EG_FLAGS_IN_SHUTDOWN) && ZEND_ASYNC_CURRENT_COROUTINE == NULL
 				&& false == async_scheduler_flush_output_at_shutdown()) {
