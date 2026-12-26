@@ -74,6 +74,10 @@ struct _async_thread_pool_s {
 	 * generic closed-pool error. Set under rotation_mutex. */
 	char *bootloader_error;
 
+	/* What the bootloader failed with (transferred), set and guarded like bootloader_error. A task of
+	 * submit_internal() that comes after the close gets it, as a task drained at the close does. */
+	zval bootloader_exception;
+
 	/* Those of live_workers that receive from task_channel, the only ones a new
 	 * task can reach: not the workers a reload() is retiring. */
 	zend_atomic_int cohort_workers;

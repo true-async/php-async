@@ -37,7 +37,8 @@ $ends = [
         });
         spawn(static function (): void {
             foreach ($GLOBALS['watcher'] as $event) {
-                echo "change of $event->filename\n";
+                /* kqueue does not name the file. */
+                echo in_array($event->filename, ['file', null], true) ? "change of the file\n" : "change of $event->filename\n";
                 break;
             }
         });
@@ -95,6 +96,6 @@ Fatal error: Cannot redeclare class Twice
 shutdown function
 status 255
 -- a coroutine goes on
-change of file
+change of the file
 shutdown function
 status 0

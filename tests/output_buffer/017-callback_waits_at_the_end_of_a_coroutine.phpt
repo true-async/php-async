@@ -8,7 +8,8 @@ default_socket_timeout=5
 use function Async\await;
 use function Async\spawn;
 
-[$reader, $writer] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+$domain = PHP_OS_FAMILY === 'Windows' ? STREAM_PF_INET : STREAM_PF_UNIX;
+[$reader, $writer] = stream_socket_pair($domain, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
 $read = null;
 
 $ends = spawn(static function () use ($reader, &$read): void {
