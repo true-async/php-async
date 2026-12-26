@@ -1661,7 +1661,8 @@ bool async_scheduler_launch(void)
 		return false;
 	}
 
-	if (UNEXPECTED(EG(active_fiber))) {
+	/* The main coroutine runs in EG(main_fiber_context). EG(active_fiber) knows no fibers of other extensions. */
+	if (UNEXPECTED(EG(active_fiber) || EG(current_fiber_context) != EG(main_fiber_context))) {
 		async_throw_error("The True Async Scheduler cannot be started from within a Fiber");
 		return false;
 	}
@@ -1756,7 +1757,6 @@ bool async_scheduler_launch(void)
 	main_transfer->context = EG(main_fiber_context);
 	main_transfer->flags = 0;
 	ZVAL_NULL(&main_transfer->value);
-
 
 	ASYNC_G(main_transfer) = main_transfer;
 	ASYNC_G(main_vm_stack) = EG(vm_stack);
