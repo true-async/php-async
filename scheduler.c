@@ -37,7 +37,6 @@
 #include "zend_call_marks.h"
 #include "zend_common.h"
 #include "zend_hrtime.h"
-#include "zend_observer.h"
 #include "main/php_output.h"
 #include "ext/standard/basic_functions.h"
 
@@ -209,15 +208,16 @@ void async_call_on_main_stack(void (*fn)(void *), void *arg)
 	async_coroutine_t *main_co = (async_coroutine_t *) ZEND_ASYNC_MAIN_COROUTINE;
 
 	if (main_co == NULL || main_co->fiber_context == NULL
-		|| main_co->fiber_context->context.handle == NULL) {
+		|| main_co->fiber_context->zend_context == NULL
+		|| main_co->fiber_context->zend_context->handle == NULL) {
 		fn(arg);
 		return;
 	}
 
-	/* The main coroutine is suspended; context.handle points at boost.context's
+	/* The main coroutine is suspended; zend_context->handle points at boost.context's
 	 * saved-register block near its suspended SP on the OS stack — everything
 	 * below it is free. Redzone so we never overwrite those saved registers. */
-	async_asm_stack_call((char *) main_co->fiber_context->context.handle - 256, fn, arg);
+	async_asm_stack_call((char *) main_co->fiber_context->zend_context->handle - 256, fn, arg);
 #else
 	fn(arg);
 #endif
@@ -255,6 +255,7 @@ async_fiber_context_t *async_fiber_context_create(void)
 		return NULL;
 	}
 
+	context->zend_context = &context->context;
 	context->flags = ZEND_FIBER_STATUS_INIT;
 	context->context.cleanup = fiber_context_cleanup;
 
@@ -372,11 +373,11 @@ static zend_always_inline bool fiber_switch_context_ex(async_coroutine_t *corout
 
 	ZEND_ASSERT(fiber_context != NULL && "Fiber context is NULL in fiber_switch_context");
 
-	zend_fiber_transfer transfer = { .context = &fiber_context->context, .flags = flags };
+	zend_fiber_transfer transfer = { .context = fiber_context->zend_context, .flags = flags };
 
 #if FIBER_DEBUG_SWITCH
 	zend_fiber_context *from = EG(current_fiber_context);
-	zend_fiber_context *to = &coroutine->fiber_context->context;
+	zend_fiber_context *to = fiber_context->zend_context;
 
 	if (ZEND_ASYNC_SCHEDULER == &coroutine->coroutine) {
 		FIBER_DEBUG("Switch fiber: %p => %p for scheduler: %p\n", from, to, coroutine);
@@ -669,7 +670,7 @@ next_coroutine:
 			goto next_coroutine;
 		} else {
 			// The pool is already full, so the Fiber should be destroyed after the switch occurs.
-			transfer->context = &async_coroutine->fiber_context->context;
+			transfer->context = async_coroutine->fiber_context->zend_context;
 			transfer_current_exception(transfer);
 			return SHOULD_BE_EXIT;
 		}
@@ -1718,17 +1719,16 @@ bool async_scheduler_launch(void)
 		return false;
 	}
 
-	// Create a new Fiber context for the main coroutine.
+	// Bind the main coroutine directly to EG(main_fiber_context) instead of
+	// cloning it into a second zend_fiber_context. This keeps the main thread's
+	// fiber context identity stable for Zend fiber observers (profilers,
+	// debuggers, tracers) and avoids emitting a synthetic INIT switch for the
+	// already-running main call stack.
 	async_fiber_context_t *fiber_context = ecalloc(1, sizeof(async_fiber_context_t));
-	// Copy the main coroutine context
-	fiber_context->context = *EG(main_fiber_context);
+	fiber_context->zend_context = EG(main_fiber_context);
 	fiber_context->execute_data = EG(current_execute_data);
 
-	// Set the current fiber context to the main coroutine context
-	EG(current_fiber_context) = &fiber_context->context;
-	zend_fiber_context *zend_fiber_context = &fiber_context->context;
-
-	// The main coroutine will always own the fiber, unlike other coroutines.
+	// The main coroutine will always own the fiber wrapper, unlike other coroutines.
 	main_coroutine->fiber_context = fiber_context;
 
 	zend_fiber_switch_blocked();
@@ -1756,18 +1756,6 @@ bool async_scheduler_launch(void)
 	main_transfer->flags = 0;
 	ZVAL_NULL(&main_transfer->value);
 
-	//
-	// Because the main coroutine is created on the fly, this code is here.
-	// At the moment when PHP decides to activate the scheduler,
-	// we must normalize the observer's state and notify it that we are creating the main coroutine.
-	//
-	// This code contains a logical conflict because main_transfer is, in a way, the context of the zero coroutine.
-	// It's essentially a switch from the zero context to the coroutine context, even though,
-	// logically, both contexts belong to the main execution thread.
-	//
-	zend_fiber_context->status = ZEND_FIBER_STATUS_INIT;
-	zend_observer_fiber_switch_notify(main_transfer->context, zend_fiber_context);
-	zend_fiber_context->status = ZEND_FIBER_STATUS_RUNNING;
 
 	ASYNC_G(main_transfer) = main_transfer;
 	ASYNC_G(main_vm_stack) = EG(vm_stack);
@@ -1908,8 +1896,6 @@ bool async_scheduler_main_coroutine_suspend(bool with_bailout)
 	}
 
 	async_coroutine_t *coroutine = (async_coroutine_t *) ZEND_ASYNC_CURRENT_COROUTINE;
-	zend_fiber_transfer *transfer = ASYNC_G(main_transfer);
-	zend_fiber_context *fiber_context = &coroutine->fiber_context->context;
 	async_fiber_context_t *async_fiber_context = coroutine->fiber_context;
 	coroutine->fiber_context = NULL;
 	ZEND_ASYNC_CURRENT_COROUTINE = NULL;
@@ -1922,22 +1908,11 @@ bool async_scheduler_main_coroutine_suspend(bool with_bailout)
 
 		// We reach this point when the main coroutine has completed its execution.
 		async_coroutine_finalize(coroutine);
-		fiber_context->cleanup = NULL;
 
 		OBJ_RELEASE(&coroutine->std);
 
-		//
-		// At this point, we transfer control to the Scheduler coroutine.
-		// Although this code performs 1–2 extra context switches,
-		// it helps normalize the coroutine switching logic.
-		//
-
-		// Since the main coroutine has just finished its execution,
-		// we must normalize the state of EG(current_fiber_context)
-		// so that on the next switch we return to this exact point.
-		EG(current_fiber_context) = transfer->context;
-
-		// Destroy main Fiber context.
+		// Destroy the main coroutine's fiber wrapper (EG(main_fiber_context)
+		// itself remains active and owned by zend_fiber_shutdown()).
 		efree(async_fiber_context);
 
 		if (UNEXPECTED(with_bailout)) {
