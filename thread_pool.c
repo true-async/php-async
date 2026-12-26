@@ -1961,6 +1961,48 @@ static void thread_pool_reload_ex(zend_async_thread_pool_t *base, zend_thread_po
 }
 #endif
 
+/* The answer of submit_internal() when the pool takes no task: after a failed bootloader an event that
+ * is rejected with what the bootloader threw, as if the task had been queued in time, since the caller
+ * cannot know which came first. Otherwise NULL with an exception. */
+static zend_async_event_t *thread_pool_refuse_internal(async_thread_pool_t *pool)
+{
+	if (!zend_atomic_int_load(&pool->base.closed) || Z_ISUNDEF(pool->bootloader_exception)) {
+		if (EG(exception) == NULL || EG(exception)->ce == async_ce_thread_channel_exception) {
+			thread_pool_throw_closed(pool, "ThreadPool is closed");
+		}
+		return NULL;
+	}
+
+	if (EG(exception) != NULL) {
+		/* A cancellation of the caller, for example */
+		if (EG(exception)->ce != async_ce_thread_channel_exception
+			&& EG(exception)->ce != async_ce_thread_pool_exception) {
+			return NULL;
+		}
+
+		zend_clear_exception();
+	}
+
+	zend_object *exit_token = NULL;
+	zend_object *reason = async_thread_load_exception(&pool->bootloader_exception, &exit_token);
+
+	if (UNEXPECTED(exit_token != NULL)) {
+		OBJ_RELEASE(reason);
+		async_rethrow_exception(exit_token);
+		return NULL;
+	}
+
+	zend_future_shared_state_t *state = async_future_shared_state_create();
+	zend_future_remote_t *remote = async_new_remote_future(state);
+
+	/* Reaches the caller through the event loop, so after it has subscribed. */
+	async_future_shared_state_reject(state, reason);
+	OBJ_RELEASE(reason);
+
+	ZEND_FUTURE_SET_USED(&remote->future);
+	return &remote->future.event;
+}
+
 /**
  * C-level submit. Posts a TASK_KIND_INTERNAL onto the same task_channel
  * the PHP submit uses; the worker dispatches by kind. ctx is opaque to
@@ -1975,12 +2017,11 @@ static zend_async_event_t *thread_pool_submit_internal_impl(
 	async_thread_pool_t *pool = (async_thread_pool_t *) base;
 
 	if (UNEXPECTED(zend_atomic_int_load(&pool->base.closed))) {
-		thread_pool_throw_closed(pool, "ThreadPool is closed");
-		return NULL;
+		return thread_pool_refuse_internal(pool);
 	}
 
 	if (UNEXPECTED(thread_pool_throw_if_no_workers(pool))) {
-		return NULL;
+		return thread_pool_refuse_internal(pool);
 	}
 
 	zend_future_shared_state_t *state = async_future_shared_state_create();
@@ -2011,8 +2052,7 @@ static zend_async_event_t *thread_pool_submit_internal_impl(
 		zval_ptr_dtor(&task);
 		async_future_shared_state_delref(state);
 		ZEND_ASYNC_EVENT_RELEASE(&remote->future.event);
-		thread_pool_throw_closed(pool, "ThreadPool is closed");
-		return NULL;
+		return thread_pool_refuse_internal(pool);
 	}
 
 	zval_ptr_dtor(&task);
@@ -2056,6 +2096,7 @@ zend_async_thread_pool_t *async_thread_pool_create(
 	 * worker. We stash it in `entry` because pool snapshots have no separate
 	 * entry — each task brings its own. */
 	pool->bootloader_snapshot = NULL;
+	ZVAL_UNDEF(&pool->bootloader_exception);
 	if (bootloader != NULL) {
 		pool->bootloader_snapshot = async_thread_snapshot_create(bootloader, NULL, true);
 		if (UNEXPECTED(pool->bootloader_snapshot == NULL)) {
@@ -2084,9 +2125,11 @@ zend_async_thread_pool_t *async_thread_pool_create(
 }
 
 /* Closes the pool, when `cohort` is given only if that is the channel in use: a worker of an older
- * cohort has no say over the workers that replaced it. `error` becomes the reason submit() gives, is
- * taken over, and may be NULL. Returns whether the pool is closed as asked. */
-static bool thread_pool_close_if(async_thread_pool_t *pool, const async_thread_channel_t *cohort, char *error)
+ * cohort has no say over the workers that replaced it. `error` becomes the reason submit() gives and
+ * `exception` (transferred) that of submit_internal(); both are taken over, and both may be NULL.
+ * Returns whether the pool is closed as asked. */
+static bool thread_pool_close_if(
+	async_thread_pool_t *pool, const async_thread_channel_t *cohort, char *error, zval *exception)
 {
 	async_thread_channel_t *channels[2] = { NULL, NULL };
 
@@ -2099,6 +2142,11 @@ static bool thread_pool_close_if(async_thread_pool_t *pool, const async_thread_c
 		if (pool->bootloader_error == NULL) {
 			pool->bootloader_error = error;
 			error = NULL;
+
+			if (exception != NULL) {
+				ZVAL_COPY_VALUE(&pool->bootloader_exception, exception);
+				exception = NULL;
+			}
 		}
 
 		zend_atomic_int_store(&pool->base.closed, 1);
@@ -2118,6 +2166,10 @@ static bool thread_pool_close_if(async_thread_pool_t *pool, const async_thread_c
 		pefree(error, 1);
 	}
 
+	if (exception != NULL) {
+		async_thread_release_transferred_zval(exception);
+	}
+
 	/* Workers see closed on next recv and exit */
 	for (int i = 0; i < 2; i++) {
 		if (channels[i] != NULL) {
@@ -2131,7 +2183,7 @@ static bool thread_pool_close_if(async_thread_pool_t *pool, const async_thread_c
 
 static void thread_pool_close(async_thread_pool_t *pool)
 {
-	thread_pool_close_if(pool, NULL, NULL);
+	thread_pool_close_if(pool, NULL, NULL, NULL);
 }
 
 /* A worker of `cohort` ends the pool: its queue is rejected with `reason`. */
@@ -2139,8 +2191,12 @@ static void thread_pool_close_cohort(
 	async_thread_pool_t *pool, async_thread_channel_t *cohort, zend_object *reason, const bool boot_failed)
 {
 	char *error = NULL;
+	zval exception;
+	ZVAL_UNDEF(&exception);
 
 	if (boot_failed) {
+		async_thread_transfer_exception(&exception, reason);
+
 		zval rv;
 		const zval *message =
 			zend_read_property_ex(reason->ce, reason, ZSTR_KNOWN(ZEND_STR_MESSAGE), 1, &rv);
@@ -2148,7 +2204,7 @@ static void thread_pool_close_cohort(
 		error = pestrdup(Z_TYPE_P(message) == IS_STRING ? Z_STRVAL_P(message) : "ThreadPool bootloader failed", 1);
 	}
 
-	if (thread_pool_close_if(pool, cohort, error)) {
+	if (thread_pool_close_if(pool, cohort, error, boot_failed ? &exception : NULL)) {
 		thread_pool_drain_channel(pool, cohort, true, reason);
 	}
 }
@@ -2278,6 +2334,11 @@ static void thread_pool_destroy(async_thread_pool_t *pool)
 	if (pool->bootloader_error != NULL) {
 		pefree(pool->bootloader_error, 1);
 		pool->bootloader_error = NULL;
+	}
+
+	if (!Z_ISUNDEF(pool->bootloader_exception)) {
+		async_thread_release_transferred_zval(&pool->bootloader_exception);
+		ZVAL_UNDEF(&pool->bootloader_exception);
 	}
 
 	pefree(pool, 1);

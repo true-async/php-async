@@ -47,10 +47,12 @@ typedef struct _async_pool_s
 	/* Storage */
 	circular_buffer_t idle; /* idle resources (zval) */
 	uint32_t active_count;  /* resources currently in use */
-	/* Handles of the object resources acquire() handed out and release() has not
-	 * taken back. Values are never kept: a dropped object leaves its handle here
-	 * until a new object reuses it. Scalars cannot be told apart, so only
-	 * active_count guards their release. */
+	/* The object resources acquire() handed out and release() has not taken back,
+	 * weakly referenced (zend_weakrefs_hash_add), each entry a pointer to the pool.
+	 * An object that is freed can never be released, whether its coroutine forgot
+	 * it or a fatal error ended the coroutine: its place is free again. Scalars
+	 * and resources cannot be told apart, so only active_count guards their
+	 * release, and a place of one that is lost stays taken. */
 	HashTable checked_out;
 	/* Waiters holding a reservation that have not run yet. No other coroutine
 	 * may take their places until they do. */
