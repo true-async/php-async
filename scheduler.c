@@ -248,10 +248,38 @@ async_fiber_context_t *async_fiber_context_create(void)
 	}
 
 	context->zend_context = &context->context;
+	context->stack_size = EG(fiber_stack_size);
 	context->flags = ZEND_FIBER_STATUS_INIT;
 	context->context.cleanup = fiber_context_cleanup;
 
 	return context;
+}
+
+/* A free fiber of the pool, or a new one. A script may have changed fiber.stack_size since the pool got its fibers. */
+static async_fiber_context_t *fiber_context_acquire(void)
+{
+	async_fiber_context_t *pooled = NULL;
+
+	circular_buffer_pop_ptr(&ASYNC_G(fiber_context_pool), (void **) &pooled);
+
+	if (EXPECTED(pooled != NULL && pooled->stack_size == EG(fiber_stack_size))) {
+		return pooled;
+	}
+
+	async_fiber_context_t *fiber_context = async_fiber_context_create();
+
+	if (UNEXPECTED(pooled != NULL)) {
+		if (UNEXPECTED(fiber_context == NULL)) {
+			/* No such stack can be made. */
+			zend_clear_exception();
+			return pooled;
+		}
+
+		/* It waits in fiber_entry() and holds nothing but its stack. */
+		zend_fiber_destroy_context(&pooled->context);
+	}
+
+	return fiber_context;
 }
 
 static zend_always_inline void fiber_pool_init(void)
@@ -585,11 +613,7 @@ static zend_always_inline switch_status execute_next_coroutine(void)
 
 		// The coroutine doesn't have its own Fiber,
 		// so we first need to allocate a Fiber context for it and then start it.
-		circular_buffer_pop_ptr(&ASYNC_G(fiber_context_pool), (void **) &async_coroutine->fiber_context);
-
-		if (async_coroutine->fiber_context == NULL) {
-			async_coroutine->fiber_context = async_fiber_context_create();
-		}
+		async_coroutine->fiber_context = fiber_context_acquire();
 
 		fiber_context_update_before_suspend();
 		ZEND_ASYNC_CURRENT_COROUTINE = coroutine;
@@ -630,6 +654,15 @@ static zend_always_inline switch_status execute_next_coroutine_from_fiber(zend_f
 
 next_coroutine:
 
+	if (AVAILABLE_FOR_COROUTINE && async_coroutine->fiber_context == NULL
+		&& UNEXPECTED(fiber_context->stack_size != EG(fiber_stack_size))) {
+		async_coroutine->fiber_context = fiber_context_acquire();
+
+		if (UNEXPECTED(async_coroutine->fiber_context == NULL)) {
+			zend_clear_exception();
+		}
+	}
+
 	if (AVAILABLE_FOR_COROUTINE && async_coroutine->fiber_context == fiber_context) {
 
 		// Case: The current coroutine is assigned to this fiber.
@@ -662,6 +695,7 @@ next_coroutine:
 			goto next_coroutine;
 		} else {
 			// The pool is already full, so the Fiber should be destroyed after the switch occurs.
+			ZEND_ASYNC_CURRENT_COROUTINE = coroutine;
 			transfer->context = async_coroutine->fiber_context->zend_context;
 			transfer_current_exception(transfer);
 			return SHOULD_BE_EXIT;
@@ -687,11 +721,7 @@ next_coroutine:
 		// (AVAILABLE_FOR_COROUTINE == false)
 		// The coroutine doesn't have its own Fiber,
 		// so we first need to allocate a Fiber context for it and then start it.
-		circular_buffer_pop_ptr(&ASYNC_G(fiber_context_pool), (void **) &async_coroutine->fiber_context);
-
-		if (async_coroutine->fiber_context == NULL) {
-			async_coroutine->fiber_context = async_fiber_context_create();
-		}
+		async_coroutine->fiber_context = fiber_context_acquire();
 
 		fiber_context_update_before_suspend();
 		ZEND_ASYNC_CURRENT_COROUTINE = coroutine;

@@ -37,6 +37,9 @@ struct _async_fiber_context_s
 	 * activation and shutdown. */
 	zend_fiber_context *zend_context;
 
+	/* What fiber.stack_size was when the stack was made */
+	size_t stack_size;
+
 	/* Active fiber VM stack */
 	zend_vm_stack vm_stack;
 
