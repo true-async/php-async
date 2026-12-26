@@ -62,9 +62,11 @@ try {
     echo $exception->getMessage(), "\n";
 }
 
-$coroutine = spawn(function () {
-    $test = new _ZendTestFiber(function () {
+$is_waiting = false;
+$coroutine = spawn(function () use (&$is_waiting) {
+    $test = new _ZendTestFiber(function () use (&$is_waiting) {
         try {
+            $is_waiting = true;
             delay(60000);
         } finally {
             delay(1);
@@ -78,7 +80,10 @@ $coroutine = spawn(function () {
         echo "end of the coroutine\n";
     }
 });
-delay(1);
+/* The time of one delay() can be over before the coroutine had its turn */
+while (!$is_waiting) {
+    delay(1);
+}
 $coroutine->cancel();
 
 try {
