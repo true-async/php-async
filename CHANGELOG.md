@@ -35,6 +35,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The end of a script ran the catch blocks of a destroyed Fiber**, with an `Async\AsyncCancellation`, when `exit()` or an uncaught exception came before the Fiber had its turn. Dropping a suspended Fiber does not wait for it: only its `finally` blocks run, in its own coroutine, when the current one next waits or ends, and an `exit()` in them ends the script from that moment. Evidence: `tests/fiber/033`.
+- **Coroutines that opened one phar at the same time leaked what they had read, and a tar archive could fail to open.** They wait for the first one. Evidence: `tests/io/112`.
+- **An archive that is itself the script, read by opcache for one coroutine, took over the errors of the others.** Evidence: `tests/engine_state/026`.
+- **`include_once` with opcache could go on with the file of another coroutine**, when the file it had waited for failed and another one was resolved at the same line.
+- **`spl_autoload()` did not find a class whose file another coroutine was still running through `require_once`.** It waits. Evidence: `tests/autoload/016`.
+- **Warnings of shutdown functions were not printed after a fatal error of the compiler in an included file.** Evidence: `tests/engine_state/025`.
 - **Two coroutines in `eval()` crashed when the code had a compile-time deprecation and the error handler waited.** The handler of `eval()` runs when the code is compiled, as for an included file: before the code runs, but not when the code has a syntax error too. Evidence: `tests/engine_state/022`.
 - **What a coroutine did while opcache read a file of a phar for another one became part of that file**: its errors were reported by the wrong coroutine, and a file included by a relative name could give the result of another file. Evidence: `tests/engine_state/023`, `024`.
 - **A class lost its deprecations when the autoloader for its types linked another class.** Evidence: `tests/autoload/014`.
