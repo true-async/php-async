@@ -1571,6 +1571,8 @@ static void async_scheduler_dtor(void)
 	// Destroy the scheduler coroutine at the end.
 	async_coroutine_t *async_coroutine = (async_coroutine_t *) ZEND_ASYNC_SCHEDULER;
 	ZEND_ASYNC_SCHEDULER = NULL;
+	/* It is the current one, and observers of fibers run code at the switch back to the main script. */
+	ZEND_ASYNC_CURRENT_COROUTINE = NULL;
 	async_coroutine->fiber_context = NULL;
 	OBJ_RELEASE(&async_coroutine->std);
 
