@@ -34,6 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Two coroutines in `eval()` crashed when the code had a compile-time deprecation and the error handler waited.** The handler of `eval()` runs when the code is compiled, as for an included file: before the code runs, but not when the code has a syntax error too. Evidence: `tests/engine_state/022`.
+- **What a coroutine did while opcache read a file of a phar for another one became part of that file**: its errors were reported by the wrong coroutine, and a file included by a relative name could give the result of another file. Evidence: `tests/engine_state/023`, `024`.
+- **A class lost its deprecations when the autoloader for its types linked another class.** Evidence: `tests/autoload/014`.
 - **A pool lost the place of an object that was freed without `release()`**, because its coroutine forgot it or a fatal error ended a request before the `finally` block: after as many as the pool has places `acquire()` waited for ever. The place is free as soon as the object is gone; the `destructor` of the pool is not called for it. A resource, an array or a scalar that is lost still keeps its place. Evidence: `tests/pool/095`.
 - **`submit_internal()` (C API) of a pool whose bootloader had failed threw or gave a rejected event, depending on which thread was faster.** It gives the event, rejected with what the bootloader threw. `HttpServer::start()` threw instead of returning `false` for that reason.
 - **A script did not end while a `FileSystemWatcher` was open, a `signal()` was pending or a transfer of `curl_multi_exec()` was unfinished**, although every coroutine had ended, also after `exit()`; the shutdown functions waited as well, and for a running `ThreadPool` task too. A callback of `map()`, `catch()` or `finally()` on a `signal()` still keeps the script. Needs ABI 0.32, as do the next five.
