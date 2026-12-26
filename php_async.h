@@ -147,6 +147,10 @@ bool debug_deadlock;
  * terminated; 0 or less waits without limit. */
 zend_long shutdown_grace;
 
+/* The same for the threads that still run when the process ends after an exit() or a fatal
+ * error, set at the end of the request; 0 waits without limit. */
+zend_long threads_grace;
+
 /* Unfinished coroutines with async_coroutine_t.orphan_cancelled set. */
 uint32_t orphan_cancelled_count;
 
