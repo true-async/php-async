@@ -791,10 +791,66 @@ static void coroutine_release_unstarted(async_coroutine_t *coroutine)
 	}
 }
 
+/* Whether the coroutine alone ends by a fatal error of its own: see ZEND_ASYNC_SCOPE_F_FAILS_ALONE. */
+static zend_always_inline bool coroutine_fails_alone(const async_coroutine_t *coroutine)
+{
+	return ZEND_COROUTINE_FAILS_ALONE(&coroutine->coroutine) && false == ZEND_COROUTINE_IS_BAILOUT(&coroutine->coroutine);
+}
+
+/* A fatal error has ended what a coroutine did: a bailout has left it, or a memory-limit error has unwound it with an exit.
+ * Returns false if the script ends by it. Otherwise the engine goes on as before the code that has failed, and `frame` is
+ * what runs. */
+static bool coroutine_survive_fatal_error(const bool fails_alone, const bool is_bailout, zend_execute_data *frame)
+{
+	/* A bailout out of the event loop, which runs on the stack of any coroutine that waits, has left it half way. */
+	if (EXPECTED(false == fails_alone) || ZEND_ASYNC_IS_SCHEDULER_CONTEXT) {
+		return false;
+	}
+
+	EG(current_execute_data) = frame;
+
+	if (ZEND_HAS_OOM()) {
+		/* The limit may have been passed in C code, and then nothing has reported it yet. */
+		zend_handle_delayed_oom();
+		EG(delayed_oom).state = ZEND_OOM_STATE_NONE;
+
+		if (EG(exception) != NULL && zend_is_unwind_exit(EG(exception))) {
+			zend_clear_exception();
+		}
+	}
+
+	if (is_bailout) {
+		zend_bailout_survived(frame);
+	} else {
+		/* The unwinding has released everything. The report of the error was a bailout, too. */
+		zend_bailout_take_back(frame);
+	}
+
+	return true;
+}
+
+/* What ends such a coroutine, for whoever awaits it or for the exception handlers of its scope. The error itself has been
+ * reported as any fatal error. */
+static void coroutine_throw_fatal_error(void)
+{
+	zend_object *const error = async_new_exception(zend_ce_error, "%s",
+		PG(last_error_message) != NULL ? ZSTR_VAL(PG(last_error_message)) : "A fatal error has ended the coroutine");
+
+	if (PG(last_error_file) != NULL) {
+		zend_update_property_str(zend_ce_error, error, ZEND_STRL("file"), PG(last_error_file));
+		zend_update_property_long(zend_ce_error, error, ZEND_STRL("line"), PG(last_error_lineno));
+	}
+
+	async_rethrow_exception(error);
+}
+
 ZEND_STACK_ALIGNED void async_coroutine_execute(async_coroutine_t *coroutine)
 {
-	bool should_start_graceful_shutdown = false;
 	bool is_bailout = false;
+	bool fails_alone;
+	volatile bool is_released = false;
+	/* The root frame */
+	zend_execute_data *const frame = EG(current_execute_data);
 
 	zend_async_waker_t *waker = coroutine->coroutine.waker;
 
@@ -812,9 +868,15 @@ ZEND_STACK_ALIGNED void async_coroutine_execute(async_coroutine_t *coroutine)
 		{
 			ZEND_ASYNC_WAKER_DESTROY(&coroutine->coroutine);
 			is_bailout = true;
-			should_start_graceful_shutdown = true;
 		}
 		zend_end_try();
+
+		fails_alone = coroutine_fails_alone(coroutine);
+
+		if (UNEXPECTED(is_bailout || ZEND_HAS_OOM()) && coroutine_survive_fatal_error(fails_alone, is_bailout, frame)) {
+			is_bailout = false;
+			coroutine_throw_fatal_error();
+		}
 
 		zend_try
 		{
@@ -822,18 +884,14 @@ ZEND_STACK_ALIGNED void async_coroutine_execute(async_coroutine_t *coroutine)
 				async_coroutine_finalize(coroutine);
 			}
 
+			is_released = true;
 			coroutine->coroutine.event.dispose(&coroutine->coroutine.event);
 		}
 		zend_catch
 		{
 			is_bailout = true;
-			should_start_graceful_shutdown = true;
 		}
 		zend_end_try();
-
-		if (EXPECTED(ZEND_ASYNC_CURRENT_COROUTINE == &coroutine->coroutine)) {
-			ZEND_ASYNC_CURRENT_COROUTINE = NULL;
-		}
 
 		goto exit;
 	}
@@ -888,28 +946,53 @@ ZEND_STACK_ALIGNED void async_coroutine_execute(async_coroutine_t *coroutine)
 	zend_catch
 	{
 		ZEND_ASYNC_WAKER_DESTROY(&coroutine->coroutine);
-		should_start_graceful_shutdown = true;
 		is_bailout = true;
 	}
 	zend_end_try();
 
+	fails_alone = coroutine_fails_alone(coroutine);
+
+	if (UNEXPECTED(is_bailout || ZEND_HAS_OOM()) && coroutine_survive_fatal_error(fails_alone, is_bailout, frame)) {
+		is_bailout = false;
+		coroutine_throw_fatal_error();
+	}
+
 	zend_try
 	{
 		async_coroutine_finalize(coroutine);
+		is_released = true;
 		OBJ_RELEASE(&coroutine->std);
 	}
 	zend_catch
 	{
-		should_start_graceful_shutdown = true;
 		is_bailout = true;
 	}
 	zend_end_try();
+
+exit:
+
+	/* An error of the finalization: there is nobody left to tell. */
+	if (UNEXPECTED(is_bailout || ZEND_HAS_OOM()) && coroutine_survive_fatal_error(fails_alone, is_bailout, frame)) {
+		is_bailout = false;
+
+		if (false == is_released) {
+			zend_try
+			{
+				OBJ_RELEASE(&coroutine->std);
+			}
+			zend_catch
+			{
+				coroutine_survive_fatal_error(fails_alone, true, frame);
+			}
+			zend_end_try();
+		}
+	}
 
 	if (EXPECTED(ZEND_ASYNC_CURRENT_COROUTINE == &coroutine->coroutine)) {
 		ZEND_ASYNC_CURRENT_COROUTINE = NULL;
 	}
 
-exit:
+	bool should_start_graceful_shutdown = is_bailout;
 
 	/* A memory-limit error is not a bailout: the engine reports it, unwinds
 	 * the coroutine with an exit (EG(delayed_oom), zend_handle_delayed_oom)
@@ -1185,8 +1268,33 @@ void async_coroutine_finalize(async_coroutine_t *coroutine)
 		/* It may have ended code that waited here, for a timer that would keep the event loop alive. */
 		ZEND_ASYNC_WAKER_DESTROY(&coroutine->coroutine);
 		ZEND_COROUTINE_CLR_IN_HANDLER(&coroutine->coroutine);
+
+		/* It may have left the loop over the callbacks. */
+		coroutine->coroutine.event.callbacks.current_iterator = NULL;
+		zend_async_callbacks_free(&coroutine->coroutine.event);
+
+		/* The fatal error takes the place of an exception that a handler of the scope was called for. */
+		ZEND_ASYNC_EVENT_SET_EXC_CAUGHT(&coroutine->coroutine.event);
 	}
 	zend_end_try();
+
+	/* Whoever has made the coroutine keeps pointers that end here: the HTTP server does to a request. */
+	if (UNEXPECTED(do_bailout && coroutine->coroutine.extended_dispose != NULL)) {
+		const zend_async_coroutine_dispose dispose = coroutine->coroutine.extended_dispose;
+		coroutine->coroutine.extended_dispose = NULL;
+
+		zend_try
+		{
+			dispose(&coroutine->coroutine);
+		}
+		zend_end_try();
+	}
+
+	/* The calls that did not return may keep the coroutine for good, and whoever waits for the scope would wait for it. */
+	if (UNEXPECTED(do_bailout && coroutine_fails_alone(coroutine) && coroutine->coroutine.scope != NULL)) {
+		async_scope_notify_coroutine_finished(coroutine);
+		coroutine->coroutine.scope = NULL;
+	}
 
 	exit_called = coroutine_take_exit(coroutine) || exit_called;
 

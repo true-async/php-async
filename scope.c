@@ -49,6 +49,10 @@ static zend_always_inline void async_scope_add_coroutine(async_scope_t *scope, a
 	vector->data[vector->length++] = coroutine;
 	coroutine->coroutine.scope = &scope->scope;
 
+	if (ZEND_ASYNC_SCOPE_FAILS_ALONE(&scope->scope)) {
+		ZEND_COROUTINE_SET_FAILS_ALONE(&coroutine->coroutine);
+	}
+
 	// Increment active coroutines count if coroutine is not zombie
 	if (ZEND_COROUTINE_IS_ZOMBIE(&coroutine->coroutine)) {
 		scope->zombie_coroutines_count++;
@@ -1648,6 +1652,10 @@ zend_async_scope_t *async_new_scope(zend_async_scope_t *parent_scope, const bool
 	if (parent_scope != NULL) {
 		if (ZEND_ASYNC_SCOPE_IS_DISPOSE_SAFELY(parent_scope)) {
 			ZEND_ASYNC_SCOPE_SET_DISPOSE_SAFELY(&scope->scope);
+		}
+
+		if (ZEND_ASYNC_SCOPE_FAILS_ALONE(parent_scope)) {
+			ZEND_ASYNC_SCOPE_SET_FAILS_ALONE(&scope->scope);
 		}
 	} else if (!with_zend_object) {
 		ZEND_ASYNC_SCOPE_SET_DISPOSE_SAFELY(&scope->scope);

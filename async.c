@@ -1847,7 +1847,7 @@ static bool async_before_fork(void)
  * trace. */
 static void async_error_observer(int type, zend_string *filename, uint32_t lineno, zend_string *message)
 {
-	if (type & (E_ERROR | E_PARSE | E_CORE_ERROR | E_COMPILE_ERROR)) {
+	if ((type & (E_ERROR | E_PARSE | E_CORE_ERROR | E_COMPILE_ERROR)) && false == zend_async_is_fatal_local()) {
 		ASYNC_G(fatal_error) = true;
 	}
 }
