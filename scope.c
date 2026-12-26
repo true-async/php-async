@@ -2179,7 +2179,13 @@ static bool async_scope_call_finally_handlers(async_scope_t *scope)
 		// The user may drop the object before the handlers run.
 		ZVAL_OBJ_COPY(&finally_context->params[0], scope->scope.scope_object);
 	} else {
-		ZVAL_NULL(&finally_context->params[0]);
+		/* It has dropped it already, while the coroutines were ending: another object stands for the ended scope. */
+		async_scope_object_t *const scope_object = ZEND_OBJECT_ALLOC_EX(sizeof(async_scope_object_t), async_ce_scope);
+		zend_object_std_init(&scope_object->std, async_ce_scope);
+		object_properties_init(&scope_object->std, async_ce_scope);
+		scope_object->scope = NULL;
+		scope_object->is_cancelled = ZEND_ASYNC_SCOPE_IS_CANCELLED(&scope->scope);
+		ZVAL_OBJ(&finally_context->params[0], &scope_object->std);
 	}
 
 	if (false == async_call_finally_handlers(finally_handlers, finally_context, 1)) {
