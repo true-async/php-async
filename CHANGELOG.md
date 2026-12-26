@@ -35,6 +35,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A debugger or a profiler lost the calls of the main script when the scheduler started.** Observers of fibers were told of a switch to a new fiber, which was never reported as destroyed, and the calls that the script was in never ended for them: a trace of Xdebug lost its nesting, and its profiler crashed at `exit()`. The main script stays in one fiber now. Evidence: `tests/fiber/036`.
+- **An observer that printed when the scheduler ended read the memory of a coroutine that was freed.** Evidence: `tests/fiber/036` with ASAN.
+- **A fatal error crashed PHP under a debugger or a profiler, or made it hang, if a coroutine was deep in its calls**, about a hundred of them: the observers of function calls were told of their end when the frames were gone. Evidence: `tests/fiber/038`.
+- **`ZEND_ASYNC_CALL_ON_MAIN_STACK()` (C API) read a freed coroutine when a coroutine that outlives the main script called it.** The call is made on the stack of the thread now, as for any coroutine.
 - **The end of a script ran the catch blocks of a destroyed Fiber**, with an `Async\AsyncCancellation`, when `exit()` or an uncaught exception came before the Fiber had its turn. Dropping a suspended Fiber does not wait for it: only its `finally` blocks run, in its own coroutine, when the current one next waits or ends, and an `exit()` in them ends the script from that moment. Evidence: `tests/fiber/033`.
 - **Coroutines that opened one phar at the same time leaked what they had read, and a tar archive could fail to open.** They wait for the first one. Evidence: `tests/io/112`.
 - **An archive that is itself the script, read by opcache for one coroutine, took over the errors of the others.** Evidence: `tests/engine_state/026`.

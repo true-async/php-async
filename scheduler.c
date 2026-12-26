@@ -38,6 +38,7 @@
 #include "zend_call_marks.h"
 #include "zend_common.h"
 #include "zend_hrtime.h"
+#include "zend_observer.h"
 #include "main/php_output.h"
 #include "ext/standard/basic_functions.h"
 
@@ -156,7 +157,9 @@ static void async_reactor_tick(void)
  * coroutine's stack, run fn(arg) there as an ordinary C call (the ABI preserves
  * callee-saved registers — this is NOT a full context switch), then switch back.
  * Same idea as Go's cgo asmcgocall -> g0 system stack. */
-#if defined(__aarch64__)
+#if defined(ZEND_FIBER_UCONTEXT)
+/* The handle of a fiber context is no stack pointer: the call is made on the stack that runs. */
+#elif defined(__aarch64__)
 # define ASYNC_HAVE_STACK_SWITCH 1
 __attribute__((naked)) static void async_asm_stack_call(void *newsp, void (*fn)(void *), void *arg)
 {
@@ -196,32 +199,20 @@ __attribute__((naked)) static void async_asm_stack_call(void *newsp, void (*fn)(
 
 void async_call_on_main_stack(void (*fn)(void *), void *arg)
 {
-	zend_coroutine_t *current = ZEND_ASYNC_CURRENT_COROUTINE;
-
-	/* On the main coroutine (or before any coroutine exists) we are already on
-	 * the OS thread stack — call straight through. */
-	if (current == NULL || ZEND_COROUTINE_IS_MAIN(current)) {
-		fn(arg);
-		return;
-	}
-
 #if defined(ASYNC_HAVE_STACK_SWITCH)
-	async_coroutine_t *main_co = (async_coroutine_t *) ZEND_ASYNC_MAIN_COROUTINE;
+	/* While another fiber runs, the handle of the main one points at the registers that boost.context has saved near
+	 * its SP on the OS stack: everything below is free. That holds for a coroutine that outlives the main one, too. */
+	const zend_fiber_context *const main_context = EG(main_fiber_context);
 
-	if (main_co == NULL || main_co->fiber_context == NULL
-		|| main_co->fiber_context->zend_context == NULL
-		|| main_co->fiber_context->zend_context->handle == NULL) {
-		fn(arg);
+	if (EG(current_fiber_context) != main_context && main_context->handle != NULL) {
+		/* Redzone so we never overwrite those saved registers */
+		async_asm_stack_call((char *) main_context->handle - 256, fn, arg);
 		return;
 	}
-
-	/* The main coroutine is suspended; zend_context->handle points at boost.context's
-	 * saved-register block near its suspended SP on the OS stack — everything
-	 * below it is free. Redzone so we never overwrite those saved registers. */
-	async_asm_stack_call((char *) main_co->fiber_context->zend_context->handle - 256, fn, arg);
-#else
-	fn(arg);
 #endif
+
+	/* Already on the OS thread stack, or no way to get there */
+	fn(arg);
 }
 
 void async_scheduler_startup(void)
@@ -1571,6 +1562,8 @@ static void async_scheduler_dtor(void)
 	// Destroy the scheduler coroutine at the end.
 	async_coroutine_t *async_coroutine = (async_coroutine_t *) ZEND_ASYNC_SCHEDULER;
 	ZEND_ASYNC_SCHEDULER = NULL;
+	/* It is the current one, and observers of fibers run code at the switch back to the main script. */
+	ZEND_ASYNC_CURRENT_COROUTINE = NULL;
 	async_coroutine->fiber_context = NULL;
 	OBJ_RELEASE(&async_coroutine->std);
 
@@ -1659,7 +1652,8 @@ bool async_scheduler_launch(void)
 		return false;
 	}
 
-	if (UNEXPECTED(EG(active_fiber))) {
+	/* The main coroutine runs in EG(main_fiber_context). EG(active_fiber) knows no fibers of other extensions. */
+	if (UNEXPECTED(EG(active_fiber) || EG(current_fiber_context) != EG(main_fiber_context))) {
 		async_throw_error("The True Async Scheduler cannot be started from within a Fiber");
 		return false;
 	}
@@ -1754,7 +1748,6 @@ bool async_scheduler_launch(void)
 	main_transfer->context = EG(main_fiber_context);
 	main_transfer->flags = 0;
 	ZVAL_NULL(&main_transfer->value);
-
 
 	ASYNC_G(main_transfer) = main_transfer;
 	ASYNC_G(main_vm_stack) = EG(vm_stack);
@@ -2754,6 +2747,12 @@ to_bailout_all_coroutines:
 		fiber_context->flags |= ZEND_FIBER_FLAG_BAILOUT;
 		transfer->flags = ZEND_FIBER_TRANSFER_FLAG_BAILOUT;
 		*in_scheduler_context = false;
+
+		/* The frames of the calls that were cut lie in vm_stack_memory. The engine tells the observers of these calls
+		 * that they have ended, but only after this function has returned. */
+		if (UNEXPECTED(ZEND_OBSERVER_ENABLED)) {
+			zend_observer_fcall_end_all();
+		}
 	}
 	zend_end_try();
 
