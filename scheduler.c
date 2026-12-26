@@ -1445,6 +1445,22 @@ void bailout_all_coroutines(void)
 	} while (false == circular_buffer_is_empty(&ASYNC_G(coroutine_queue)));
 }
 
+/* Moves the pending exception, if any, to the front of the chain that ends the script. */
+static void exception_to_exit_exception(void)
+{
+	if (EG(exception) == NULL) {
+		return;
+	}
+
+	if (ZEND_ASYNC_EXIT_EXCEPTION != NULL) {
+		zend_exception_set_previous(EG(exception), ZEND_ASYNC_EXIT_EXCEPTION);
+	}
+
+	ZEND_ASYNC_EXIT_EXCEPTION = EG(exception);
+	GC_ADDREF(EG(exception));
+	zend_clear_exception();
+}
+
 bool start_graceful_shutdown(void)
 {
 	return start_graceful_shutdown_with(NULL);
@@ -1463,20 +1479,10 @@ bool start_graceful_shutdown_with(zend_object *cancellation)
 	// 	zend_error(E_CORE_WARNING, "Graceful shutdown mode was started");
 	// }
 
-	if (EG(exception) != NULL) {
-		ZEND_ASYNC_EXIT_EXCEPTION = EG(exception);
-		GC_ADDREF(EG(exception));
-		zend_clear_exception();
-	}
-
+	/* A deadlock may have left its own there. */
+	exception_to_exit_exception();
 	cancel_queued_coroutines(cancellation, false);
-
-	if (UNEXPECTED(EG(exception) != NULL)) {
-		zend_exception_set_previous(EG(exception), ZEND_ASYNC_EXIT_EXCEPTION);
-		ZEND_ASYNC_EXIT_EXCEPTION = EG(exception);
-		GC_ADDREF(EG(exception));
-		zend_clear_exception();
-	}
+	exception_to_exit_exception();
 
 	// A grace started for zombies is partly spent: the shutdown gets a full one.
 	async_shutdown_timer_stop();
@@ -1506,28 +1512,7 @@ static void start_bailout_shutdown(void)
 	}
 
 	ZEND_ASYNC_GRACEFUL_SHUTDOWN = true;
-
-	if (EG(exception) != NULL) {
-		ZEND_ASYNC_EXIT_EXCEPTION = EG(exception);
-		GC_ADDREF(EG(exception));
-		zend_clear_exception();
-	}
-}
-
-/* Moves the pending exception, if any, to the front of the chain that ends the script. */
-static void exception_to_exit_exception(void)
-{
-	if (EG(exception) == NULL) {
-		return;
-	}
-
-	if (ZEND_ASYNC_EXIT_EXCEPTION != NULL) {
-		zend_exception_set_previous(EG(exception), ZEND_ASYNC_EXIT_EXCEPTION);
-	}
-
-	ZEND_ASYNC_EXIT_EXCEPTION = EG(exception);
-	GC_ADDREF(EG(exception));
-	zend_clear_exception();
+	exception_to_exit_exception();
 }
 
 /* Returns false when a bailout has ended all coroutines. */
