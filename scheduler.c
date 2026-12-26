@@ -38,6 +38,7 @@
 #include "zend_call_marks.h"
 #include "zend_common.h"
 #include "zend_hrtime.h"
+#include "zend_observer.h"
 #include "main/php_output.h"
 #include "ext/standard/basic_functions.h"
 
@@ -2756,6 +2757,12 @@ to_bailout_all_coroutines:
 		fiber_context->flags |= ZEND_FIBER_FLAG_BAILOUT;
 		transfer->flags = ZEND_FIBER_TRANSFER_FLAG_BAILOUT;
 		*in_scheduler_context = false;
+
+		/* The frames of the calls that were cut lie in vm_stack_memory. The engine tells the observers of these calls
+		 * that they have ended, but only after this function has returned. */
+		if (UNEXPECTED(ZEND_OBSERVER_ENABLED)) {
+			zend_observer_fcall_end_all();
+		}
 	}
 	zend_end_try();
 
