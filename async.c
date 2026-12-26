@@ -1262,6 +1262,19 @@ typedef struct
 #define ASYNC_SIGNAL_FUTURE_EXTRA(future) \
 	((async_signal_future_extra_t *) ((char *) (future) + sizeof(zend_future_t)))
 
+/* A pending signal does not keep a script without coroutines: the one that await_any_or_fail() has not picked would hold
+ * it for good. A callback of map(), catch() or finally() still waits for the signal, and this is called when it is added. */
+static bool async_signal_future_start(zend_async_event_t *event)
+{
+	zend_async_signal_event_t *const signal_event = ASYNC_SIGNAL_FUTURE_EXTRA(event)->signal_event;
+
+	if (signal_event != NULL && ((zend_future_t *) event)->resolve_callbacks.length > 0) {
+		ZEND_ASYNC_EVENT_LEAVE_BACKGROUND(&signal_event->base);
+	}
+
+	return true;
+}
+
 static bool async_signal_future_dispose(zend_async_event_t *event)
 {
 	zend_future_t *future = (zend_future_t *) event;
@@ -1462,6 +1475,8 @@ PHP_FUNCTION(Async_signal)
 	future_extra->signal_event = signal_event;
 	future_extra->prev_dispose = future->event.dispose;
 	future->event.dispose = async_signal_future_dispose;
+	future->event.start = async_signal_future_start;
+	ZEND_ASYNC_EVENT_SET_BACKGROUND(&signal_event->base);
 
 	signal_cb->future = future;
 
@@ -1847,7 +1862,7 @@ static bool async_before_fork(void)
  * trace. */
 static void async_error_observer(int type, zend_string *filename, uint32_t lineno, zend_string *message)
 {
-	if (type & (E_ERROR | E_PARSE | E_CORE_ERROR | E_COMPILE_ERROR)) {
+	if ((type & (E_ERROR | E_PARSE | E_CORE_ERROR | E_COMPILE_ERROR)) && false == zend_async_is_fatal_local()) {
 		ASYNC_G(fatal_error) = true;
 	}
 }
@@ -1936,6 +1951,7 @@ PHP_RINIT_FUNCTION(async) /* {{{ */
 	ASYNC_G(orphan_cancelled_count) = 0;
 	ASYNC_G(exit_called) = false;
 	ASYNC_G(fatal_error) = false;
+	ASYNC_G(told_to_end) = false;
 	zend_hash_init(&ASYNC_G(deadlock_channels), 8, NULL, NULL, 0);
 	ASYNC_G(class_loads) = NULL;
 	zend_hash_init(&ASYNC_G(once_waits), 8, NULL, NULL, 0);

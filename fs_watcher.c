@@ -559,6 +559,9 @@ FS_WATCHER_METHOD(__construct)
 
 	watcher->event = &fs_event->base;
 
+	/* Only a coroutine can take the changes: an open watcher does not keep a script without one. */
+	ZEND_ASYNC_EVENT_SET_BACKGROUND(&fs_event->base);
+
 	fs_watcher_fs_callback_t *cb = ecalloc(1, sizeof(fs_watcher_fs_callback_t));
 	cb->base.ref_count = 0;
 	cb->base.callback = fs_watcher_on_fs_event;

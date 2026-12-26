@@ -312,6 +312,9 @@ void async_libuv_reactor_register(void);
 /* Puts back O_NONBLOCK of descriptors 0-2 as the reactor first found them; process exit only. */
 void libuv_restore_stdio_flags(void);
 
+/* Whether an operation is under way that ends by itself, such as a write or a DNS lookup. An armed handle is none. */
+bool libuv_reactor_has_requests(void);
+
 /* Reinitializes the reactor loop in a freshly-forked child (uv_loop_fork). */
 void libuv_after_fork_child(void);
 

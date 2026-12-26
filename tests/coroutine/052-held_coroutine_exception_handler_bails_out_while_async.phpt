@@ -26,7 +26,8 @@ echo "main ends\n";
 main ends
 handler: boom
 
-Fatal error: Uncaught Async\AsyncCancellation: Graceful shutdown in %s:%d
+Fatal error: Uncaught RuntimeException: log failed in %s:%d
 Stack trace:
-#0 {main}
+#0 [internal function]: {closure:%s}()
+#1 {main}
   thrown in %s on line %d

@@ -28,6 +28,7 @@
 #include "class_load.h"
 #include "coroutine.h"
 #include "internal/zval_circular_buffer.h"
+#include "libuv_reactor.h"
 #include "once.h"
 #include "scheduler.h"
 #include "php_async.h"
@@ -976,6 +977,15 @@ static void cancel_zombies(void)
 	}
 }
 
+/* All coroutines have ended, and only background events are armed, see ZEND_ASYNC_EVENT_F_BACKGROUND. After the script was
+ * told to end, nothing else goes on either, a task of a ThreadPool for one. A host with a heartbeat ends the loop itself. */
+static zend_always_inline bool is_script_over(void)
+{
+	return UNEXPECTED(zend_hash_num_elements(&ASYNC_G(coroutines)) == 0) && circular_buffer_is_empty(&ASYNC_G(microtasks))
+		   && ZEND_ASYNC_G(heartbeat_handler) == NULL
+		   && (ASYNC_G(told_to_end) || ZEND_ASYNC_ACTIVE_EVENT_COUNT <= ZEND_ASYNC_BACKGROUND_EVENT_COUNT);
+}
+
 static bool resolve_deadlocks(void)
 {
 	if (UNEXPECTED(async_once_break_deadlock())) {
@@ -1386,6 +1396,8 @@ static void cancel_queued_coroutines(zend_object *cancellation, const bool only_
  */
 void bailout_all_coroutines(void)
 {
+	ASYNC_G(told_to_end) = true;
+
 	/* Unwinding a coroutine can run code that queues another one (a shutdown
 	 * function's cancel(), a scope disposed by the unwinding). The queue is
 	 * therefore emptied again after the pass over the remaining coroutines,
@@ -1445,6 +1457,22 @@ void bailout_all_coroutines(void)
 	} while (false == circular_buffer_is_empty(&ASYNC_G(coroutine_queue)));
 }
 
+/* Moves the pending exception, if any, to the front of the chain that ends the script. */
+static void exception_to_exit_exception(void)
+{
+	if (EG(exception) == NULL) {
+		return;
+	}
+
+	if (ZEND_ASYNC_EXIT_EXCEPTION != NULL) {
+		zend_exception_set_previous(EG(exception), ZEND_ASYNC_EXIT_EXCEPTION);
+	}
+
+	ZEND_ASYNC_EXIT_EXCEPTION = EG(exception);
+	GC_ADDREF(EG(exception));
+	zend_clear_exception();
+}
+
 bool start_graceful_shutdown(void)
 {
 	return start_graceful_shutdown_with(NULL);
@@ -1457,26 +1485,17 @@ bool start_graceful_shutdown_with(zend_object *cancellation)
 	}
 
 	ZEND_ASYNC_GRACEFUL_SHUTDOWN = true;
+	ASYNC_G(told_to_end) = true;
 
 	// If the exit exception is not defined, we will define it.
 	// if (EG(exception) == NULL && ZEND_ASYNC_EXIT_EXCEPTION == NULL) {
 	// 	zend_error(E_CORE_WARNING, "Graceful shutdown mode was started");
 	// }
 
-	if (EG(exception) != NULL) {
-		ZEND_ASYNC_EXIT_EXCEPTION = EG(exception);
-		GC_ADDREF(EG(exception));
-		zend_clear_exception();
-	}
-
+	/* A deadlock may have left its own there. */
+	exception_to_exit_exception();
 	cancel_queued_coroutines(cancellation, false);
-
-	if (UNEXPECTED(EG(exception) != NULL)) {
-		zend_exception_set_previous(EG(exception), ZEND_ASYNC_EXIT_EXCEPTION);
-		ZEND_ASYNC_EXIT_EXCEPTION = EG(exception);
-		GC_ADDREF(EG(exception));
-		zend_clear_exception();
-	}
+	exception_to_exit_exception();
 
 	// A grace started for zombies is partly spent: the shutdown gets a full one.
 	async_shutdown_timer_stop();
@@ -1506,28 +1525,8 @@ static void start_bailout_shutdown(void)
 	}
 
 	ZEND_ASYNC_GRACEFUL_SHUTDOWN = true;
-
-	if (EG(exception) != NULL) {
-		ZEND_ASYNC_EXIT_EXCEPTION = EG(exception);
-		GC_ADDREF(EG(exception));
-		zend_clear_exception();
-	}
-}
-
-/* Moves the pending exception, if any, to the front of the chain that ends the script. */
-static void exception_to_exit_exception(void)
-{
-	if (EG(exception) == NULL) {
-		return;
-	}
-
-	if (ZEND_ASYNC_EXIT_EXCEPTION != NULL) {
-		zend_exception_set_previous(EG(exception), ZEND_ASYNC_EXIT_EXCEPTION);
-	}
-
-	ZEND_ASYNC_EXIT_EXCEPTION = EG(exception);
-	GC_ADDREF(EG(exception));
-	zend_clear_exception();
+	ASYNC_G(told_to_end) = true;
+	exception_to_exit_exception();
 }
 
 /* Returns false when a bailout has ended all coroutines. */
@@ -1808,10 +1807,10 @@ bool async_scheduler_launch(void)
 	return zend_async_call_main_coroutine_start_handlers(&main_coroutine->coroutine);
 }
 
-/* Output callbacks are user code that may suspend, a read of a file included. The buffers of the
- * main coroutine are flushed here, while it still has the context to suspend with: its finalization
+/* Output callbacks are user code that may suspend, a read of a file included. The buffers of a
+ * coroutine are flushed here, while it still has the context to suspend with: its finalization
  * finds none left. False: a callback ended with a bailout. */
-static bool main_coroutine_flush_output(void)
+bool async_coroutine_flush_output(void)
 {
 	zend_object **exception_ptr = &EG(exception);
 	zend_object *prev_exception = NULL;
@@ -1838,6 +1837,7 @@ static bool main_coroutine_flush_output(void)
 		EG(current_execute_data) = prev_execute_data;
 
 		if (UNEXPECTED(EG(exception) != NULL && Z_TYPE(EG(user_exception_handler)) != IS_UNDEF
+				&& ZEND_COROUTINE_IS_MAIN(ZEND_ASYNC_CURRENT_COROUTINE)
 				&& false == zend_is_unwind_exit(EG(exception)) && false == zend_is_graceful_exit(EG(exception))
 				&& false == instanceof_function(EG(exception)->ce, async_ce_cancellation_exception))) {
 			zend_user_exception_handler();
@@ -1852,6 +1852,14 @@ static bool main_coroutine_flush_output(void)
 	zend_end_try();
 
 	EG(current_execute_data) = prev_execute_data;
+
+	/* An exit() in a callback does not hide the exception that has ended the coroutine. */
+	if (UNEXPECTED(EG(exception) != NULL && zend_is_unwind_exit(EG(exception)) && prev_exception != NULL
+			&& false == zend_is_unwind_exit(prev_exception) && false == zend_is_graceful_exit(prev_exception)
+			&& false == instanceof_function(prev_exception->ce, async_ce_cancellation_exception))) {
+		zend_clear_exception();
+	}
+
 	zend_exception_restore_fast(exception_ptr, prev_exception_ptr);
 
 	return completed;
@@ -1902,7 +1910,7 @@ bool async_scheduler_main_coroutine_suspend(bool with_bailout)
 	}
 
 	/* A fatal error in a callback ends the request, the other coroutines with it. */
-	if (UNEXPECTED(false == main_coroutine_flush_output())) {
+	if (UNEXPECTED(false == async_coroutine_flush_output())) {
 		with_bailout = true;
 		do_bailout = true;
 	}
@@ -2486,6 +2494,11 @@ bool async_scheduler_coroutine_suspend(void)
 		ZEND_COROUTINE_ENTER(coroutine);
 	}
 
+	/* That of its request, perhaps, while the coroutine waited. */
+	if (UNEXPECTED(ZEND_ASYNC_G(is_time_limit_passed))) {
+		zend_async_time_limit_resume();
+	}
+
 resuming:
 
 	// Rethrow exception if waker has it
@@ -2605,14 +2618,6 @@ ZEND_STACK_ALIGNED void fiber_entry(zend_fiber_transfer *transfer)
 		HashTable *const deadlock_channels = &ASYNC_G(deadlock_channels);
 		const unsigned int *const active_event_count = &ZEND_ASYNC_G(active_event_count);
 		zend_coroutine_t **acting_coroutine = &ZEND_ASYNC_ACTING_COROUTINE;
-		bool *is_graceful_shutdown = &ZEND_ASYNC_GRACEFUL_SHUTDOWN;
-
-#ifdef PHP_DEBUG
-		/* If the escape-valve conditions hold but the reactor is still alive,
-		 * give it one extra NOWAIT tick to drain pending close-callbacks before
-		 * breaking out — only the second consecutive hit actually breaks. */
-		bool escape_drain_attempted = false;
-#endif
 
 		do {
 
@@ -2674,6 +2679,7 @@ ZEND_STACK_ALIGNED void fiber_entry(zend_fiber_transfer *transfer)
 				 * deadlock_channels is empty in the common case → short-circuits
 				 * before the TSRM-resolved active_event_count read. */
 				const bool no_wait = has_next_coroutine
+					|| is_script_over()
 					|| only_zombies_left()
 					|| (zend_hash_num_elements(deadlock_channels) > 0
 						&& *active_event_count == 0);
@@ -2759,37 +2765,9 @@ ZEND_STACK_ALIGNED void fiber_entry(zend_fiber_transfer *transfer)
 				TRY_HANDLE_EXCEPTION();
 			}
 
-#ifdef PHP_DEBUG
-			/**
-			 * Escape valve for shutdown / post-bailout: if there is nothing left
-			 * to execute (no coroutines, no microtasks, no queued work) and we
-			 * are in graceful shutdown, the do-while would block forever on a
-			 * stuck reactor handle. Give the reactor one extra NOWAIT tick to
-			 * drain pending close-callbacks before breaking — a real leak still
-			 * trips the assert below.
-			 */
-			if (UNEXPECTED(*is_graceful_shutdown &&
-				*heartbeat_handler == NULL &&
-				circular_buffer_is_empty(&ASYNC_G(microtasks)) &&
-				zend_hash_num_elements(&ASYNC_G(coroutines)) == 0 &&
-				circular_buffer_is_empty(coroutine_queue)
-				))
-			{
-				if (ZEND_ASYNC_REACTOR_LOOP_ALIVE()) {
-					if (escape_drain_attempted) {
-						break;
-					}
-					escape_drain_attempted = true;
-					ZEND_ASYNC_REACTOR_EXECUTE(true);
-					continue;
-				}
-				/* !alive: fall through — do-while exits naturally. */
-			} else {
-				escape_drain_attempted = false;
-			}
-#endif
 		} while (zend_hash_num_elements(&ASYNC_G(coroutines)) > 0 ||
-				 circular_buffer_is_not_empty(&ASYNC_G(microtasks)) || ZEND_ASYNC_REACTOR_LOOP_ALIVE());
+				 circular_buffer_is_not_empty(&ASYNC_G(microtasks)) ||
+				 (ZEND_ASYNC_REACTOR_LOOP_ALIVE() && false == is_script_over()));
 
 to_bailout_all_coroutines:
 		if (UNEXPECTED(need_bailout_all_coroutines)) {
@@ -2826,24 +2804,22 @@ to_bailout_all_coroutines:
 	}
 
 	// It's the scheduler fiber, so we must finalize it.
-	// On graceful shutdown the do-while above may exit (PHP_DEBUG escape valve)
-	// while libuv still has pending close-callbacks for handles that were
-	// uv_close()'d but whose completion has not run yet. Drain them with a few
-	// UV_RUN_NOWAIT ticks so active_event_count drops to 0 before we assert.
+	// The do-while above may exit while libuv still has pending close-callbacks for handles that were
+	// uv_close()'d but whose completion has not run yet. Drain them with a few UV_RUN_NOWAIT ticks.
 	for (int i = 0; i < 8 && ZEND_ASYNC_REACTOR_LOOP_ALIVE(); ++i) {
 		ZEND_ASYNC_REACTOR_EXECUTE(true);
 	}
-#ifdef PHP_DEBUG
-	/* A thread of libuv may still read a file for a coroutine that is gone: that cannot be stopped, and the shutdown of
-	 * the reactor waits for it. It is no leak, which is still here when the time is over. */
+
+	/* An operation that is under way still ends, such as a write that a coroutine has not waited for. A thread of libuv
+	 * may read a file for a coroutine that is gone: the shutdown of the reactor waits for that one longer. */
 	const zend_hrtime_t drain_deadline = zend_hrtime() + (zend_hrtime_t) 5 * ZEND_NANO_IN_SEC;
 
-	while (UNEXPECTED(ZEND_ASYNC_REACTOR_LOOP_ALIVE()) && zend_hrtime() < drain_deadline) {
+	while (UNEXPECTED(libuv_reactor_has_requests()) && zend_hrtime() < drain_deadline) {
 		usleep(1000);
 		ZEND_ASYNC_REACTOR_EXECUTE(true);
 	}
-#endif
-	ZEND_ASSERT(ZEND_ASYNC_REACTOR_LOOP_ALIVE() == false && "The event loop must be stopped");
+
+	/* A handle that is left when every object is gone is a leak: a debug build prints it when it closes the loop. */
 
 	fiber_pool_cleanup();
 

@@ -20,8 +20,8 @@
 #include "zend_autoload.h"
 #include "zend_exceptions.h"
 
-#if ZEND_ASYNC_API_VERSION_NUMBER < ((0 << 16) | (31 << 8))
-#error "this php-async needs php-src with the async ABI 0.31 or later"
+#if ZEND_ASYNC_API_VERSION_NUMBER < ((0 << 16) | (32 << 8))
+#error "this php-async needs php-src with the async ABI 0.32 or later"
 #endif
 
 typedef struct _async_class_load_s async_class_load_t;

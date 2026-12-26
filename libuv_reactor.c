@@ -598,6 +598,11 @@ bool libuv_reactor_loop_alive(void)
 
 /* }}} */
 
+bool libuv_reactor_has_requests(void)
+{
+	return ASYNC_G(reactor_started) && UVLOOP->active_reqs.count > 0;
+}
+
 /* {{{ libuv_close_handle_cb */
 static void libuv_close_handle_cb(uv_handle_t *handle)
 {
