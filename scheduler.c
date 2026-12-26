@@ -2494,6 +2494,11 @@ bool async_scheduler_coroutine_suspend(void)
 		ZEND_COROUTINE_ENTER(coroutine);
 	}
 
+	/* That of its request, perhaps, while the coroutine waited. */
+	if (UNEXPECTED(ZEND_ASYNC_G(is_time_limit_passed))) {
+		zend_async_time_limit_resume();
+	}
+
 resuming:
 
 	// Rethrow exception if waker has it

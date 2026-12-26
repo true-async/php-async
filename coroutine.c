@@ -922,6 +922,11 @@ ZEND_STACK_ALIGNED void async_coroutine_execute(async_coroutine_t *coroutine)
 
 	ZEND_COROUTINE_SET_STARTED(&coroutine->coroutine);
 
+	/* That of its request, perhaps, before the coroutine got its turn. */
+	if (UNEXPECTED(ZEND_ASYNC_G(is_time_limit_passed))) {
+		zend_async_time_limit_resume();
+	}
+
 	zend_try
 	{
 		if (EXPECTED(coroutine->coroutine.internal_entry == NULL)) {

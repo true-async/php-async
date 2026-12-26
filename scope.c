@@ -1545,6 +1545,7 @@ static bool scope_dispose(zend_async_event_t *scope_event)
 
 	// The timer holds no reference: it must not fire into a freed scope.
 	scope_stop_dispose_timer(scope);
+	zend_async_time_limit_forget(&scope->scope);
 
 	if (scope->scope.parent_scope) {
 		zend_async_scope_t *parent_scope = scope->scope.parent_scope;
