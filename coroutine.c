@@ -1493,6 +1493,15 @@ void async_coroutine_disposal_end(const async_coroutine_disposal_t *disposal)
 	}
 }
 
+/* A zombie has already left the active count: a repeated safe cancellation must not take another one out. */
+static void coroutine_become_zombie(zend_coroutine_t *coroutine)
+{
+	if (false == ZEND_COROUTINE_IS_ZOMBIE(coroutine)) {
+		async_scope_mark_coroutine_zombie((async_coroutine_t *) coroutine);
+		ZEND_ASYNC_DECREASE_COROUTINE_COUNT
+	}
+}
+
 bool async_coroutine_cancel(zend_coroutine_t *zend_coroutine,
 							zend_object *error,
 							bool transfer_error,
@@ -1504,6 +1513,11 @@ bool async_coroutine_cancel(zend_coroutine_t *zend_coroutine,
 
 	// If the coroutine finished, do nothing.
 	if (ZEND_COROUTINE_IS_FINISHED(zend_coroutine)) {
+		/* Its exception handler may still wait, and goes on as a zombie: it does not keep the process alive alone. */
+		if (is_safely && async_coroutine_is_end_waiting(zend_coroutine)) {
+			coroutine_become_zombie(zend_coroutine);
+		}
+
 		if (transfer_error && error != NULL) {
 			OBJ_RELEASE(error);
 		}
@@ -1620,11 +1634,7 @@ bool async_coroutine_cancel(zend_coroutine_t *zend_coroutine,
 	// In safely mode, we don't forcibly terminate the coroutine,
 	// but we do mark it as a Zombie.
 	if (is_safely) {
-		// A zombie has already left the active count: a repeated safe cancellation must not take another one out.
-		if (false == ZEND_COROUTINE_IS_ZOMBIE(zend_coroutine)) {
-			async_scope_mark_coroutine_zombie((async_coroutine_t *) zend_coroutine);
-			ZEND_ASYNC_DECREASE_COROUTINE_COUNT
-		}
+		coroutine_become_zombie(zend_coroutine);
 
 		if (transfer_error && error != NULL) {
 			OBJ_RELEASE(error);

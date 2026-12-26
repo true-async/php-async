@@ -12,6 +12,7 @@ use Async\AsyncCancellation;
 use Async\Future;
 use Async\FutureState;
 use Async\Scope;
+use function Async\await;
 use function Async\delay;
 use function Async\graceful_shutdown;
 use function Async\spawn;
@@ -170,6 +171,54 @@ $scripts = [
         $scope->awaitAfterCancellation();
         echo "the scope is empty\n";
     },
+    /* The scope lets its coroutines go on. They do not keep the process alone, and a handler that runs in one neither. */
+    'the scope is disposed safely, and the script ends' => static function (Scope $scope) use ($start, $waits): void {
+        $start($scope->allowZombies(), $waits);
+        $scope->disposeSafely();
+        $scope->disposeSafely();
+    },
+    'the scope is disposed safely, and somebody waits for it' => static function (Scope $scope) use ($start): void {
+        $gate = new FutureState();
+        $start($scope->allowZombies(), static function () use ($gate): void {
+            $GLOBALS['waiting'] = true;
+            (new Future($gate))->await();
+            echo "handler goes on\n";
+        });
+        $scope->disposeSafely();
+        $ended = false;
+        $waiter = spawn(static function () use ($scope, &$ended): void {
+            $GLOBALS['waiter'] = true;
+            $scope->awaitAfterCancellation();
+            $ended = true;
+        });
+
+        while (!isset($GLOBALS['waiter'])) {
+            suspend();
+        }
+
+        for ($i = 0; $i < 10; $i++) {
+            suspend();
+        }
+
+        echo $ended ? "the waiter was told too early\n" : "the handler still waits\n";
+        $gate->complete(null);
+        await($waiter);
+        echo "the scope is empty\n";
+    },
+    'the same, and it catches every cancellation' => static function (Scope $scope) use ($start): void {
+        $start($scope->allowZombies(), static function (): void {
+            $GLOBALS['waiting'] = true;
+
+            while (true) {
+                try {
+                    delay(3600000);
+                } catch (AsyncCancellation) {
+                    echo "handler: cancelled\n";
+                }
+            }
+        });
+        $scope->disposeSafely();
+    },
     'it waits for a socket' => static function (Scope $scope) use ($start): void {
         $server = stream_socket_server('tcp://127.0.0.1:0');
         $start($scope, static function () use ($server): void {
@@ -193,7 +242,7 @@ if (isset($argv[1])) {
 }
 
 /* These wait for the end of the grace. */
-$short = ['it catches every cancellation', 'it is called during the shutdown'];
+$short = ['it catches every cancellation', 'it is called during the shutdown', 'the same, and it catches every cancellation'];
 
 foreach (array_keys($scripts) as $name) {
     echo "-- $name\n";
@@ -293,6 +342,22 @@ status 255
 -- only the scope is cancelled
 handler goes on
 the scope is empty
+shutdown function
+status 0
+-- the scope is disposed safely, and the script ends
+handler
+handler: finally
+shutdown function
+status 0
+-- the scope is disposed safely, and somebody waits for it
+the handler still waits
+handler goes on
+the scope is empty
+shutdown function
+status 0
+-- the same, and it catches every cancellation
+handler: cancelled
+Warning: 1 zombie coroutine(s) did not end within async.shutdown_grace after the final cancellation and are terminated
 shutdown function
 status 0
 -- it waits for a socket
