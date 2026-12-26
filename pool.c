@@ -21,6 +21,7 @@
 #include "coroutine.h"
 #include "pool_arginfo.h"
 #include "zend_exceptions.h"
+#include "zend_weakrefs.h"
 #include "zend_interfaces.h"
 #include "zend_enum.h"
 #include "internal/zval_circular_buffer.h"
@@ -237,6 +238,8 @@ static void pool_destroy_borrowed_resource(async_pool_t *pool, zval *resource)
 	pool_destroy_resource(pool, &owned);
 }
 
+static bool pool_wake_waiter(async_pool_t *pool);
+
 ///////////////////////////////////////////////////////////////////////////////
 // Callback helpers
 ///////////////////////////////////////////////////////////////////////////////
@@ -255,8 +258,31 @@ static bool pool_exception_ends_coroutine(zend_object *exception)
 static void pool_check_out(async_pool_t *pool, const zval *resource)
 {
 	if (Z_TYPE_P(resource) == IS_OBJECT) {
-		zend_hash_index_add_empty_element(&pool->checked_out, Z_OBJ_HANDLE_P(resource));
+		zend_weakrefs_hash_add_ptr(&pool->checked_out, Z_OBJ_P(resource), pool);
 	}
+}
+
+/* An entry of checked_out goes: the object was freed, or pool_check_in() has cleared the entry. */
+static void pool_checked_out_dtor(zval *entry)
+{
+	async_pool_t *pool = Z_PTR_P(entry);
+
+	if (EXPECTED(pool == NULL)) {
+		return;
+	}
+
+	pool->active_count--;
+
+	if (EXPECTED(false == ZEND_ASYNC_POOL_IS_CLOSED(pool))) {
+		pool_wake_waiter(pool);
+	}
+}
+
+/* Before the pool is freed. The objects may live on. */
+static void pool_checked_out_free(async_pool_t *pool)
+{
+	pool->checked_out.pDestructor = NULL;
+	zend_weakrefs_hash_destroy(&pool->checked_out);
 }
 
 /* Take a resource back: false for one this pool does not have out, such as
@@ -268,7 +294,15 @@ static bool pool_check_in(async_pool_t *pool, const zval *resource)
 	}
 
 	if (Z_TYPE_P(resource) == IS_OBJECT) {
-		return zend_hash_index_del(&pool->checked_out, Z_OBJ_HANDLE_P(resource)) == SUCCESS;
+		zval *entry = zend_hash_index_find(&pool->checked_out, zend_object_to_weakref_key(Z_OBJ_P(resource)));
+
+		if (entry == NULL) {
+			return false;
+		}
+
+		/* The caller counts the resource out itself. */
+		ZVAL_PTR(entry, NULL);
+		zend_weakrefs_hash_del(&pool->checked_out, Z_OBJ_P(resource));
 	}
 
 	return true;
@@ -486,8 +520,6 @@ static void pool_strategy_report_failure(async_pool_t *pool, zend_object *error)
 // Wait/Wake operations (like channel)
 ///////////////////////////////////////////////////////////////////////////////
 
-static bool pool_wake_waiter(async_pool_t *pool);
-
 /**
  * Parks the current coroutine until the pool has an idle resource or free
  * capacity for it.
@@ -615,7 +647,7 @@ static bool pool_dispose(zend_async_event_t *event)
 
 	/* Free circular buffer */
 	circular_buffer_dtor(&pool->idle);
-	zend_hash_destroy(&pool->checked_out);
+	pool_checked_out_free(pool);
 
 	/* Free fcall structures (only if not internal handlers) */
 	if (!(base->handler_flags & ZEND_ASYNC_POOL_F_FACTORY_INTERNAL) && base->factory.fcall) {
@@ -1064,7 +1096,7 @@ async_pool_t *zend_async_pool_create(zend_fcall_t *factory,
 	base->max_size = max_size;
 	pool->healthcheck_interval_ms = healthcheck_interval_ms;
 	pool->active_count = 0;
-	zend_hash_init(&pool->checked_out, 0, NULL, NULL, 0);
+	zend_hash_init(&pool->checked_out, 0, NULL, pool_checked_out_dtor, 0);
 
 	/* Init idle buffer */
 	circular_buffer_ctor(&pool->idle, min_size > 0 ? min_size : 4, sizeof(zval), &zend_std_persistent_allocator);
@@ -1122,7 +1154,7 @@ async_pool_t *zend_async_pool_create_internal(zend_async_pool_factory_fn factory
 	base->max_size = max_size;
 	pool->healthcheck_interval_ms = healthcheck_interval_ms;
 	pool->active_count = 0;
-	zend_hash_init(&pool->checked_out, 0, NULL, NULL, 0);
+	zend_hash_init(&pool->checked_out, 0, NULL, pool_checked_out_dtor, 0);
 
 	/* Init idle buffer */
 	circular_buffer_ctor(&pool->idle, min_size > 0 ? min_size : 4, sizeof(zval), &zend_std_persistent_allocator);
@@ -1434,7 +1466,7 @@ void zend_async_pool_destroy(async_pool_t *pool)
 
 	/* Free circular buffer */
 	circular_buffer_dtor(&pool->idle);
-	zend_hash_destroy(&pool->checked_out);
+	pool_checked_out_free(pool);
 
 	/* Free fcall structures (only if not internal handlers) */
 	if (!(base->handler_flags & ZEND_ASYNC_POOL_F_FACTORY_INTERNAL) && base->factory.fcall) {
