@@ -34,6 +34,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A script did not end while a `FileSystemWatcher` was open, a `signal()` was pending or a transfer of `curl_multi_exec()` was unfinished**, although every coroutine had ended, also after `exit()`; the shutdown functions waited as well, and for a running `ThreadPool` task too. A callback of `map()`, `catch()` or `finally()` on a `signal()` still keeps the script. Needs ABI 0.32, as do the next five.
+- **A fatal error of a coroutine in a server ended every other coroutine.** A host can mark a scope whose coroutines fail alone; the HTTP server does.
+- **Output callbacks ran after their coroutine had ended**, so that one that waited blocked the thread, and one with a fatal error could crash PHP. Evidence: `tests/output_buffer`.
+- **A `DeadlockError` was replaced by an exception from a `finally` block.** That is its previous exception now.
+- **`exit(5)` while the handler of `set_exception_handler()` waited ended the script with 255**, and `exit()` in that handler skipped the `finally` blocks of other coroutines. Evidence: `tests/coroutine/072`.
+- **A script that ended by `memory_limit` went on running its other coroutines.**
 - **`exit()` in a coroutine while a shutdown function, a destructor or an output callback waited ended the script with 255** and a fatal error, "Uncaught Async\AsyncCancellation: Graceful shutdown", or called the handler of `set_exception_handler()` with it; the next shutdown functions did not run. The script ends with the status given now. Needs php-src with TrueAsync ABI 0.31. Evidence: `tests/coroutine/071`.
 - **An exception handler of a `Scope` that waited kept the process alive although the scope was disposed with `disposeSafely()`**: only the coroutines that still ran became zombies. The handler is one of them now: it goes on while an active coroutine is left, and then gets the cancellation, and after `async.shutdown_grace` it is terminated. Evidence: `tests/scope/108`.
 - **A `Future` that failed and that nobody took was only a warning, and the script ended with status 0, if a fatal error came before it that the script had survived, or an exception for which `set_exception_handler()` had called `exit(0)`.** The HTTP server survives a request over the memory limit, for one. The failure is an uncaught exception now, with status 255, unless the script ends with an error already. Evidence: `tests/future/060`.
