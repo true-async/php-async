@@ -2442,9 +2442,16 @@ bool async_scheduler_coroutine_suspend(void)
 		zend_apply_current_filename_and_line(&coroutine->waker->filename, &coroutine->waker->lineno);
 	}
 
+	/* The code that waits may run in a fiber of an extension that the coroutine has started: it goes on there. */
+	async_fiber_context_t *const fiber_context = ((async_coroutine_t *) coroutine)->fiber_context;
+	zend_fiber_context *const own_context = fiber_context->zend_context;
+	fiber_context->zend_context = EG(current_fiber_context);
+
 	const bool is_bailout = EXPECTED(false == has_thread_state(is_class_loading))
 			? scheduler_next_tick()
 			: scheduler_next_tick_without_thread_state(is_class_loading);
+
+	fiber_context->zend_context = own_context;
 
 	if (UNEXPECTED(is_bailout)) {
 		/* Bailout received. Restore our coroutine context before propagating. */
@@ -2520,6 +2527,8 @@ ZEND_STACK_ALIGNED void fiber_entry(zend_fiber_transfer *transfer)
 		: E_ALL;
 
 	EG(vm_stack) = NULL;
+	/* The coroutine that has switched here may run a Fiber of its own, one that is no coroutine. */
+	EG(active_fiber) = NULL;
 
 	async_coroutine_t *coroutine = (async_coroutine_t *) ZEND_ASYNC_CURRENT_COROUTINE;
 	ZEND_ASSERT(coroutine != NULL && "The current coroutine must be initialized");

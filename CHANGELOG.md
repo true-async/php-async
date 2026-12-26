@@ -35,6 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Fibers that another extension makes with the C API of php-src work together with `Fiber` and with coroutines again.** `new Fiber` in such a fiber crashed. `Fiber::suspend()`, `delay()` or any other wait in one that a coroutine had started lost the rest of its code or crashed: the coroutine went on in the wrong place. A `Fiber` made in such a fiber is no coroutine now, and `getCoroutine()` returns `null` for it. The first use of the scheduler inside one still throws. Evidence: `tests/fiber/039`, `040`, and `ext/zend_test/tests/fiber_test_01` to `06`, `08`, `09` in php-src.
+- **A magic call, such as `__get()`, that ended in a fiber of another extension could crash the script when it waited next.** Evidence: `tests/fiber/041`.
 - **A debugger or a profiler lost the calls of the main script when the scheduler started.** Observers of fibers were told of a switch to a new fiber, which was never reported as destroyed, and the calls that the script was in never ended for them: a trace of Xdebug lost its nesting, and its profiler crashed at `exit()`. The main script stays in one fiber now. Evidence: `tests/fiber/036`.
 - **An observer that printed when the scheduler ended read the memory of a coroutine that was freed.** Evidence: `tests/fiber/036` with ASAN.
 - **A fatal error crashed PHP under a debugger or a profiler, or made it hang, if a coroutine was deep in its calls**, about a hundred of them: the observers of function calls were told of their end when the frames were gone. Evidence: `tests/fiber/038`.
