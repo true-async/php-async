@@ -39,6 +39,6 @@ waiting ends
 
 Fatal error: Uncaught LogicException: from the handler in %s:%d
 Stack trace:
-#0 [internal function]: {closure:%s}(NULL)
+#0 [internal function]: {closure:%s}(Object(Async\Scope))
 #1 {main}
   thrown in %s on line %d
