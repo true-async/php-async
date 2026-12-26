@@ -25,8 +25,17 @@ typedef struct _async_fiber_context_s async_fiber_context_t;
 
 struct _async_fiber_context_s
 {
-	/* Native C fiber context (stack + registers) */
+	/* Native C fiber context (stack + registers) for child/pooled fibers.
+	 * Must remain the first member because fiber_context_cleanup() casts
+	 * zend_fiber_context * back to async_fiber_context_t *. */
 	zend_fiber_context context;
+
+	/* Zend fiber context used for switching and observer identity.
+	 * Points to &this->context for child/pooled fibers, or directly to
+	 * EG(main_fiber_context) for the main coroutine so the main execution
+	 * thread keeps a single stable observer identity across scheduler
+	 * activation and shutdown. */
+	zend_fiber_context *zend_context;
 
 	/* Active fiber VM stack */
 	zend_vm_stack vm_stack;
