@@ -19,6 +19,12 @@
 # include <time.h>   /* clock_gettime(CLOCK_MONOTONIC_COARSE) for cheap main-loop reactor throttle */
 #endif
 
+#ifdef PHP_WIN32
+# include "win32/time.h" /* usleep() */
+#else
+# include <unistd.h>
+#endif
+
 #include "class_load.h"
 #include "coroutine.h"
 #include "internal/zval_circular_buffer.h"
@@ -30,6 +36,7 @@
 #include "channel.h"
 #include "zend_call_marks.h"
 #include "zend_common.h"
+#include "zend_hrtime.h"
 #include "zend_observer.h"
 #include "main/php_output.h"
 #include "ext/standard/basic_functions.h"
@@ -2826,6 +2833,16 @@ to_bailout_all_coroutines:
 	for (int i = 0; i < 8 && ZEND_ASYNC_REACTOR_LOOP_ALIVE(); ++i) {
 		ZEND_ASYNC_REACTOR_EXECUTE(true);
 	}
+#ifdef PHP_DEBUG
+	/* A thread of libuv may still read a file for a coroutine that is gone: that cannot be stopped, and the shutdown of
+	 * the reactor waits for it. It is no leak, which is still here when the time is over. */
+	const zend_hrtime_t drain_deadline = zend_hrtime() + (zend_hrtime_t) 5 * ZEND_NANO_IN_SEC;
+
+	while (UNEXPECTED(ZEND_ASYNC_REACTOR_LOOP_ALIVE()) && zend_hrtime() < drain_deadline) {
+		usleep(1000);
+		ZEND_ASYNC_REACTOR_EXECUTE(true);
+	}
+#endif
 	ZEND_ASSERT(ZEND_ASYNC_REACTOR_LOOP_ALIVE() == false && "The event loop must be stopped");
 
 	fiber_pool_cleanup();
