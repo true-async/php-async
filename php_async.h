@@ -99,6 +99,9 @@ uint32_t background_coroutines;
 bool exit_called;
 /* A fatal error or an uncaught exception was reported. The script is over, unless its host goes on after it. */
 bool fatal_error;
+/* The script was told to end: a graceful shutdown has begun, which ZEND_ASYNC_GRACEFUL_SHUTDOWN forgets with its
+ * scheduler. Shutdown functions and destructors may start another one. */
+bool told_to_end;
 /* The transfer structure is used to return to the main execution context. */
 zend_fiber_transfer *main_transfer;
 /* The main flow stack */
