@@ -916,6 +916,7 @@ static void future_failure_spawn(const zend_future_t *future, future_failure_t f
 		data->depth = future_failure_depth();
 
 		coroutine->internal_entry = future_failure_coroutine_entry;
+		ZEND_COROUTINE_SET_ANY_STACK(coroutine);
 		coroutine->extended_data = data;
 		coroutine->extended_dispose = future_failure_coroutine_dispose;
 		/* An exit() that comes before it starts does not cancel it. */
@@ -2425,6 +2426,7 @@ static void async_future_create_mapper(INTERNAL_FUNCTION_PARAMETERS, async_futur
 
 		coroutine->extended_data = context;
 		coroutine->internal_entry = future_mapper_coroutine_entry;
+		ZEND_COROUTINE_SET_ANY_STACK(coroutine);
 		coroutine->extended_dispose = future_mapper_context_dispose;
 
 		// Return the child future immediately

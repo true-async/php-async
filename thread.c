@@ -1551,6 +1551,7 @@ zend_coroutine_t *async_thread_spawn_load(async_thread_load_fn settle, async_thr
 		*job = (thread_load_job_t) { .settle = settle, .release = release, .target = target };
 
 		coroutine->internal_entry = thread_load_coroutine_entry;
+		ZEND_COROUTINE_SET_ANY_STACK(coroutine);
 		coroutine->extended_data = job;
 		coroutine->extended_dispose = thread_load_coroutine_dispose;
 		coroutine->event.info = thread_load_coroutine_info;

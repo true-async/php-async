@@ -857,11 +857,12 @@ ZEND_STACK_ALIGNED void async_coroutine_execute(async_coroutine_t *coroutine)
 
 	if (UNEXPECTED(waker == NULL || waker->status == ZEND_ASYNC_WAKER_IGNORED)) {
 
-		const bool is_cancelled = ZEND_COROUTINE_IS_CANCELLED(&coroutine->coroutine);
+		/* The scheduler sets an error without a cancellation if there is no fiber for the coroutine. */
+		const bool is_ended = ZEND_COROUTINE_IS_CANCELLED(&coroutine->coroutine) || (waker != NULL && waker->error != NULL);
 
 		zend_try
 		{
-			if (is_cancelled) {
+			if (is_ended) {
 				coroutine_release_unstarted(coroutine);
 			}
 		}
@@ -881,7 +882,7 @@ ZEND_STACK_ALIGNED void async_coroutine_execute(async_coroutine_t *coroutine)
 
 		zend_try
 		{
-			if (is_cancelled) {
+			if (is_ended) {
 				async_coroutine_finalize(coroutine);
 			}
 

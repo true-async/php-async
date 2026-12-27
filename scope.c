@@ -842,6 +842,7 @@ static void scope_timeout_callback(zend_async_event_t *event,
 
 	/* Weak: a scope that ends before the coroutine runs must end as it does without a timer. */
 	coroutine->internal_entry = scope_timeout_coroutine_entry;
+	ZEND_COROUTINE_SET_ANY_STACK(coroutine);
 	coroutine->extended_dispose = scope_timeout_coroutine_dispose;
 	coroutine->extended_data = async_scope_weak_get(&scope->scope);
 	scope->dispose_timeout_fired = true;
@@ -1128,6 +1129,15 @@ static void scope_cancel_by_user(zend_async_scope_t *scope, zend_object *cancell
 	ZEND_ASYNC_SCOPE_CANCEL(scope, cancellation, transfer_error, is_safely);
 }
 
+/* The finally handlers of what has ended run whatever becomes of the scope, as in a shutdown. Once they run, they are
+ * cancelled like any code. */
+static zend_always_inline bool is_finally_to_come(const async_coroutine_t *coroutine)
+{
+	return coroutine->runs_finally_handlers && coroutine->coroutine.internal_entry != NULL
+		   && false == ZEND_COROUTINE_IS_STARTED(&coroutine->coroutine) && false == ASYNC_G(shutdown_grace_over)
+		   && false == CG(unclean_shutdown);
+}
+
 static bool scope_catch_or_cancel(zend_async_scope_t *scope,
 								  zend_coroutine_t *coroutine,
 								  zend_async_scope_t *from_scope,
@@ -1245,6 +1255,11 @@ static bool scope_catch_or_cancel(zend_async_scope_t *scope,
 	// Then cancel all coroutines
 	for (uint32_t i = 0; i < async_scope->coroutines.length; ++i) {
 		async_coroutine_t *scope_coroutine = async_scope->coroutines.data[i];
+
+		if (UNEXPECTED(is_finally_to_come(scope_coroutine))) {
+			continue;
+		}
+
 		ZEND_ASYNC_CANCEL_EX(&scope_coroutine->coroutine, is_cancellation ? exception : NULL, false, is_safely);
 		if (UNEXPECTED(EG(exception))) {
 			critical_exception = zend_exception_merge(critical_exception, true, true);
@@ -2036,6 +2051,17 @@ static bool call_exception_handler(const zend_fcall_info *handler, zend_fcall_in
 	return false;
 }
 
+/* An object to give to a handler when the script has dropped the one of the scope. It is not tied to the scope. */
+static async_scope_object_t *scope_object_stand_in(const async_scope_t *scope)
+{
+	async_scope_object_t *const scope_object = ZEND_OBJECT_ALLOC_EX(sizeof(async_scope_object_t), async_ce_scope);
+	zend_object_std_init(&scope_object->std, async_ce_scope);
+	object_properties_init(&scope_object->std, async_ce_scope);
+	scope_object->is_cancelled = ZEND_ASYNC_SCOPE_IS_CANCELLED(&scope->scope);
+
+	return scope_object;
+}
+
 /* Returns false when no handler of the scope has taken the exception. If one has thrown, EG(exception) is then what the last
  * of them threw, with what it was called for as the previous one. */
 static zend_always_inline bool try_to_handle_exception(async_scope_t *current_scope,
@@ -2073,15 +2099,7 @@ static zend_always_inline bool try_to_handle_exception(async_scope_t *current_sc
 	if (UNEXPECTED(current_scope->scope.scope_object == NULL)) {
 		// The PHP Scope object might already be destroyed by the time the internal Scope still exists.
 		// To normalize this situation, we’ll create a fake Scope object that will serve as a bridge.
-		scope_object = ZEND_OBJECT_ALLOC_EX(sizeof(async_scope_object_t), async_ce_scope);
-		zend_object_std_init(&scope_object->std, async_ce_scope);
-		object_properties_init(&scope_object->std, async_ce_scope);
-
-		if (UNEXPECTED(EG(exception))) {
-			OBJ_RELEASE(&scope_object->std);
-			return false;
-		}
-
+		scope_object = scope_object_stand_in(current_scope);
 		GC_ADDREF(&scope_object->std);
 		scope_object->scope = current_scope;
 	}
@@ -2123,6 +2141,7 @@ static zend_always_inline bool try_to_handle_exception(async_scope_t *current_sc
 
 	if (UNEXPECTED(scope_object != NULL)) {
 		scope_object->scope = NULL; // Clear reference to avoid double release
+		scope_object->is_cancelled = ZEND_ASYNC_SCOPE_IS_CANCELLED(&current_scope->scope);
 		if (GC_REFCOUNT(&scope_object->std) > 1) {
 			GC_DELREF(&scope_object->std);
 		}
@@ -2164,7 +2183,8 @@ static bool async_scope_call_finally_handlers(async_scope_t *scope)
 		// The user may drop the object before the handlers run.
 		ZVAL_OBJ_COPY(&finally_context->params[0], scope->scope.scope_object);
 	} else {
-		ZVAL_NULL(&finally_context->params[0]);
+		/* It has dropped it already, with the last reference or while the coroutines were ending. */
+		ZVAL_OBJ(&finally_context->params[0], &scope_object_stand_in(scope)->std);
 	}
 
 	if (false == async_call_finally_handlers(finally_handlers, finally_context, 1)) {

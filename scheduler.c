@@ -248,10 +248,38 @@ async_fiber_context_t *async_fiber_context_create(void)
 	}
 
 	context->zend_context = &context->context;
+	context->stack_size = EG(fiber_stack_size);
 	context->flags = ZEND_FIBER_STATUS_INIT;
 	context->context.cleanup = fiber_context_cleanup;
 
 	return context;
+}
+
+/* A free fiber of the pool, or a new one. A script may have changed fiber.stack_size since the pool got its fibers. */
+static async_fiber_context_t *fiber_context_acquire(void)
+{
+	async_fiber_context_t *pooled = NULL;
+
+	circular_buffer_pop_ptr(&ASYNC_G(fiber_context_pool), (void **) &pooled);
+
+	if (EXPECTED(pooled != NULL && pooled->stack_size == EG(fiber_stack_size))) {
+		return pooled;
+	}
+
+	async_fiber_context_t *fiber_context = async_fiber_context_create();
+
+	if (UNEXPECTED(pooled != NULL)) {
+		if (UNEXPECTED(fiber_context == NULL)) {
+			/* No such stack can be made. */
+			zend_clear_exception();
+			return pooled;
+		}
+
+		/* It waits in fiber_entry() and holds nothing but its stack. */
+		zend_fiber_destroy_context(&pooled->context);
+	}
+
+	return fiber_context;
 }
 
 static zend_always_inline void fiber_pool_init(void)
@@ -546,6 +574,53 @@ static zend_always_inline bool is_scheduler_fiber(void)
 	return EG(current_fiber_context) == &scheduler->fiber_context->context;
 }
 
+/* No fiber can be made for a coroutine: it fails with the exception instead of running, and the others go on. Its end,
+ * which may run destructors and callbacks, is on the stack of the scheduler, where nothing can wait. The work of the
+ * engine runs there, see ZEND_COROUTINE_F_ANY_STACK. */
+static switch_status execute_without_fiber(async_coroutine_t *async_coroutine)
+{
+	zend_coroutine_t *const coroutine = &async_coroutine->coroutine;
+	zend_async_waker_t *const waker = coroutine->waker;
+
+	/* Another fiber leaves it to the scheduler, which tries again. */
+	if (false == is_scheduler_fiber()) {
+		zend_clear_exception();
+		circular_buffer_push_ptr_with_resize(&ASYNC_G(coroutine_queue), coroutine);
+		return COROUTINE_NOT_EXISTS;
+	}
+
+	/* One that is cancelled ends already. */
+	if (waker->status != ZEND_ASYNC_WAKER_IGNORED && false == ZEND_COROUTINE_IS_ANY_STACK(coroutine)) {
+		waker->status = ZEND_ASYNC_WAKER_IGNORED;
+		waker->error = EG(exception);
+		GC_ADDREF(waker->error);
+
+		if (coroutine->filename != NULL) {
+			zend_update_property_str(zend_ce_exception, waker->error, ZEND_STRL("file"), coroutine->filename);
+			zend_update_property_long(zend_ce_exception, waker->error, ZEND_STRL("line"), coroutine->lineno);
+		}
+	}
+
+	zend_clear_exception();
+	ZEND_ASYNC_CURRENT_COROUTINE = coroutine;
+
+	volatile switch_status status = COROUTINE_FINISHED;
+
+	zend_try
+	{
+		async_coroutine_execute(async_coroutine);
+	}
+	zend_catch
+	{
+		status = COROUTINE_BAILOUT;
+	}
+	zend_end_try();
+
+	ZEND_ASYNC_CURRENT_COROUTINE = ZEND_ASYNC_SCHEDULER;
+
+	return status;
+}
+
 /**
  * Executes the next coroutine in the queue.
  *
@@ -585,10 +660,10 @@ static zend_always_inline switch_status execute_next_coroutine(void)
 
 		// The coroutine doesn't have its own Fiber,
 		// so we first need to allocate a Fiber context for it and then start it.
-		circular_buffer_pop_ptr(&ASYNC_G(fiber_context_pool), (void **) &async_coroutine->fiber_context);
+		async_coroutine->fiber_context = fiber_context_acquire();
 
-		if (async_coroutine->fiber_context == NULL) {
-			async_coroutine->fiber_context = async_fiber_context_create();
+		if (UNEXPECTED(async_coroutine->fiber_context == NULL)) {
+			return execute_without_fiber(async_coroutine);
 		}
 
 		fiber_context_update_before_suspend();
@@ -630,6 +705,15 @@ static zend_always_inline switch_status execute_next_coroutine_from_fiber(zend_f
 
 next_coroutine:
 
+	if (AVAILABLE_FOR_COROUTINE && async_coroutine->fiber_context == NULL
+		&& UNEXPECTED(fiber_context->stack_size != EG(fiber_stack_size))) {
+		async_coroutine->fiber_context = fiber_context_acquire();
+
+		if (UNEXPECTED(async_coroutine->fiber_context == NULL)) {
+			zend_clear_exception();
+		}
+	}
+
 	if (AVAILABLE_FOR_COROUTINE && async_coroutine->fiber_context == fiber_context) {
 
 		// Case: The current coroutine is assigned to this fiber.
@@ -662,6 +746,7 @@ next_coroutine:
 			goto next_coroutine;
 		} else {
 			// The pool is already full, so the Fiber should be destroyed after the switch occurs.
+			ZEND_ASYNC_CURRENT_COROUTINE = coroutine;
 			transfer->context = async_coroutine->fiber_context->zend_context;
 			transfer_current_exception(transfer);
 			return SHOULD_BE_EXIT;
@@ -687,10 +772,10 @@ next_coroutine:
 		// (AVAILABLE_FOR_COROUTINE == false)
 		// The coroutine doesn't have its own Fiber,
 		// so we first need to allocate a Fiber context for it and then start it.
-		circular_buffer_pop_ptr(&ASYNC_G(fiber_context_pool), (void **) &async_coroutine->fiber_context);
+		async_coroutine->fiber_context = fiber_context_acquire();
 
-		if (async_coroutine->fiber_context == NULL) {
-			async_coroutine->fiber_context = async_fiber_context_create();
+		if (UNEXPECTED(async_coroutine->fiber_context == NULL)) {
+			return execute_without_fiber(async_coroutine);
 		}
 
 		fiber_context_update_before_suspend();
@@ -1667,14 +1752,21 @@ bool async_scheduler_launch(void)
 		return false;
 	}
 
+	if (UNEXPECTED(EG(exception) != NULL)) {
+		return false;
+	}
+
+	/* First of all: without a stack for it nothing starts, and the next call may try again. */
+	async_fiber_context_t *const scheduler_context = async_fiber_context_create();
+
+	if (UNEXPECTED(scheduler_context == NULL)) {
+		return false;
+	}
+
 	fiber_pool_init();
 
 	ZEND_ASYNC_GRACEFUL_SHUTDOWN = false;
 	ASYNC_G(shutdown_grace_over) = false;
-
-	if (UNEXPECTED(EG(exception) != NULL)) {
-		return false;
-	}
 
 	//
 	// We convert the current main execution flow into the main coroutine.
@@ -1781,7 +1873,7 @@ bool async_scheduler_launch(void)
 	}
 
 	scheduler_coroutine->internal_entry = NULL;
-	((async_coroutine_t *) scheduler_coroutine)->fiber_context = async_fiber_context_create();
+	((async_coroutine_t *) scheduler_coroutine)->fiber_context = scheduler_context;
 	ZEND_ASYNC_SCHEDULER = scheduler_coroutine;
 	ZEND_ASYNC_ACTIVATE;
 
@@ -1885,7 +1977,14 @@ bool async_scheduler_main_coroutine_suspend(bool with_bailout)
 	bool do_bailout = with_bailout;
 
 	if (UNEXPECTED(ZEND_ASYNC_SCHEDULER == NULL)) {
+		const bool has_exception = EG(exception) != NULL;
+
 		if (!async_scheduler_launch()) {
+			/* No coroutine waits, and the script that has ended has not asked for one. */
+			if (false == has_exception) {
+				zend_clear_exception();
+			}
+
 			return false;
 		}
 	}
@@ -2353,6 +2452,14 @@ bool async_scheduler_coroutine_suspend(void)
 	}
 
 	zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
+
+	if (UNEXPECTED(coroutine != NULL && ((async_coroutine_t *) coroutine)->fiber_context == NULL)) {
+		zend_async_waker_clean(coroutine);
+		zend_exception_restore_fast(exception_ptr, prev_exception_ptr);
+		async_throw_error("The coroutine cannot wait: no fiber could be made for it");
+		return false;
+	}
+
 	/* In any coroutine */
 	const bool is_class_loading = ASYNC_G(class_loads) != NULL;
 
@@ -2442,9 +2549,16 @@ bool async_scheduler_coroutine_suspend(void)
 		zend_apply_current_filename_and_line(&coroutine->waker->filename, &coroutine->waker->lineno);
 	}
 
+	/* The code that waits may run in a fiber of an extension that the coroutine has started: it goes on there. */
+	async_fiber_context_t *const fiber_context = ((async_coroutine_t *) coroutine)->fiber_context;
+	zend_fiber_context *const own_context = fiber_context->zend_context;
+	fiber_context->zend_context = EG(current_fiber_context);
+
 	const bool is_bailout = EXPECTED(false == has_thread_state(is_class_loading))
 			? scheduler_next_tick()
 			: scheduler_next_tick_without_thread_state(is_class_loading);
+
+	fiber_context->zend_context = own_context;
 
 	if (UNEXPECTED(is_bailout)) {
 		/* Bailout received. Restore our coroutine context before propagating. */
@@ -2520,6 +2634,8 @@ ZEND_STACK_ALIGNED void fiber_entry(zend_fiber_transfer *transfer)
 		: E_ALL;
 
 	EG(vm_stack) = NULL;
+	/* The coroutine that has switched here may run a Fiber of its own, one that is no coroutine. */
+	EG(active_fiber) = NULL;
 
 	async_coroutine_t *coroutine = (async_coroutine_t *) ZEND_ASYNC_CURRENT_COROUTINE;
 	ZEND_ASSERT(coroutine != NULL && "The current coroutine must be initialized");
